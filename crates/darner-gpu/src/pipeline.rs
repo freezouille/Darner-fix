@@ -654,6 +654,26 @@ pub(crate) fn library_counts() -> [u64; 4] {
         .map(|c| c.load(Relaxed))
 }
 
+/// Why [`host_pipeline`] returned `None` for a non-null title pipeline.
+#[cfg(windows)]
+pub(crate) use make::MissKind;
+
+/// Classifies why [`host_pipeline`] returned `None` (`None` when no title
+/// pipeline was bound).
+#[cfg(windows)]
+pub(crate) fn miss_kind(this: This) -> Option<MissKind> {
+    if this.is_null() {
+        return None;
+    }
+    Some(make::miss_kind(&pipeline(this).host))
+}
+
+/// Records an intentionally skipped draw or dispatch that bypassed [`ready`].
+#[cfg(windows)]
+pub(crate) fn note_left_out() {
+    make::note_left_out();
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

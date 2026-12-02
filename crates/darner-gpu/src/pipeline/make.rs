@@ -652,6 +652,36 @@ pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
 }
 
+/// Records one intentionally skipped draw or dispatch that bypassed [`ready`]
+/// (e.g. ray-tracing BVH builder stages while the builder is off, or an
+/// indirect opaque sky-miss pass).
+pub(crate) fn note_left_out() {
+    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Why [`ready`] returned `None` for a title pipeline (lock-free, cold path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissKind {
+    /// Intentionally skipped by policy (`DARNER_LEAVE_OUT`, `WATER_LIGHT`,
+    /// `CS_RaytracingResolve` without BVH, `DARNER_RT_SKIP_DEAD`).
+    LeftOut,
+    /// Queued and still compiling in the background.
+    Making,
+    /// Permanently unavailable (untranslated shader or host PSO creation failed).
+    Failed,
+}
+
+/// Classifies why `p` has no host pipeline without queueing or mutating state.
+pub(crate) fn miss_kind(p: &Pending) -> MissKind {
+    if p.left_out.is_some() {
+        MissKind::LeftOut
+    } else if p.made.get().is_none() {
+        MissKind::Making
+    } else {
+        MissKind::Failed
+    }
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)

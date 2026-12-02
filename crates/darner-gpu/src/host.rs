@@ -18363,6 +18363,7 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
+        let drop_reasons = crate::draw::take_drop_reasons().map(|n| n as f64 / frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -18863,6 +18864,27 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            if dropped + indirect > 0.0 {
+                let intentional = drop_reasons[crate::draw::DROP_BUILDER_OFF]
+                    + drop_reasons[crate::draw::DROP_POLICY_LEFT_OUT]
+                    + drop_reasons[crate::draw::DROP_SKY_MISS];
+                let real = drop_reasons[crate::draw::DROP_UNTRANSLATED]
+                    + drop_reasons[crate::draw::DROP_MAKING]
+                    + drop_reasons[crate::draw::DROP_NULL_PIPELINE]
+                    + drop_reasons[crate::draw::DROP_BIND]
+                    + drop_reasons[crate::draw::DROP_STATE_OR_OTHER];
+                tracing::info!(
+                    "dropped breakdown/frame: intentional {intentional:.0} (bvh_builder_off {:.0}, policy_left_out {:.0}, sky_miss {:.0}); real {real:.1} (untranslated {:.1}, making {:.1}, null_pso {:.1}, bind {:.1}, other {:.1})",
+                    drop_reasons[crate::draw::DROP_BUILDER_OFF],
+                    drop_reasons[crate::draw::DROP_POLICY_LEFT_OUT],
+                    drop_reasons[crate::draw::DROP_SKY_MISS],
+                    drop_reasons[crate::draw::DROP_UNTRANSLATED],
+                    drop_reasons[crate::draw::DROP_MAKING],
+                    drop_reasons[crate::draw::DROP_NULL_PIPELINE],
+                    drop_reasons[crate::draw::DROP_BIND],
+                    drop_reasons[crate::draw::DROP_STATE_OR_OTHER],
+                );
+            }
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(

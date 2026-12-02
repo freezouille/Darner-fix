@@ -4023,6 +4023,8 @@ extern "system" fn execute_indirect(
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
+        #[cfg(windows)]
+        crate::draw::record_indirect_other_drop();
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: argument range valid {}, count range valid {}",

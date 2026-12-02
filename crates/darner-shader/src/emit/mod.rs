@@ -148,8 +148,8 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_START_MASK, VIEW_START_SHIFT, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, view_start,
 };
 
 /// The loop limit without an override: 2^20.
@@ -4648,10 +4648,20 @@ mod tests {
             l
         };
         let (before, after) = (lowered(false), lowered(true));
+        let expected_before_srvs: &[u8] = if super::view_start() {
+            &[super::SLOT_TABLE_STRIDES]
+        } else {
+            &[]
+        };
+        let expected_after_srvs: &[u8] = if super::view_start() {
+            &[0, super::SLOT_TABLE_STRIDES]
+        } else {
+            &[0]
+        };
         assert_eq!(before.root_cbvs, vec![0]);
-        assert!(before.root_srvs.is_empty());
+        assert_eq!(before.root_srvs, expected_before_srvs);
         assert!(after.root_cbvs.is_empty());
-        assert_eq!(after.root_srvs, vec![0]);
+        assert_eq!(after.root_srvs, expected_after_srvs);
 
         let data: Vec<u32> = (0..16u32).map(|i| 0x0202_0202u32.wrapping_mul(i + 5) ^ 0x3000_0000).collect();
         let want: Vec<u32> = data[4..8].to_vec();

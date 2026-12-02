@@ -303,6 +303,7 @@ impl<'a> Lower<'a> {
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
+                let byte = self.add_view_start(src, byte)?;
                 NodeAt::Buffer { handle, byte }
             }
             BvhNodes::Memory { .. } => {

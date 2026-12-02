@@ -2715,13 +2715,15 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
         },
     ];
     let shader = build_table_typed_cs(&body, used).expect("lower");
-    // Non-d16 typed loads stay untouched (no SLOT_TABLE_STRIDES root SRV, no
-    // CFG branches) so non-d16 pixel/mesh/particle/skinning shaders keep
-    // identical DXIL and pipeline cache keys while still preserving raw bits.
-    assert!(
-        !shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
-        "non-d16 typed load should not add SLOT_TABLE_STRIDES"
-    );
+    // Non-d16 typed loads stay untouched (no integer-format select/CFG branches);
+    // with DARNER_VIEW_START=1 the raw UAV store uses SLOT_TABLE_STRIDES for
+    // view-start bias, while the typed load itself adds none.
+    if !super::view_start() {
+        assert!(
+            !shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+            "non-d16 typed load should not add SLOT_TABLE_STRIDES"
+        );
+    }
 
     let r16_data = [0x3C00_0001u32, 0xFFFF_BC00u32];
     let r32_data = [0xDEAD_BEEFu32, 0x0000_0001, 0x8000_0000, 0x7FFF_FFFF];
@@ -4044,6 +4046,175 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
             )
             .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
         assert_eq!(out[0], want, "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+#[test]
+fn view_start_bias_shifts_raw_structured_scalar_narrow_size_and_oob_on_gpu() {
+    if !super::view_start() {
+        return;
+    }
+    let mut body = Vec::new();
+    // Table slots:
+    //   0 (offset 0):  s[8:11]  = raw SRV (stride 1)
+    //   1 (offset 32): s[16:19] = structured SRV (stride 12)
+    //   2 (offset 64): s[12:15] = raw UAV output (24 dwords)
+    body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_off(16, 4, 32));
+    body.extend_from_slice(&s_load_dwordx4_off(12, 4, 64));
+    // Scalar load from slot 0 at offset 0: s_buffer_load_dwordx4 s[20:23], s[8:11], 0
+    body.extend_from_slice(&[0xF428_0504, 0xFA00_0000]);
+    // v2 = v0 << 2 (thread byte offset 0, 4, 8, 12)
+    body.push(0x3404_0082);
+    // v4 = v0 << 1 (thread 16-bit byte offset 0, 2, 4, 6)
+    body.push(0x3408_0081);
+    // 1) Raw buffer_load_dword v3, v2, s[8:11], 0 offen (GFX10 op 0x0C)
+    body.extend_from_slice(&[0xE030_1000, 0x8002_0302]);
+    // 2) Narrow 16-bit buffer_load_ushort v5, v4, s[8:11], 0 offen (GFX10 op 0x0A)
+    body.extend_from_slice(&[0xE028_1000, 0x8002_0504]);
+    // 3) Structured buffer_load_dword v6, v0, s[16:19], 0 idxen (GFX10 op 0x0C, stride 12)
+    body.extend_from_slice(&[0xE030_2000, 0x8004_0600]);
+    // 4) Record count from descriptor dword 2: v_mov_b32 v7, s18
+    body.push(0x7E0E_0212);
+    // 5) Negative OOB offset (-4 = 0xFFFF_FFFC): must clamp OOB, NOT wrap into padding
+    body.push(0x7E10_02C4); // v_mov_b32 v8, -4
+    body.extend_from_slice(&[0xE030_1000, 0x8002_0908]); // buffer_load_dword v9, v8, s[8:11], 0 offen
+    // Store all per-thread results into out[0..20]
+    body.extend_from_slice(&[0xE070_1000, 0x8003_0302]); // out[0 + t]  = raw dword
+    body.extend_from_slice(&[0xE070_1010, 0x8003_0502]); // out[4 + t]  = narrow u16
+    body.extend_from_slice(&[0xE070_1020, 0x8003_0602]); // out[8 + t]  = structured[t].x
+    body.extend_from_slice(&[0xE070_1030, 0x8003_0702]); // out[12 + t] = getDimensions count
+    body.extend_from_slice(&[0xE070_1040, 0x8003_0902]); // out[16 + t] = OOB(-4) == 0
+    // 6) Store scalar s[20:23] into out[20..24]
+    body.push(0x7E18_0214); // v_mov_b32 v12, s20
+    body.push(0x7E1A_0215); // v_mov_b32 v13, s21
+    body.push(0x7E1C_0216); // v_mov_b32 v14, s22
+    body.push(0x7E1E_0217); // v_mov_b32 v15, s23
+    body.push(0x7E20_0280); // v_mov_b32 v16, 0
+    body.extend_from_slice(&[0xE078_1050, 0x8003_0C10]); // buffer_store_dwordx4 v[12:15], v16, s[12:15], 0 offen offset:80 (GFX10 op 0x1E)
+
+    let used = vec![
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        },
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 1,
+            stride: 12,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        },
+        UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 16,
+            lower_bound: 2,
+            stride: 1,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        },
+    ];
+    let shader = build_table_typed_cs(&body, used).expect("lower view_start test");
+    assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+
+    // 24 distinct non-zero dwords (96 bytes), distinct 16-bit halves.
+    let data: Vec<u32> = (0..24u32)
+        .map(|i| ((0xA000 + i * 2 + 1) << 16) | (0x5000 + i * 2))
+        .collect();
+    let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let u16_at = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]) as u32;
+    let u32_at = |off: usize| {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
+        for bias in [0u32, 4, 8, 12] {
+            let views = [
+                View::Buffer { data: &data, stride: super::host::Stride::Raw },
+                View::Buffer { data: &data, stride: super::host::Stride::Raw },
+                View::RawUav(24),
+            ];
+            let strides = vec![
+                1u32 | (bias << super::VIEW_START_SHIFT),
+                12u32 | (bias << super::VIEW_START_SHIFT),
+                1u32,
+            ];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize])),
+                            (1, Root::View { srv: true, data: strides }),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} bias={bias}: dispatch failed: {e}"));
+            let got = &out[0];
+            let b = bias as usize;
+            for t in 0..4usize {
+                assert_eq!(got[t], u32_at(b + t * 4), "{backend} bias={bias} raw t={t}");
+                assert_eq!(got[4 + t], u16_at(b + t * 2), "{backend} bias={bias} u16 t={t}");
+                assert_eq!(got[8 + t], u32_at(b + t * 12), "{backend} bias={bias} structured t={t}");
+                assert_eq!(got[12 + t], (96 - bias) / 12, "{backend} bias={bias} dims t={t}");
+                assert_eq!(got[16 + t], 0, "{backend} bias={bias} negative OOB(-4) wrapped! t={t}");
+                assert_eq!(got[20 + t], u32_at(b + t * 4), "{backend} bias={bias} scalar t={t}");
+            }
+        }
+        // Also verify 2-byte sub-dword view-start bias (e.g. odd R16_UINT twin) for narrow 16-bit loads.
+        let bias = 2u32;
+        let views = [
+            View::Buffer { data: &data, stride: super::host::Stride::Raw },
+            View::Buffer { data: &data, stride: super::host::Stride::Raw },
+            View::RawUav(24),
+        ];
+        let strides = vec![
+            1u32 | (bias << super::VIEW_START_SHIFT),
+            12u32 | (bias << super::VIEW_START_SHIFT),
+            1u32,
+        ];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize])),
+                        (1, Root::View { srv: true, data: strides }),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{backend} bias=2: dispatch failed: {e}"));
+        for t in 0..4usize {
+            assert_eq!(out[0][4 + t], u16_at(2 + t * 2), "{backend} bias=2 narrow u16 t={t}");
+            assert_eq!(out[0][16 + t], 0, "{backend} bias=2 negative OOB(-4) t={t}");
+        }
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");

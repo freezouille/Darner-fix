@@ -23,6 +23,9 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A read of a host-immutable metadata table (`SLOT_STRIDES` / `SLOT_TABLE_STRIDES`):
+    /// pure and speculatively hoistable across blocks and loops.
+    TableLoad,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -476,11 +479,11 @@ impl Module {
         g
     }
 
-    /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
+    /// Notes what instruction `v` is for (see [`Tag`]); `Tag::TableLoad` is
+    /// always kept for optimizer purity/LICM, other tags only when census is on.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (tag == Tag::TableLoad || census::enabled())
         {
             self.tags.insert(i, tag);
         }

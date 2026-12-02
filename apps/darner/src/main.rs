@@ -513,6 +513,11 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
+    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\play-nvidia.ps1`
+    /// starts the game with before its options, the F1 menu's choices and `-More` (#205).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PlayDefaults,
     /// Print whether the card the game runs on runs DXR 1.1, as hardware ray tracing needs
     /// (`play` asks it in a process of its own, as for the shader model).
     #[cfg(windows)]
@@ -600,7 +605,9 @@ enum Console {
 
 fn main() -> Result<()> {
     // Settings, saves and caches kept under the project's earlier name are found under this one.
-    darner_core::renamed::carry_over();
+    // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+    let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+    darner_core::renamed::carry_over_with(!only_looking);
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -760,6 +767,11 @@ fn main() -> Result<()> {
         Command::Pads { seconds } => {
             play::pad_settings();
             darner_hle::modules::gameinput::monitor_pads(seconds);
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::PlayDefaults => {
+            play::print_defaults();
             Ok(())
         }
         #[cfg(windows)]

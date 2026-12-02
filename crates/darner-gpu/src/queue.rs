@@ -1621,7 +1621,7 @@ fn held(frame: u64) -> bool {
     // when the frames held in a row began and how many.
     static LAST: std::sync::Mutex<(u64, bool, Option<(Instant, u64)>)> = std::sync::Mutex::new((0, false, None));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let all = crate::draw::dropped_all();
+    let all = crate::draw::real_dropped_all();
     let dropped = all - last.0;
     last.0 = all;
     if dropped == 0 || !last.1 {

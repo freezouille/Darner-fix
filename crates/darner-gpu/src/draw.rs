@@ -884,7 +884,7 @@ fn sample_mask_on() -> bool {
 }
 
 /// The draws dropped since [`take_dropped`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed).saturating_sub(DROPPED_TAKEN.load(Ordering::Relaxed))
 }
@@ -899,6 +899,59 @@ pub(crate) fn take_dropped() -> u64 {
 /// Draws, mesh dispatches and dispatches dropped since the start.
 pub(crate) fn dropped_all() -> u64 {
     DROPPED.load(Ordering::Relaxed)
+}
+
+/// Direct and indirect draws/dispatches dropped unintentionally since the start
+/// (excludes intentional skips: BVH builder off, `DARNER_LEAVE_OUT` / RT /
+/// water policy `left_out`, and opaque sky-miss skips). Monotonic for HUD
+/// diffs (`panel.rs`) and `DARNER_HOLD_DROPPED=1` (`queue.rs`).
+pub(crate) fn real_dropped_all() -> u64 {
+    REAL_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Number of buckets in [`take_drop_reasons`].
+pub(crate) const DROP_REASONS: usize = 8;
+pub(crate) const DROP_BUILDER_OFF: usize = 0;
+pub(crate) const DROP_POLICY_LEFT_OUT: usize = 1;
+pub(crate) const DROP_SKY_MISS: usize = 2;
+pub(crate) const DROP_UNTRANSLATED: usize = 3;
+pub(crate) const DROP_MAKING: usize = 4;
+pub(crate) const DROP_NULL_PIPELINE: usize = 5;
+pub(crate) const DROP_BIND: usize = 6;
+pub(crate) const DROP_STATE_OR_OTHER: usize = 7;
+
+/// Per-reason counts of direct + indirect drops since the last call.
+pub(crate) fn take_drop_reasons() -> [u64; DROP_REASONS] {
+    std::array::from_fn(|i| {
+        let all = DROP_BY_REASON[i].load(Ordering::Relaxed);
+        all.saturating_sub(DROP_BY_REASON_TAKEN[i].swap(all, Ordering::Relaxed))
+    })
+}
+
+/// Records a drop reason (cold path only). Reasons `< DROP_UNTRANSLATED` are
+/// intentional skips; reasons `>= DROP_UNTRANSLATED` also increment
+/// [`REAL_DROPPED`].
+fn record_drop_reason(reason: usize) {
+    DROP_BY_REASON[reason].fetch_add(1, Ordering::Relaxed);
+    if reason >= DROP_UNTRANSLATED {
+        REAL_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Maps a `host_pipeline(...) == None` result to its drop reason bucket.
+fn pipeline_miss_reason(pipeline: This) -> usize {
+    match crate::pipeline::miss_kind(pipeline) {
+        Some(crate::pipeline::MissKind::LeftOut) => DROP_POLICY_LEFT_OUT,
+        Some(crate::pipeline::MissKind::Making) => DROP_MAKING,
+        Some(crate::pipeline::MissKind::Failed) => DROP_UNTRANSLATED,
+        None => DROP_NULL_PIPELINE,
+    }
+}
+
+/// Records an indirect execution rejected before `State::execute_indirect`
+/// (unsupported signature or invalid argument/count buffer range).
+pub(crate) fn record_indirect_other_drop() {
+    record_drop_reason(DROP_STATE_OR_OTHER);
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1736,6 +1789,11 @@ pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of unintentional direct + indirect drops (`>= DROP_UNTRANSLATED`).
+static REAL_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Direct + indirect drops by reason bucket ([`DROP_BUILDER_OFF`]..=[`DROP_STATE_OR_OTHER`]).
+static DROP_BY_REASON: [AtomicU64; DROP_REASONS] = [const { AtomicU64::new(0) }; DROP_REASONS];
+static DROP_BY_REASON_TAKEN: [AtomicU64; DROP_REASONS] = [const { AtomicU64::new(0) }; DROP_REASONS];
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -2798,15 +2856,15 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Result<(), usize> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Result<(), usize> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return Err(DROP_POLICY_LEFT_OUT);
         }
         // Under a sample mask: the pipeline whose pixel shader discards the
         // pixels it leaves out, once made (the plain one meanwhile).
@@ -2816,7 +2874,7 @@ impl State {
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
-            return false;
+            return Err(pipeline_miss_reason(self.pipeline as This));
         };
         // The tracking of what the host list already has (`host_roots` and the
         // rest) is valid for one recording of one host list: another list, or
@@ -2835,7 +2893,7 @@ impl State {
         }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return Err(DROP_STATE_OR_OTHER);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2856,7 +2914,7 @@ impl State {
             }
         }
         if !self.bind(list, p, false) {
-            return false;
+            return Err(DROP_BIND);
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
@@ -2889,7 +2947,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+                return Err(DROP_STATE_OR_OTHER);
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -2944,7 +3002,7 @@ impl State {
                 self.targets_epoch = list.epoch();
             }
         }
-        true
+        Ok(())
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -5365,12 +5423,16 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_left_out();
+            record_drop_reason(DROP_POLICY_LEFT_OUT);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_left_out();
+            record_drop_reason(DROP_BUILDER_OFF);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -5379,11 +5441,15 @@ impl State {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "a dispatch without a host pipeline dropped"
-            );
+            let reason = pipeline_miss_reason(self.pipeline as This);
+            if reason != DROP_POLICY_LEFT_OUT {
+                once!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    "a dispatch without a host pipeline dropped"
+                );
+            }
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            record_drop_reason(reason);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5400,6 +5466,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            record_drop_reason(DROP_BIND);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -6132,36 +6199,39 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups[0], 0);
-        let ran = if let Some(([x, y, z], _total)) = grid
-            && mesh_test() != 1
-            && mesh_kept(self.pipeline)
-            && self.prepare_for(list, false, true)
-        {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
-                    self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+        let drop_reason = if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+            crate::pipeline::note_left_out();
+            Some(DROP_POLICY_LEFT_OUT)
+        } else if let Some(([x, y, z], _total)) = grid {
+            match self.prepare_for(list, false, true) {
+                Ok(()) => match list.list.cast::<ID3D12GraphicsCommandList6>() {
+                    Ok(l6) => {
+                        #[cfg(feature = "diagnostics")]
+                        list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
+                        self.mesh_scissor(list, true);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                            list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                        }
+                        // SAFETY: an open list with the pipeline bound and a grid within host limits.
+                        unsafe { l6.DispatchMesh(x, y, z) };
+                        self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                        self.mesh_scissor(list, false);
+                        self.finish_depth_writes(list);
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                        None
                     }
-                    // SAFETY: an open list with the pipeline bound and a grid within host limits.
-                    unsafe { l6.DispatchMesh(x, y, z) };
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
-                    self.mesh_scissor(list, false);
-                    self.finish_depth_writes(list);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
+                    Err(_) => Some(DROP_STATE_OR_OTHER),
+                },
+                Err(reason) => Some(reason),
             }
         } else {
-            false
+            Some(DROP_STATE_OR_OTHER)
         };
-        if !ran {
+        if let Some(reason) = drop_reason {
             list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            record_drop_reason(reason);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6857,10 +6927,12 @@ impl State {
         } else {
             Some(vertices)
         };
-        let ran = ready
-            && expanded.is_some()
-            && (!rects || self.rectangles(list, vertices, first));
-        if ran {
+        let drop_reason = match ready {
+            Ok(()) if expanded.is_some() && (!rects || self.rectangles(list, vertices, first)) => None,
+            Ok(()) => Some(DROP_STATE_OR_OTHER),
+            Err(reason) => Some(reason),
+        };
+        if drop_reason.is_none() {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (expanded.unwrap_or(0), 0)
@@ -6888,9 +6960,10 @@ impl State {
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        if !ran {
+        if let Some(reason) = drop_reason {
             list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            record_drop_reason(reason);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7055,8 +7128,12 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
-        if ran {
+        let drop_reason = if lost {
+            Some(DROP_STATE_OR_OTHER)
+        } else {
+            self.prepare(list, true).err()
+        };
+        if drop_reason.is_none() {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -7068,9 +7145,10 @@ impl State {
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        if !ran {
+        if let Some(reason) = drop_reason {
             list.taint_queries();
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            record_drop_reason(reason);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7323,10 +7401,14 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            crate::pipeline::note_left_out();
+            record_drop_reason(DROP_POLICY_LEFT_OUT);
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::note_left_out();
+            record_drop_reason(DROP_BUILDER_OFF);
             return false;
         }
         const DRAW: u32 = 0;
@@ -7338,12 +7420,15 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            record_drop_reason(pipeline_miss_reason(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces (DARNER_RAYMISS_KEEP=1 runs it)");
+            crate::pipeline::note_left_out();
+            record_drop_reason(DROP_SKY_MISS);
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7370,6 +7455,7 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            record_drop_reason(DROP_STATE_OR_OTHER);
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
@@ -7382,6 +7468,7 @@ impl State {
         list.leave_mesh();
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
+            record_drop_reason(DROP_STATE_OR_OTHER);
             why("arguments outside title buffers");
             return false;
         };
@@ -7389,6 +7476,7 @@ impl State {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
+                    record_drop_reason(DROP_STATE_OR_OTHER);
                     why("count outside title buffers");
                     return false;
                 }
@@ -7401,10 +7489,13 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
+            record_drop_reason(DROP_STATE_OR_OTHER);
             why("no host signature");
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
+            crate::pipeline::note_left_out();
+            record_drop_reason(DROP_POLICY_LEFT_OUT);
             why("mesh draws are switched off (DARNER_MESH_TEST=skip)");
             return false;
         }
@@ -7487,6 +7578,7 @@ impl State {
                 let Some(bounded) = bounded else {
                     self.window = None;
                     self.quiet = false;
+                    record_drop_reason(DROP_STATE_OR_OTHER);
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -7557,19 +7649,21 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.window_bound", &mut mark);
         if !joined {
-            let ran = match kind {
+            let prep = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
                 MESH => self.prepare_for(list, false, true),
                 DISPATCH => {
-                    let bound = self.bind(list, p, true);
-                    if bound {
+                    if self.bind(list, p, true) {
                         note_defrag(p, None);
+                        Ok(())
+                    } else {
+                        Err(DROP_BIND)
                     }
-                    bound
                 }
-                _ => false,
+                _ => Err(DROP_STATE_OR_OTHER),
             };
-            if !ran {
+            if let Err(reason) = prep {
+                record_drop_reason(reason);
                 why("prepare failed");
                 return false;
             }
@@ -10542,5 +10636,40 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
                 assert_eq!(exec_err, None, "{label}: D3D12 execute error: {exec_err:?}");
             }
         }
+    }
+
+    #[test]
+    fn real_dropped_excludes_intentional_skips_and_breaks_down_by_reason() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::take_drop_reasons();
+        let before_real = super::real_dropped_all();
+
+        // Intentional skips must NOT increment `real_dropped_all()`.
+        super::record_drop_reason(super::DROP_BUILDER_OFF);
+        super::record_drop_reason(super::DROP_BUILDER_OFF);
+        super::record_drop_reason(super::DROP_POLICY_LEFT_OUT);
+        super::record_drop_reason(super::DROP_SKY_MISS);
+        assert_eq!(super::real_dropped_all(), before_real);
+
+        // Real unintentional drops MUST increment `real_dropped_all()` monotonically.
+        super::record_drop_reason(super::DROP_UNTRANSLATED);
+        super::record_drop_reason(super::DROP_MAKING);
+        super::record_drop_reason(super::DROP_BIND);
+        super::record_indirect_other_drop();
+        assert_eq!(super::real_dropped_all(), before_real + 4);
+
+        let counts = super::take_drop_reasons();
+        assert_eq!(counts[super::DROP_BUILDER_OFF], 2);
+        assert_eq!(counts[super::DROP_POLICY_LEFT_OUT], 1);
+        assert_eq!(counts[super::DROP_SKY_MISS], 1);
+        assert_eq!(counts[super::DROP_UNTRANSLATED], 1);
+        assert_eq!(counts[super::DROP_MAKING], 1);
+        assert_eq!(counts[super::DROP_NULL_PIPELINE], 0);
+        assert_eq!(counts[super::DROP_BIND], 1);
+        assert_eq!(counts[super::DROP_STATE_OR_OTHER], 1);
+        // Taking resets the interval deltas without resetting `real_dropped_all()`.
+        assert_eq!(super::take_drop_reasons(), [0; super::DROP_REASONS]);
+        assert_eq!(super::real_dropped_all(), before_real + 4);
     }
 }

@@ -642,6 +642,8 @@ pub(crate) struct State {
     /// Whether `targets` have already been transitioned to `RENDER_TARGET`
     /// since the last `set_targets`, `synced`, or `reset`.
     targets_synced: bool,
+    /// Host list epoch when `targets_synced` was recorded.
+    targets_epoch: u64,
     /// Last host state transitioned for `depth` (0 when invalidated).
     last_depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -980,6 +982,40 @@ pub(crate) struct BufferSweep {
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
+}
+
+impl BufferSweep {
+    /// Drops a single slot from the kept buffer sweep ranges so it stops
+    /// pinning its `Shadow` copy and stops calling `shadow::heap_used`.
+    pub(crate) fn remove_slot(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if idx < self.ranges.index.len() && self.ranges.index[idx] != u32::MAX {
+            self.ranges.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops every kept range whose `Shadow` buffer (or shared CPU staging side)
+    /// matches a raw pointer in `raws`. Returns the removed slot indices.
+    #[cfg(windows)]
+    pub(crate) fn remove_shadows(&mut self, raws: &std::collections::HashSet<usize>) -> Vec<u32> {
+        use windows::core::Interface;
+        let slots = self.ranges.slots_where(|s| {
+            raws.contains(&(s.buffer.as_raw() as usize))
+                || s.staging_raw().is_some_and(|r| raws.contains(&r))
+        });
+        for &slot in &slots {
+            self.ranges.remove(slot as usize);
+        }
+        slots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, slot: u32, shadow: std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
+        self.ranges.set(slot, Some((shadow, from, to)));
+    }
 }
 
 impl<T> HeapRanges<T> {
@@ -1935,7 +1971,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_LOOKS[0].fetch_add(1, Ordering::Relaxed);
         }
         // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
+        if host.copied_tabled(index, frame) || host.buffer_slot_tabled(index) {
             return None;
         }
         let mut view = batch.mirror_for_pass(index, heap.handle(index)?)?;
@@ -2118,6 +2154,7 @@ impl State {
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
+        self.targets_epoch = 0;
         self.last_depth_state = 0;
         self.topology = 0;
         self.topology_set = false;
@@ -2163,6 +2200,7 @@ impl State {
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
+        self.targets_epoch = 0;
         self.last_depth_state = 0;
         self.topology = 0;
         self.topology_set = false;
@@ -2344,6 +2382,7 @@ impl State {
             return;
         };
         self.targets_synced = false;
+        self.targets_epoch = 0;
         self.last_depth_state = 0;
         self.targets.clear();
         let mut views = Few::<_, 8>::default();
@@ -2499,6 +2538,7 @@ impl State {
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
+        self.targets_epoch = 0;
         self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -2861,7 +2901,8 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         const RENDER_TARGET: u32 = 0x4;
-        if !self.targets_synced {
+        let list_epoch = list.epoch();
+        if !self.targets_synced || self.targets_epoch != list_epoch {
             for &t in &self.targets {
                 list.target_written(t as This);
                 crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
@@ -2870,22 +2911,17 @@ impl State {
                 crate::readwatch::written(t as This, crate::readwatch::TARGET);
             }
             self.targets_synced = true;
+            self.targets_epoch = list.epoch();
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
-                let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
-                    DEPTH_READ | SHADER_RESOURCE
-                } else {
-                    DEPTH_READ
-                }
+            // A view or pipeline that writes neither plane keeps the texture
+            // readable for both depth/stencil testing and shader sampling
+            // (`legal_for` strips shader-resource bits if denied).
+            let depth_read_only = self.depth_state == DEPTH_READ || !p.writes_depth;
+            let state = if depth_read_only {
+                DEPTH_READ | SHADER_RESOURCE
             } else {
                 DEPTH_WRITE
             };
@@ -2904,6 +2940,9 @@ impl State {
                 crate::list::ensure_state(list, self.depth as This, state);
             });
             self.last_depth_state = state;
+            if self.targets_synced {
+                self.targets_epoch = list.epoch();
+            }
         }
         true
     }
@@ -2926,11 +2965,12 @@ impl State {
         // early texture pass sees it too; a compute dispatch may move bound
         // targets or depth to shader/UAV states, so mark them for re-sync on
         // the next draw.
-        let tested = if !compute && self.depth_state == DEPTH_READ {
+        let tested = if !compute && (self.depth_state == DEPTH_READ || !p.writes_depth) {
             self.depth
         } else {
             if compute {
                 self.targets_synced = false;
+                self.targets_epoch = 0;
                 self.last_depth_state = 0;
             }
             0
@@ -3181,9 +3221,7 @@ impl State {
                             Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
                             None => {
                                 once!("a shader reads descriptor metadata without a view heap set");
-                                if slot == darner_shader::emit::SLOT_VIEW_ADDRESSES {
-                                    return false;
-                                }
+                                return false;
                             }
                         }
                         continue;
@@ -6286,7 +6324,7 @@ impl State {
                 if crate::descriptor::host::is_texture_view(&view) {
                     host.texture_slot_tabled(index, true);
                 } else {
-                    host.slot_tabled(index);
+                    host.slot_tabled(index, true);
                 }
             }
             if let Some(key) = key {
@@ -6520,8 +6558,8 @@ impl State {
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         for k in 0..n {
                             let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
-                            if n <= 64 || group.entry(k).is_some() {
-                                host.slot_tabled(title + k);
+                            if n <= 64 || read {
+                                host.slot_tabled(title + k, read);
                             }
                             let at = table + u64::from(k) * 32;
                             if let Some(view) = crate::descriptor::view(at)
@@ -6553,8 +6591,11 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                for k in 0..n {
+                    let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
+                    if n <= 64 || read {
+                        host.slot_tabled(title + k, read);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -7192,6 +7233,7 @@ impl State {
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
+        self.targets_epoch = 0;
         self.last_depth_state = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
             self.batch = None;
@@ -8245,11 +8287,24 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::copystat::stage("rd.texture", &mut mark);
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
-            // The depth target the draw only tests is read in both ways at
-            // once: both read states, which its preparation asks for too.
+            // Keep depth-stencil textures in `DEPTH_READ | SHADER_RESOURCE`
+            // so read-only depth/stencil testing (including through placed
+            // views or after compute reads) never loses `DEPTH_READ`
+            // (`D3D12` message 538); `legal_for` strips unsupported bits.
             let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
+            let copy = crate::resource::host_copy(*resource as This);
+            let is_depth = copy.as_ref().is_some_and(|t| t.flags() & 0x2 != 0);
+            let same_tested = tested != 0
+                && (tested == *resource
+                    || (is_depth
+                        && copy
+                            .as_ref()
+                            .zip(crate::resource::host_copy(tested as This).as_ref())
+                            .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))));
+            if same_tested {
                 TESTED_DEPTH.set((tested, true));
+            }
+            let state = if is_depth || same_tested {
                 DEPTH_READ | SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE
@@ -9240,6 +9295,7 @@ mod tests {
             state.depth = 1;
             state.depth_state = 0x10;
             state.targets_synced = true;
+            state.targets_epoch = 1;
             state.last_depth_state = 0x10;
             state.set_topology(host_list, 4);
             state.set_viewports(
@@ -9286,6 +9342,7 @@ mod tests {
             assert_eq!(state.depth, 0);
             assert_eq!(state.depth_state, 0);
             assert!(!state.targets_synced);
+            assert_eq!(state.targets_epoch, 0);
             assert_eq!(state.last_depth_state, 0);
             assert_eq!(state.topology, 0);
             assert!(!state.topology_set);
@@ -10328,6 +10385,162 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         // SAFETY: `base` came from `VirtualAlloc` and all GPU work has completed.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Probes D3D12 Debug Layer rules for read-only depth/stencil draws with
+    /// `DEPTH_READ | SHADER_RESOURCE` (`0xE0`) across DSV flag combinations
+    /// (read-only DSV, depth-only read-only DSV, and `FLAG_NONE` DSV paired
+    /// with a non-writing PSO) while also sampling the depth texture as SRV.
+    #[test]
+    fn depth_read_only_dsv_and_pso_modes_under_d3d12_debug_layer() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::{Interface, s};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+
+        const SHADER: &str = r#"
+#define RS "DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL)"
+Texture2D<float> depth_tex : register(t0);
+[RootSignature(RS)]
+float4 vs(uint i : SV_VertexID) : SV_Position {
+    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.5, 1.0);
+}
+[RootSignature(RS)]
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    float d = depth_tex.Load(int3(int2(pos.xy), 0));
+    return float4(d, d, d, 1.0);
+}
+"#;
+        let vs = crate::host::compile(SHADER, s!("vs"), s!("vs_5_1")).unwrap();
+        let ps = crate::host::compile(SHADER, s!("ps"), s!("ps_5_1")).unwrap();
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let rt_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let ds_desc = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R24G8_TYPELESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..rt_desc
+        };
+        let (mut rt, mut ds): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: valid 16x16 RT and D24S8 DS texture creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt)
+                .unwrap();
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &ds_desc, D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, None, &mut ds)
+                .unwrap();
+        }
+        let (rt, ds) = (rt.unwrap(), ds.unwrap());
+        let srv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        };
+        // SAFETY: valid root signature, PSO, heaps, views, and draw.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &vs).unwrap();
+            let srv_heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&srv_heap_desc).unwrap();
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            host.device.CreateShaderResourceView(&ds, Some(&srv), srv_heap.GetCPUDescriptorHandleForHeapStart());
+            let rtv = host.rtv(Some(&rt), None);
+
+            // Read-only depth+stencil PSO (`DepthEnable=TRUE, DepthWriteMask=ZERO, StencilEnable=TRUE, StencilWriteMask=0`).
+            let keep = D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilPassOp: D3D12_STENCIL_OP_KEEP,
+                StencilFunc: D3D12_COMPARISON_FUNC_EQUAL,
+            };
+            let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: true.into(),
+                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                    DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                    StencilEnable: true.into(),
+                    StencilReadMask: 0xFF,
+                    StencilWriteMask: 0,
+                    FrontFace: keep,
+                    BackFace: keep,
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                DSVFormat: DXGI_FORMAT_D24_UNORM_S8_UINT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            let pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&pso_desc).unwrap();
+
+            let dsv_cases = [
+                ("read_only_depth_and_stencil", D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL),
+                ("read_only_depth_only", D3D12_DSV_FLAG_READ_ONLY_DEPTH),
+                ("dsv_flag_none_with_readonly_pso", D3D12_DSV_FLAG_NONE),
+            ];
+            for (label, flags) in dsv_cases {
+                let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let dsv = host.dsv(&ds, Some(&dsv_desc));
+                let list = host.new_list().unwrap();
+                let l = &list.list;
+                l.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+                l.SetGraphicsRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetGraphicsRootDescriptorTable(0, srv_heap.GetGPUDescriptorHandleForHeapStart());
+                l.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                l.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+                l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 16 }]);
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+                l.DrawInstanced(3, 1, 0, 0);
+                l.Close().unwrap();
+                let rec_err = host.log_messages();
+                assert_eq!(rec_err, None, "{label}: D3D12 recording error: {rec_err:?}");
+                host.execute(&[&list]);
+                let exec_err = host.log_messages();
+                assert_eq!(exec_err, None, "{label}: D3D12 execute error: {exec_err:?}");
+            }
         }
     }
 }

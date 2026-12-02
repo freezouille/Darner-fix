@@ -18,7 +18,7 @@ use windows::core::s;
 use super::{Host, HostList, transition};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0, flags=DATA_VOLATILE, visibility=SHADER_VISIBILITY_PIXEL)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; float solid; uint s0; uint s1; uint s2; };
 ByteAddressBuffer picture : register(t0);
 [RootSignature(RS)]

@@ -63,7 +63,7 @@ pub(crate) fn words_under() -> bool {
 }
 
 const SCATTER: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer Part : register(b0) { uint at; uint count; };
 ByteAddressBuffer pairs : register(t0);
 RWByteAddressBuffer card : register(u0);
@@ -1092,10 +1092,13 @@ impl Own {
 
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// left readable by compute shaders. Records the final non-`COMMON` state
+    /// of every touched buffer into `states` so the caller can return them to
+    /// `COMMON` before the list closes.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn record(
         &self,
         host: &Host,
@@ -1104,6 +1107,7 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
         hashed: impl Fn(&Shadow) -> bool,
+        states: &mut Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1132,6 +1136,15 @@ impl Own {
                 && (!copy_runs.is_empty() || copy.has_pairs())
             {
                 last.push(transition(&shadow.buffer, was, read));
+                state = Some(read);
+            }
+            if let Some(final_state) = state {
+                let raw = shadow.buffer.as_raw();
+                if let Some(entry) = states.iter_mut().find(|(b, _)| b.as_raw() == raw) {
+                    entry.1 = final_state;
+                } else {
+                    states.push((shadow.buffer.clone(), final_state));
+                }
             }
         }
         // SAFETY: the caller's; live objects.

@@ -1589,7 +1589,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.tags.get(&i) == Some(&super::Tag::TableLoad) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -2246,7 +2252,9 @@ impl Module {
                             }
                         },
                         Effect::Pure => {
-                            if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
+                            if self.tags.get(&i) == Some(&super::Tag::TableLoad) {
+                                barriers.on_load(PtrRoot::ConstGlobal(0));
+                            } else if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
                                 barriers.reset();
                             }
                         }
@@ -2362,6 +2370,9 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
+                if self.tags.get(&i) == Some(&super::Tag::TableLoad) {
+                    return true;
+                }
                 if effects[*f as usize] != Effect::Pure {
                     return false;
                 }
@@ -2872,6 +2883,7 @@ impl Module {
             types: &[TypeDef],
             funcs: &[Func],
             effects: &[Effect],
+            tags: &HashMap<u32, super::Tag>,
             i: u32,
         ) -> bool {
             let inst = &insts[i as usize];
@@ -2883,6 +2895,9 @@ impl Module {
                 }
                 Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) => true,
                 Op::Call(f, _) => {
+                    if tags.get(&i) == Some(&super::Tag::TableLoad) {
+                        return true;
+                    }
                     if effects[*f as usize] != Effect::Pure {
                         return false;
                     }
@@ -3023,7 +3038,7 @@ impl Module {
                     }
                 }
                 op => {
-                    let prop = if can_propagate(&self.insts, &self.types, &self.funcs, &effects, i) {
+                    let prop = if can_propagate(&self.insts, &self.types, &self.funcs, &effects, &self.tags, i) {
                         d
                     } else {
                         Demand::Any
@@ -3206,7 +3221,7 @@ impl Module {
                     }
                     _ => {
                         if !matches!(d, Demand::UnderTrue(_) | Demand::UnderFalse(_))
-                            || !can_propagate(&self.insts, &self.types, &self.funcs, &effects, i)
+                            || !can_propagate(&self.insts, &self.types, &self.funcs, &effects, &self.tags, i)
                         {
                             continue;
                         }

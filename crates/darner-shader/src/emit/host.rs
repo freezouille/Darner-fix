@@ -15,6 +15,10 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    #[cfg(test)]
+    zero_strides: std::sync::OnceLock<ID3D12Resource>,
+    #[cfg(test)]
+    stride_params: std::sync::Mutex<std::collections::HashMap<usize, Vec<u32>>>,
 }
 
 /// What the stage declares that a pipeline must match.
@@ -186,6 +190,16 @@ mod adapter_tests {
 }
 
 impl Host {
+    pub fn from_device(device: ID3D12Device) -> Self {
+        Self {
+            device,
+            #[cfg(test)]
+            zero_strides: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            stride_params: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
     /// with `warp` (or `DARNER_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
@@ -252,7 +266,13 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host {
+                device,
+                #[cfg(test)]
+                zero_strides: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                stride_params: std::sync::Mutex::new(std::collections::HashMap::new()),
+            })
         }
     }
 
@@ -276,7 +296,13 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host {
+                device,
+                #[cfg(test)]
+                zero_strides: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                stride_params: std::sync::Mutex::new(std::collections::HashMap::new()),
+            })
         }
     }
 
@@ -362,7 +388,8 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
-        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
+        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV; implicit stride/bias tables
+        // come last so adding them never shifts explicit root-parameter indices.
         let mut views: Vec<(u8, u8)> = stages
             .iter()
             .flat_map(|(s, _)| {
@@ -371,9 +398,19 @@ impl Host {
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
-        views.sort_unstable();
+        views.sort_unstable_by_key(|&(slot, kind)| {
+            (
+                kind == 1 && matches!(slot, super::SLOT_STRIDES | super::SLOT_TABLE_STRIDES),
+                slot,
+                kind,
+            )
+        });
         views.dedup();
+        let mut stride_param_indices = Vec::new();
         for (slot, kind) in views {
+            if kind == 1 && matches!(slot, super::SLOT_STRIDES | super::SLOT_TABLE_STRIDES) {
+                stride_param_indices.push(params.len() as u32);
+            }
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -448,7 +485,17 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            #[cfg(test)]
+            if !stride_param_indices.is_empty() {
+                self.stride_params
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(root.as_raw() as usize, stride_param_indices);
+            }
+            #[cfg(not(test))]
+            let _ = stride_param_indices;
+            Ok(root)
         }
     }
 
@@ -859,6 +906,70 @@ pub struct Draw<'a> {
 
 #[cfg(test)]
 impl Host {
+    /// Zeroed upload buffer of `SLOT_STRIDES_COUNT` dwords reused as the default
+    /// `SLOT_STRIDES` / `SLOT_TABLE_STRIDES` binding when a test does not pass
+    /// an explicit stride/bias table.
+    fn zero_strides_va(&self) -> Result<u64, String> {
+        if let Some(buf) = self.zero_strides.get() {
+            // SAFETY: live D3D12 buffer owned by `self`.
+            return Ok(unsafe { buf.GetGPUVirtualAddress() });
+        }
+        let bytes = u64::from(super::SLOT_STRIDES_COUNT) * 4;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed upload buffer; zero-filled below before use.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut r,
+                )
+                .map_err(err)?;
+            let buf = r.ok_or_else(|| "no zero strides buffer".to_string())?;
+            let mut p = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut p)).map_err(err)?;
+            std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
+            buf.Unmap(0, None);
+            let _ = self.zero_strides.set(buf);
+            Ok(self.zero_strides.get().unwrap().GetGPUVirtualAddress())
+        }
+    }
+
+    fn default_stride_params(&self, root: &ID3D12RootSignature, roots: &[(u32, Root)]) -> Vec<u32> {
+        let Some(params) = self
+            .stride_params
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(root.as_raw() as usize))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        params
+            .into_iter()
+            .filter(|p| !roots.iter().any(|(bound, _)| bound == p))
+            .collect()
+    }
+
     /// Draws one triangle into an RGBA32F target and returns its texels.
     pub fn draw(
         &self,
@@ -1083,8 +1194,36 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
+                    Root::View { srv: true, data } => {
+                        let bytes = ((data.len() * 4).max(4)) as u64;
+                        let b = make(
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            &buf_desc(bytes),
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                            None,
+                        )?;
+                        let mut p = std::ptr::null_mut();
+                        b.Map(0, None, Some(&mut p)).map_err(err)?;
+                        if !data.is_empty() {
+                            std::ptr::copy_nonoverlapping(
+                                data.as_ptr().cast::<u8>(),
+                                p.cast::<u8>(),
+                                data.len() * 4,
+                            );
+                        } else {
+                            std::ptr::write_bytes(p.cast::<u8>(), 0, 4);
+                        }
+                        b.Unmap(0, None);
+                        list.SetGraphicsRootShaderResourceView(*param, b.GetGPUVirtualAddress());
+                        keep.push(b);
+                    }
+                    Root::View { srv: false, .. } | Root::Uav(_) => {
+                        return Err("root views in a draw".into());
+                    }
                 }
+            }
+            for param in self.default_stride_params(root, &d.roots) {
+                list.SetGraphicsRootShaderResourceView(param, self.zero_strides_va()?);
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -1768,6 +1907,9 @@ impl Host {
                         uavs.push((b, None, n, rb));
                     }
                 }
+            }
+            for param in self.default_stride_params(root, &d.roots) {
+                list.SetComputeRootShaderResourceView(param, self.zero_strides_va()?);
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);

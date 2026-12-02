@@ -93,8 +93,18 @@ const SETTINGS: &[(&str, &str)] = &[
     // writes count as console_same, which the host leaves undefined; an activation discards the
     // whole texture where the console loses one page).
     // ("DARNER_ALIAS_TARGETS", "2"),
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("DARNER_PAGE_BUFFERS", "3"),
+    // Page buffers mode 3: the windows' CPU side only reserved and their shader side held page by
+    // page, not one buffer each in the PC's memory shared with the card. Off in the 2026-12-01
+    // test build while its rainbow textures were bisected, then on for 20 GB PCs only. City
+    // flights, RTX 5070, 2026-12-02, four runs: 15.8-16.3 fps against 15.7-16.0, commit 2.7-2.9 GB
+    // and shared-with-card 1.9-2.3 GB lower, flicker counts no higher, recordings clean. #94
+    // (96 GB PC) had 12.2 GB of these buffers in shared memory.
+    ("DARNER_PAGE_BUFFERS", "3"),
+    // Write-watch askings of one submission joined over the gap their measured cost gives, not a
+    // fixed 512 KiB (only how ranges are grouped, not what is asked). City flights, RTX 5070,
+    // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting
+    // thread's asking 27.5 ms a frame against 30.1, flicker counts the same.
+    ("DARNER_ASK_JOIN_COST", "1"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_PACK_SMALL", "1"),
@@ -198,6 +208,34 @@ const SETTINGS: &[(&str, &str)] = &[
     // to a point on every card, Series S and X, RT on and off (#4028 #4055
     // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
     // note in shadow.rs describes. Their gain was 1 fps.
+    // A contributor's performance settings (CREDITS.md, the "scarlett" branch): the graphics-heap
+    // twin, 256-byte constant buffers at level 1, the watched write sites and shared texture copies.
+    // Native 1440p DLAA city flights, RTX 5070, 2026-12-02: 16.3 fps against 14.1 (+15 %), the
+    // same flicker counts, no deaths in 8 runs. Level 2 of CBV_ALIGN stays off (two deaths: the
+    // title's material heap ran out).
+    ("DARNER_HEAP_TWIN", "1"),
+    ("DARNER_CBV_ALIGN", "1"),
+    ("DARNER_WRITE_SITES", "auto"),
+    ("DARNER_ALIAS_SHARE", "1"),
+    // The rest of the Scarlett tree's defaults, the build the player played (2026-12-02): split
+    // sending (mode 1), the present queue, the title's threads left to Windows' scheduler (its
+    // `fast` mapping measured 4.7 ms a frame slower on an i9-13900K), and GPU writes into
+    // non-coherent graphics memory not copied back. Flights 2026-12-02 (city route, two each):
+    // 15.39/15.32 fps against 13.40/14.66 without them, flicker 11/29 against 23/27, no deaths.
+    // A player's report (Codeberg, 2026-12-02): SUBMIT_SPLIT=1 alone took submit-thread prep from
+    // 43.4 to 27.3 ms over 32 minutes in the world, frames over 50 ms from 8.5/s to 2.2/s.
+    // Split sending and the present queue are off again (user's play of the 79548f7e test build,
+    // 2026-12-02): with them, distant trees flickered out now and then; `--set
+    // DARNER_SUBMIT_SPLIT=0 --set DARNER_PRESENT_QUEUE=0` took that away, NONCOHERENT_NO_BACK=0 did
+    // not. `--set DARNER_SUBMIT_SPLIT=1` (and PRESENT_QUEUE=1) has them for measuring.
+    ("DARNER_TITLE_AFFINITY", "free"),
+    ("DARNER_NONCOHERENT_NO_BACK", "1"),
+    // The wave-wide programs the skip list leaves out (the temporal resolves and the SSR
+    // pre-pass: 71883e40620a567a, 7168dd781ca7efb9, 34992f2b65a789a5) folded exactly with an LDS
+    // barrier, so they translate instead of being dropped: their absence left reflections
+    // smeared and ghosting (#74, #41). City flights 2026-12-02: 15.22/14.31 fps against 15.29, no
+    // deaths, recordings clean (no garbage on glass or cars). Part of the shader cache key.
+    ("DARNER_EXACT64", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -210,6 +248,73 @@ const SETTINGS: &[(&str, &str)] = &[
 /// card the host device is made on. Cleared, the caches and saves went to
 /// `%LOCALAPPDATA%` with `DARNER_HOME` set (#472), and a named card was
 /// passed over for the one with the most memory.
+/// PCs with at most this much RAM are small for tmpfs mirrors ([`linux_tmpfs_mirrors`]).
+const LOW_RAM_GB: u64 = 20;
+
+/// The PC's physical memory in GB (rounded up: a "16 GB" PC reports a little less).
+#[cfg(windows)]
+fn pc_ram_gb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a sized structure of ours.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then(|| status.ullTotalPhys.div_ceil(1 << 30))
+}
+
+#[cfg(not(windows))]
+fn pc_ram_gb() -> Option<u64> {
+    None
+}
+
+/// Linux (Proton/Wine): the CPU mirrors (`DARNER_CARD_CPU_FILE`) go to tmpfs, `/dev/shm`, when
+/// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. Codeberg #144
+/// (RTX 5070 Ti, 32 GB, btrfs with zstd): ~3,800 mapped-shared mirror files on btrfs put 28-31% of
+/// the game's CPU in the kernel (btrfs_page_mkwrite spin locks, TLB-flush interrupts); on
+/// /dev/shm 12-15%, prep median/p90 32/105 -> 20/31 ms, fps p10 9.8 -> 21.7. Pages of a shared
+/// file mapping take RAM on either; tmpfs only never writes them to a disk, so small-RAM PCs keep
+/// the cache folder. `DARNER_MIRRORS_TMPFS=0` keeps it too.
+#[cfg(windows)]
+pub(crate) fn linux_tmpfs_mirrors() -> Option<std::path::PathBuf> {
+    if std::env::var("DARNER_MIRRORS_TMPFS").as_deref() == Ok("0") || !crate::on_wine() {
+        return None;
+    }
+    // Wine maps the Linux root to Z:.
+    let shm = std::path::Path::new(r"Z:\dev\shm");
+    let room_gb = free_gb(shm)?;
+    if !pc_ram_gb().is_some_and(|gb| gb > LOW_RAM_GB) || room_gb < TMPFS_ROOM_GB {
+        return None;
+    }
+    let folder = shm.join("darner-cpu-mirrors");
+    std::fs::create_dir_all(&folder).ok()?;
+    // Files of a run that crashed stay in RAM until removed; the previous process is gone
+    // (`lifecycle::wait_for_previous` ran before this).
+    for entry in std::fs::read_dir(&folder).ok()?.flatten() {
+        let _ = std::fs::remove_file(entry.path());
+    }
+    println!("cpu mirrors    on tmpfs (/dev/shm, {room_gb} GB free): no disk file system locks (DARNER_MIRRORS_TMPFS=0 for the cache folder)");
+    Some(folder)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn linux_tmpfs_mirrors() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Free space tmpfs needs for the mirrors: Series S flights used ~3.3 GB of them (#144).
+const TMPFS_ROOM_GB: u64 = 8;
+
+#[cfg(windows)]
+fn free_gb(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    if !path.is_dir() {
+        return None;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and one out value of ours; the others may be null.
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free >> 30)
+}
+
 const KEPT: &[&str] = &[
     "DARNER_HOME",
     "DARNER_ADAPTER",
@@ -321,6 +426,14 @@ pub(crate) struct Play {
 }
 
 /// What a preload is, said before it begins.
+/// Play mode's default switches, `NAME=VALUE` a line ([`SETTINGS`]): `darner play-defaults`, read
+/// by `scripts\play-nvidia.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
+pub(crate) fn print_defaults() {
+    for (name, value) in SETTINGS {
+        println!("{name}={value}");
+    }
+}
+
 pub(crate) fn explain_preload() {
     println!();
     println!("Preloading shaders: every shader of the title is translated, then the pipelines the game");
@@ -2059,6 +2172,24 @@ mod tests {
 
     /// An older settings file loses its engine switches once (if the player says yes) and
     /// keeps every other line; a file of this version is left as it is.
+    /// #205: the PowerShell launcher takes play mode's defaults from `darner play-defaults`;
+    /// its own table must not set any of them to something else (the menu and `-More` still can).
+    #[test]
+    fn the_powershell_launcher_sets_no_play_default_differently() {
+        let script = include_str!("../../../scripts/play-nvidia.ps1");
+        let table = &script[script.find("$settings = @{").unwrap()..];
+        let table = &table[..table.find("\n}").unwrap()];
+        for line in table.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            for part in line.split(';') {
+                let Some((name, value)) = part.split_once('=') else { continue };
+                let (name, value) = (name.trim(), value.trim().trim_matches('\''));
+                if let Some((_, ours)) = SETTINGS.iter().find(|(n, _)| *n == name) {
+                    assert_eq!(value, *ours, "scripts\\play-nvidia.ps1 sets {name}={value}, play mode {name}={ours}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
         let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\n";

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -568,6 +568,13 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
+    // In the trail a device removal reports: a pipeline first drawn with just before a removal
+    // is the first suspect (#297: two mesh shaders first bound 13 s before it).
+    #[cfg(windows)]
+    crate::host::trail(|| {
+        let shaders: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        format!("first bind, frame {frame}: [{}]", shaders.join(", "))
+    });
     #[cfg(windows)]
     loose_trace::first_bind(this, p.trace_creation, &p.shaders);
 }
@@ -576,6 +583,11 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
+/// Whether the title pipeline `this` is left out on purpose (`make::left_out`).
+pub(crate) fn is_left_out(this: This) -> bool {
+    !this.is_null() && make::is_left_out(&pipeline(this).host)
+}
+
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
@@ -652,26 +664,6 @@ pub(crate) fn library_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [&library::MADE, &library::MAKE_US, &library::LOADED, &library::LOAD_US]
         .map(|c| c.load(Relaxed))
-}
-
-/// Why [`host_pipeline`] returned `None` for a non-null title pipeline.
-#[cfg(windows)]
-pub(crate) use make::MissKind;
-
-/// Classifies why [`host_pipeline`] returned `None` (`None` when no title
-/// pipeline was bound).
-#[cfg(windows)]
-pub(crate) fn miss_kind(this: This) -> Option<MissKind> {
-    if this.is_null() {
-        return None;
-    }
-    Some(make::miss_kind(&pipeline(this).host))
-}
-
-/// Records an intentionally skipped draw or dispatch that bypassed [`ready`].
-#[cfg(windows)]
-pub(crate) fn note_left_out() {
-    make::note_left_out();
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last
@@ -898,11 +890,6 @@ pub(crate) extern "system" fn create_compute_x(
     compute(desc, iid, out, true)
 }
 
-/// The largest part of a console pipeline that is believed (the biggest seen
-/// is 127 KiB of code).
-#[allow(dead_code)]
-const MAX_LOOSE_PART: usize = 16 << 20;
-
 /// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
 /// the console compiler stores a compute program that another compiler made
 /// (`darner_shader::native::fspx_program` reads it back).
@@ -937,61 +924,6 @@ fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
     out.extend(size.to_le_bytes());
     out.extend(fspx);
     out
-}
-
-/// The container of a description of device method 0x218: the root signature
-/// and (address, size) pairs of a compute pipeline's registers (0x1c bytes),
-/// hash (0x14), GFX10 code and program metadata, then its registers again.
-/// `None` when a part is missing or implausible.
-///
-/// # Safety
-/// Every pair names bytes of the title that are mapped.
-#[allow(dead_code)]
-unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
-    let part = |at: usize| -> Option<&[u8]> {
-        let (address, size) = (desc[at], desc[at + 1] as usize);
-        // SAFETY: the caller's.
-        (address != 0 && (1..=MAX_LOOSE_PART).contains(&size))
-            .then(|| unsafe { std::slice::from_raw_parts(address as *const u8, size) })
-    };
-    Some(fspx_container(&[(0, part(1)?), (1, part(3)?), (6, part(5)?), (7, part(7)?)]))
-}
-
-/// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
-/// whose console parts come loose, not in a container. They are put into one
-/// and the pipeline goes on as any other.
-#[allow(dead_code)]
-pub(crate) extern "system" fn create_loose_compute(
-    _: This,
-    desc: *const [u64; 11],
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    // Off unless `DARNER_LOOSE_COMPUTE=1`. Answering `E_NOTIMPL` is not going without the
-    // pipeline: the title then makes it from a container through method 0x1f0
-    // ([`create_compute_x`]), and those containers translate far better than the loose
-    // parts do (a play session: 765 compute programs translated with the fallback, 225
-    // with this, and 3 % of the draws dropped for want of a host pipeline against 29 %).
-    // A 0x218 that succeeds makes the title skip the fallback.
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("DARNER_LOOSE_COMPUTE").is_some_and(|v| v == "1")) {
-        return E_NOTIMPL;
-    }
-    // SAFETY: the title passes a description (null is tolerated); its pairs
-    // name its own mapped bytes.
-    let container = unsafe { desc.as_ref().and_then(|desc| loose_compute(desc)) };
-    let Some(container) = container else {
-        return E_INVALIDARG;
-    };
-    hand_out(
-        vec![shader("compute", &container)],
-        #[cfg(windows)]
-        None,
-        #[cfg(windows)]
-        None,
-        iid,
-        out,
-    )
 }
 
 /// One stage of a deserialize description: the native code and its

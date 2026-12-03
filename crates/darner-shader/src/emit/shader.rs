@@ -33,16 +33,21 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride (up to 64 MiB;
-/// D3D12 structured buffer strides are at most 2048 bytes).
-pub const VIEW_STRIDE_BITS: u32 = (1 << 26) - 1;
-/// Bit shift of the 4-bit view-start byte bias (`0..=15`) inside a
-/// [`SLOT_STRIDES`] / [`SLOT_TABLE_STRIDES`] dword, for buffer views that start
-/// off a 16-byte boundary.
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_START_SHIFT) - 1;
+/// Byte remainder of a structured view made raw from the preceding 16-byte boundary.
 pub const VIEW_START_SHIFT: u32 = 26;
-/// Mask of the 4-bit view-start byte bias (`0..=15`) after shifting right by
-/// [`VIEW_START_SHIFT`].
-pub const VIEW_START_MASK: u32 = 0xF;
+pub const VIEW_START_MASK: u32 = 15 << VIEW_START_SHIFT;
+/// Outside every widened view, with space for a subword access's second dword.
+pub const VIEW_START_OUTSIDE: u32 = !15;
+
+/// 2026-11-29: structured views at dword-aligned starts between two multiples
+/// of 16 are raw on the original buffer, with the start remainder added by
+/// the shader. DARNER_VIEW_START_REMAINDER=0 restores both old paths.
+pub fn view_start_remainder() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_REMAINDER").is_none_or(|v| v != "0"))
+}
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -51,14 +56,6 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-
-/// Whether raw and structured buffer views starting off a 16-byte boundary add
-/// their per-slot byte bias from `SLOT_STRIDES` / `SLOT_TABLE_STRIDES`
-/// (`DARNER_VIEW_START=0` disables; on by default).
-pub fn view_start() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START").is_none_or(|v| v != "0"))
-}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -206,8 +203,11 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    // DXIL.rst / DxilConstants.h: both candidate matrices (186, 187), then both committed
+    // ones (188, 189). These two were swapped, so a committed hit's object-to-world rows read
+    // the candidate's world-to-object matrix (interior light flicker with hardware RT, #214).
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;

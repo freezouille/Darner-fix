@@ -434,10 +434,13 @@ pub fn init(asked: &Asked) -> Available {
                     folder = %asked.dir.display(),
                     "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
                 );
+                // Files there that did not start (a failed signature check, slInit refused) are
+                // not "not found": players looked and found them.
+                let there = asked.dir.join(INTERPOSER).is_file();
                 InitOutcome {
                     available: Available::default(),
-                    no_dlss: asked.dlss.then_some(NoDlss::FilesMissing),
-                    no_dlss_fg: asked.framegen.then_some(NoDlssFg::FilesMissing),
+                    no_dlss: asked.dlss.then_some(if there { NoDlss::Other(-1) } else { NoDlss::FilesMissing }),
+                    no_dlss_fg: asked.framegen.then_some(if there { NoDlssFg::Other(-1) } else { NoDlssFg::FilesMissing }),
                 }
             }
         }
@@ -634,6 +637,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             // A card that has it can still be refused for an OS or driver reason not named.
             NoDlssFg::Card if dlss_framegen_card(&f.adapter) => lines.push("DLSS FRAME GEN: UNAVAILABLE (CHECK HAGS AND LOG)".into()),
             NoDlssFg::Card => lines.push("DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)".into()),
+            NoDlssFg::Other(-1) => lines.push("DLSS FRAME GEN: NVIDIA FILES DID NOT START (SEE THE LOG)".into()),
             NoDlssFg::Other(_) => lines.push("DLSS FRAME GEN: NOT AVAILABLE (SEE THE LOG)".into()),
         }
     }
@@ -861,9 +865,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
+    let repeat = if kind == abi::LOG_ERROR || kind == abi::LOG_WARN { log_repeat(text) } else { Some(1) };
     match kind {
         abi::LOG_ERROR => {
-            tracing::error!(target: "streamline", "{text}");
+            if let Some(times) = repeat {
+                if times == 1 {
+                    tracing::error!(target: "streamline", "{text}");
+                } else {
+                    tracing::error!(target: "streamline", "{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)");
+                }
+            }
             if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
                 CHECK_PRESENT_MISSING.store(true, Relaxed);
             }
@@ -871,9 +882,45 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
                 ngx_evaluate_failed(text);
             }
         }
-        abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        abi::LOG_WARN if !noise => match repeat {
+            Some(1) => tracing::warn!(target: "streamline", "{text}"),
+            Some(times) => tracing::warn!(target: "streamline", "{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)"),
+            None => {}
+        },
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
+}
+
+/// A message Streamline repeats is logged the first time and then every this many times: on
+/// Proton "setDynamicMFGParams failed" came every frame, 68,876 lines of a 73 MB log (#111).
+const LOG_REPEAT_EVERY: u64 = 1000;
+
+/// How many times this message has been said (`Some`) when it is to be logged, `None` when not.
+/// Messages are told apart without Streamline's own leading `[time][tid]...` marks.
+fn log_repeat(text: &str) -> Option<u64> {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    let key = message_key(text);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    // A bound on distinct messages kept: past it, new ones are logged without counting.
+    if seen.len() >= 4096 && !seen.contains_key(key) {
+        return Some(1);
+    }
+    let times = seen.entry(key.to_owned()).or_insert(0);
+    *times += 1;
+    (*times == 1 || (*times).is_multiple_of(LOG_REPEAT_EVERY)).then_some(*times)
+}
+
+/// `text` without its leading bracketed marks, which change with every message.
+fn message_key(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('[') {
+        match after.find(']') {
+            Some(end) => rest = after[end + 1..].trim_start(),
+            None => break,
+        }
+    }
+    rest
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -1029,6 +1076,30 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
 /// [`highest_shader_model`] does, and for the same reason in a process of its own
 /// (`darner hardware-rt`). `None`: no device.
 pub fn card_hardware_rt() -> Option<bool> {
+    Some(crate::hwrt::supported(&game_device()?))
+}
+
+/// Whether the game's card offers GPU upload heaps (memory of its own the CPU maps: Resizable
+/// BAR, and a Windows and driver that have them), asked of a device of our own; `None`: no
+/// device.
+pub fn card_upload_heaps() -> Option<bool> {
+    let device = game_device()?;
+    let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: writes `options` of the given size.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+            .is_ok()
+    };
+    Some(ok && options.GPUUploadHeapSupported.as_bool())
+}
+
+/// A device on the game's card (else the first adapter), for the questions above.
+fn game_device() -> Option<ID3D12Device> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     let (adapter, _) = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
@@ -1041,7 +1112,7 @@ pub fn card_hardware_rt() -> Option<bool> {
         }
         device?
     };
-    Some(crate::hwrt::supported(&device))
+    Some(device)
 }
 
 /// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`
@@ -1249,6 +1320,58 @@ pub(crate) fn upscaled_lately() -> Option<(&'static str, [u32; 2], [u32; 2], Opt
         let letter = (preset > 0 && preset <= 26).then(|| char::from(b'A' + (preset - 1) as u8));
         (plan::sl_mode_name(mode), render, output, letter)
     })
+}
+
+/// The PC FidelityFX upscaler, for the F3 panel: `None` before a context was
+/// made, then AMD's provider version behind it (such as "4.1.2"; `None` where
+/// AMD did not say).
+static HOST_UPSCALER: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// When the PC FidelityFX upscaler last upscaled: milliseconds since
+/// `host_upscale_epoch`, plus one (0: never).
+static HOST_UPSCALED_AT: AtomicU64 = AtomicU64::new(0);
+
+fn host_upscale_epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// The scale the PC FidelityFX upscaler's scene was set to at the start.
+static HOST_UPSCALE_MODE: OnceLock<Mode> = OnceLock::new();
+
+/// The scale the PC FidelityFX upscaler's scene was set to (the app's `DARNER_DLSS_MODE`, as
+/// it settled it for the console and output).
+pub fn host_upscale_mode(mode: Mode) {
+    let _ = HOST_UPSCALE_MODE.set(mode);
+}
+
+/// A PC FidelityFX upscaler context was made, with AMD's provider `version`.
+pub fn host_upscaler_made(version: Option<String>) {
+    *HOST_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(version);
+}
+
+/// Once a PC FidelityFX upscaler context was made: its provider version ("?"
+/// where AMD did not say which), its scale, and whether it upscaled in the
+/// last two seconds.
+pub(crate) fn host_upscaler() -> Option<(String, Option<Mode>, bool)> {
+    let version = HOST_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let at = HOST_UPSCALED_AT.load(Relaxed);
+    let now = host_upscale_epoch().elapsed().as_millis() as u64 + 1;
+    let upscaling = at != 0 && now.saturating_sub(at) < 2000;
+    Some((version.unwrap_or_else(|| "?".to_owned()), HOST_UPSCALE_MODE.get().copied(), upscaling))
+}
+
+/// The render width over the output width of the last DLSS upscaling, as bits
+/// (0: none yet).
+static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+
+/// The scene's width over the display's width while DLSS is on: that of the
+/// last upscaling, else the asked mode's scale; `None` without DLSS
+/// (`crate::mip_bias`, read at each sampler made: two atomic loads).
+pub(crate) fn render_ratio() -> Option<f32> {
+    let plan = PLAN.get().filter(|p| p.dlss)?;
+    let last = f32::from_bits(RENDER_RATIO.load(Relaxed));
+    Some(if last > 0.0 { last } else { plan.asked.mode.scale() })
 }
 
 pub fn upscaling() -> bool {
@@ -1602,6 +1725,7 @@ pub fn record_host_upscale(
         }
         if record(&host.list, textures) {
             crate::external::output_written(up.resources[OUTPUT].0);
+            HOST_UPSCALED_AT.store(host_upscale_epoch().elapsed().as_millis() as u64 + 1, Relaxed);
             if fsr::noting() {
                 note(host, &up, id, false);
             }
@@ -2402,6 +2526,9 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
+    if output[0] > 0 {
+        RENDER_RATIO.store((camera.render[0] as f32 / output[0] as f32).to_bits(), Relaxed);
+    }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     // `DARNER_DLSS_PLANES_ORDER=1` (read once, off by default; from
     // stasadance's PR #3743 on the old GitHub repo, a48d4df058 + 29cdc4af46): the nearer
@@ -3101,10 +3228,12 @@ pub(crate) fn set_framegen(times: u32) {
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
-    match framegen_reading() {
-        FramegenReading::Dlss(Some(per)) => per.max(1),
-        FramegenReading::Fsr => 2,
-        _ => 1,
+    if let Some(per) = fsr::shown_per_frame() {
+        return per;
+    }
+    match FG_PER.load(Relaxed) {
+        FG_DISABLED | FG_AWAITING_SAMPLE => 1,
+        count => (count as u32).max(1),
     }
 }
 
@@ -3112,15 +3241,19 @@ pub(crate) enum FramegenReading {
     Off,
     /// The latest count reported by Streamline after presenting.
     Dlss(Option<u32>),
-    /// The FSR backend enables 2x but exposes no presented-frame counter.
-    Fsr,
+    /// The FSR backend enables 2x but exposes no presented-frame counter: the
+    /// version of AMD's frame generation provider, where AMD said which.
+    Fsr(Option<String>),
+    /// FSR 4 frame generation asked for, but left off: the swap chain is HDR.
+    FsrOffHdr,
 }
 
 pub(crate) fn framegen_reading() -> FramegenReading {
     if fsr::shown_per_frame().is_some() {
-        return FramegenReading::Fsr;
+        return FramegenReading::Fsr(fsr::generator_version());
     }
     match FG_PER.load(Relaxed) {
+        FG_DISABLED if fsr::hdr_refused() => FramegenReading::FsrOffHdr,
         FG_DISABLED => FramegenReading::Off,
         FG_AWAITING_SAMPLE => FramegenReading::Dlss(None),
         count => FramegenReading::Dlss(Some(count as u32)),
@@ -3723,6 +3856,16 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_streamline_message_is_logged_first_then_every_thousandth() {
+        let line = |ms: u32| format!("[14-16-19][streamline][error][tid:1460][2s:{ms}ms:799us]rsync.cpp:660[test-only] RSYNC: failed with status 1");
+        assert_eq!(message_key(&line(714)), "rsync.cpp:660[test-only] RSYNC: failed with status 1");
+        assert_eq!(message_key("no marks here"), "no marks here");
+        assert_eq!(message_key("[unclosed mark"), "[unclosed mark");
+        let logged: Vec<u64> = (0..2500).filter_map(|i| log_repeat(&line(i))).collect();
+        assert_eq!(logged, [1, 1000, 2000]);
+    }
 
     #[test]
     fn an_unreadable_dll_is_not_called_badly_signed() {

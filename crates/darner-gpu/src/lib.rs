@@ -278,6 +278,8 @@ pub mod root;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod mip_bias;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 mod sampled;
@@ -306,6 +308,12 @@ pub mod signature;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+/// The PC's card, memory and monitor, and the F1 settings picked from them.
+#[cfg(windows)]
+pub mod rig;
+/// The F1 menu's rows, presets and settings file, for a launcher.
+#[cfg(windows)]
+pub mod settings;
 pub mod title_window;
 #[cfg(windows)]
 pub mod upscale_fallback;
@@ -314,9 +322,11 @@ mod sharpen;
 mod stall;
 mod switch;
 mod hot;
-// Also in builds with the `ab` feature alone (A/B in a release build).
+// Also in builds with the `ab` feature alone (A/B in a release build). Public (hidden) so that
+// `toggled!` and `asked_for!`, which reach `$crate::ab`, work in the crates that use darner-gpu.
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
-mod ab;
+#[doc(hidden)]
+pub mod ab;
 
 /// Whether `switch` is on now, if `DARNER_AB` names it (switches another
 /// crate reads, as `darner-hle` the title's processors).
@@ -455,7 +465,7 @@ pub use shadow::{
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_card_owned, title_memory_freed, title_memory_made_real,
-    title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
+    title_memory_by_range, title_memory_freed_gathered, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
     stream_written as stream_memory_written, writing as kernel_will_write, Remapping,

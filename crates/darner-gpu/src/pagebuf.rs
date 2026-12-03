@@ -410,29 +410,6 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 /// memory.
 static HEAPS_GIVEN_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `DARNER_PAGE_PACK=1` (off): tiles are taken from the fullest heaps first (fewest free tiles),
-/// not from the first heap by place. A heap goes back only once every tile of it is free
-/// ([`give_back_locked`]), and in mode 3 a window's tiles keep their memory while it lives, so
-/// tiles taken from the first heap that has any scattered the windows over every heap: when
-/// windows went, their heaps were left part used and none came back. RTX 4080, log
-/// darner-nvidia-20261203-144725 (mode 3, windows past the card's line): tiles in the PC's memory
-/// 807 -> 2581 -> 2108 MB over 70 minutes while the heaps there only grew, 960 -> 3968 MB (62),
-/// 1.86 GB free inside them at the end, the PC at 16 MB free and its commit at 266 MB left. Taken
-/// from the fullest heaps, the emptiest ones get nothing new and drain as their windows go, and
-/// go back. Nothing is moved: only which free tile a new one is.
-fn pack_fullest() -> bool {
-    crate::asked_for!("DARNER_PAGE_PACK")
-}
-
-/// The places of the heaps to take tiles from, in turn: by place, or with `pack` the fullest
-/// first (fewest free tiles; ties by place). `candidates`: (place, free tiles).
-fn heap_order(mut candidates: Vec<(usize, u32)>, pack: bool) -> Vec<usize> {
-    if pack {
-        candidates.sort_by_key(|&(place, free)| (free, place));
-    }
-    candidates.into_iter().map(|(place, _)| place).collect()
-}
-
 /// A run of tiles taken from the pool: the heap's place, the heap, the
 /// first tile, the tiles, and whether the heap is on the card.
 struct Run {
@@ -635,13 +612,13 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
         match stage {
             0 | 2 => {
                 let card = stage == 0;
-                let candidates: Vec<(usize, u32)> = (0..pool.len())
+                let fits: Vec<(usize, u32)> = (0..pool.len())
                     .filter_map(|at| {
-                        let h = pool[at].as_ref()?;
-                        (h.card == card && (place != Where::Direct || h.cpu != 0)).then(|| (at, h.free_tiles()))
+                        let h = pool[at].as_ref().filter(|h| h.card == card && (place != Where::Direct || h.cpu != 0))?;
+                        Some((at, h.free_tiles()))
                     })
                     .collect();
-                for at in heap_order(candidates, pack_fullest()) {
+                for at in heap_order(fits, pack_heaps()) {
                     if let Some(h) = pool[at].as_mut() {
                         cut(h, at, &mut left, &mut runs);
                     }
@@ -686,6 +663,29 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
         return None;
     }
     Some(runs)
+}
+
+/// `DARNER_PAGE_PACK=1` (off, under test): tiles are taken from the fullest heaps
+/// first, so the emptier ones drain and go back whole ([`give_back`] lets a heap go
+/// only when every tile of it is free). In place order, a 2 h 40 min run ended with
+/// 3.8 GB of tiles spread over 5.7 GB of heaps in the PC's memory. (Darner-fix, RTX 4080, log
+/// darner-nvidia-20261203-144725, mode 3: tiles in the PC's memory 807 -> 2581 -> 2108 MB over 70
+/// minutes while the heaps there only grew, 960 -> 3968 MB (62), 1.86 GB free inside them at the
+/// end. With it, log 190458: 4 heaps went back, but about 900 MB stayed free inside 22 heaps after
+/// the peak, the tiles of live windows keeping each heap: nothing is moved, only which free tile a
+/// new one is.)
+fn pack_heaps() -> bool {
+    crate::asked_for!("DARNER_PAGE_PACK")
+}
+
+/// The order heaps (place, free tiles) are taken from: by place, or with `pack`
+/// the fullest first (fewest free tiles; a full heap has none to give).
+fn heap_order(mut fits: Vec<(usize, u32)>, pack: bool) -> Vec<usize> {
+    if pack {
+        fits.retain(|&(_, free)| free > 0);
+        fits.sort_by_key(|&(at, free)| (free, at));
+    }
+    fits.into_iter().map(|(at, _)| at).collect()
 }
 
 /// Gives runs (the heap's place, first tile, tiles) back; runs that touch
@@ -2146,7 +2146,7 @@ pub(crate) fn line() -> String {
         free[1] >> 20,
         HEAPS_GIVEN_BACK[0].load(Ordering::Relaxed),
         HEAPS_GIVEN_BACK[1].load(Ordering::Relaxed),
-        u8::from(pack_fullest())
+        u8::from(pack_heaps())
     ));
     out
 }
@@ -2232,17 +2232,6 @@ mod tests {
     use super::*;
     use crate::host::{compile, host, transition};
     use windows::core::s;
-
-    #[test]
-    fn heaps_are_taken_by_place_or_fullest_first() {
-        let candidates = vec![(0, 900), (1, 3), (2, 1024), (3, 3), (4, 0)];
-        // As before: by place.
-        assert_eq!(super::heap_order(candidates.clone(), false), vec![0, 1, 2, 3, 4]);
-        // `DARNER_PAGE_PACK=1`: fewest free tiles first, ties by place; the emptiest heaps last,
-        // so they drain and go back.
-        assert_eq!(super::heap_order(candidates, true), vec![4, 1, 3, 0, 2]);
-        assert!(super::heap_order(Vec::new(), true).is_empty());
-    }
 
     #[test]
     fn zeros_sees_every_byte() {
@@ -3226,6 +3215,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// 256 MiB each: committed; reserved over PC tiles in order; the same tiles shuffled; reserved
     /// over tiles on the card. The reserved buffer over PC tiles must read at least 0.7 times as
     /// fast as the committed one.
+    /// `DARNER_PAGE_PACK`: the fullest heaps give tiles first, full ones are passed by;
+    /// without it, the pool's order.
+    #[test]
+    fn packing_takes_tiles_from_the_fullest_heaps_first() {
+        let fits = vec![(0, 200), (1, 3), (2, 0), (3, 3), (4, 64)];
+        assert_eq!(super::heap_order(fits.clone(), false), vec![0, 1, 2, 3, 4]);
+        assert_eq!(super::heap_order(fits, true), vec![1, 3, 4, 0]);
+    }
+
     #[test]
     #[ignore = "on the card DARNER_ADAPTER names (not the RTX 5070): run it by name with --ignored --nocapture"]
     fn reads_of_pc_tiles_through_a_reserved_buffer_against_a_committed_buffer() {

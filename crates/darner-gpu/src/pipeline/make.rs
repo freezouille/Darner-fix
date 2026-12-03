@@ -2590,9 +2590,11 @@ mod tests {
         let p = Pending::new(Vec::new(), None);
         // Not compiling: never over, and the wait runs its budget.
         assert!(!compile_over(&p, Duration::ZERO));
-        // Compiling for 200 ms: over a grace of 50 ms, not of 5 s.
-        p.compile_at.store(crate::host::now_ms().saturating_sub(200), Ordering::SeqCst);
+        // Compiling for 120 ms or more: over a grace of 50 ms, not of 5 s. (`now_ms`
+        // counts from its first call, so the test waits rather than backdating.)
+        p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
         p.compiling.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
         assert!(compile_over(&p, Duration::from_millis(50)));
         assert!(!compile_over(&p, Duration::from_secs(5)));
         // A wait with a spent grace ends at once, whatever its budget.

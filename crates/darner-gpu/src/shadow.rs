@@ -13445,8 +13445,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    // (A window made tile by tile, `crate::sparse`, is a reserved buffer, which has no heap of its
+    // own for `class_of` to read: it is on the card, not a fallback.)
     if let Some(admission) = admission
-        && shadow.card.as_ref().is_none_or(|c| c.paged.is_none())
+        && shadow.card.as_ref().is_none_or(|c| c.paged.is_none() && c.sparse.is_none())
         && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
     {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));

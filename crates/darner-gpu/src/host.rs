@@ -12825,12 +12825,13 @@ fn refresh_within() -> bool {
 }
 
 /// Refreshes of one host copy merged into one step as the list records them, while only
-/// refreshes and fills stand between (`DARNER_MERGE_REFRESH=0` turns it off): the
+/// refreshes and fills stand between (`DARNER_MERGE_REFRESH=1`; off by default here): the
 /// submitting thread looked through ~8,800 refresh steps a frame (RTX 5070, prologue), to
-/// take the same span of each copy (`Batch::add`).
+/// take the same span of each copy (`Batch::add`). Its author measured 30.2 ms against
+/// 31.3 ms a frame (three runs each, a noise of 1-2 ms between runs): off until runs on
+/// this fork show a gain beyond that.
 fn merge_refreshes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_MERGE_REFRESH").is_none_or(|v| v != "0"))
+    crate::asked_for!("DARNER_MERGE_REFRESH")
 }
 
 /// Refresh steps [`merge_refreshes`] did not make.

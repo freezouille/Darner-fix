@@ -4656,8 +4656,9 @@ impl HostHeap {
         let mut tiny = None;
         let mut zero = None;
         let way = if mode == 0 {
-            // (As before: the neutral texture, or null where it has none.)
-            Way::Neutral
+            // (As before: the neutral texture, or null where it has none;
+            // `DARNER_NULL_ZERO=1`: null for the title's null views.)
+            if noneutral::zero_for(class) { Way::Null } else { Way::Neutral }
         } else if class == Class::Target {
             // Not rendered yet: what an empty target reads.
             zero = noneutral::zero_view(view, self.at(index));
@@ -6237,7 +6238,13 @@ impl HostHeap {
         let kept = make_twinned(view, self.at(index), self.twin(index), Some(&mut bias));
         let made = kept.is_some();
         let stand_in = if kept.is_none() {
-            neutral_for(view, self.at(index))
+            if is_texture_view(view) && noneutral::zero_for(noneutral::class(view)) {
+                // The title's null view reads zeros (`DARNER_NULL_ZERO=1`).
+                null_for(view, self.at(index));
+                None
+            } else {
+                neutral_for(view, self.at(index))
+            }
         } else {
             if is_texture_view(view) {
                 noneutral::count(noneutral::Site::Table, noneutral::class(view), noneutral::Way::Ready, None, false);

@@ -55,7 +55,26 @@ pub(super) fn size() -> (u32, u32) {
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
         match asked {
-            Some(size) if usable(size) => size,
+            Some(size) if usable(size) && starts(size) => size,
+            Some(size) if usable(size) && held_to_1440(size).is_some() => {
+                let held = held_to_1440(size).unwrap_or(DEFAULT);
+                println!(
+                    "display        DARNER_NATIVE_SIZE={}x{}: the game does not start with more than 1440 lines in a shape wider than 16:9; {}x{} is used",
+                    size.0, size.1, held.0, held.1
+                );
+                held
+            }
+            // Fewer than 1440 lines, or taller than 16:9: the title's UI
+            // targets are smaller than its pool and it stops at its assert at
+            // once (`int3` at `0x247AF2D`; a 1080p monitor with
+            // DARNER_NATIVE_SIZE=1920x1080 on Series X, 2026-12-03).
+            Some(size) if usable(size) => {
+                println!(
+                    "display        DARNER_NATIVE_SIZE={}x{} left out: the game stops at start below 1440 lines or taller than 16:9; 2560x1440 is used (the window scales it to the screen)",
+                    size.0, size.1
+                );
+                DEFAULT
+            }
             // The monitor's shape only with DARNER_NATIVE_WIDE=1: a wider
             // output (3440x1440) breaks the picture past 2560 columns (the
             // title's upscaler and window stay 2560 wide: a seam at 74.4%,
@@ -70,6 +89,27 @@ pub(super) fn size() -> (u32, u32) {
 
 /// The output size before this was settable, and still the one for 16:9.
 const DEFAULT: (u32, u32) = (2560, 1440);
+
+/// Whether the title starts with an output of this size: 1440 lines and no
+/// taller than 16:9 (see [`for_monitor`]), or more lines in 16:9 exactly
+/// (3840x2160). A wider shape with more than 1440 lines does not start
+/// (3840x1600 on the release, 2026-12-03): [`held_to_1440`] gives it 1440.
+fn starts((w, h): (u32, u32)) -> bool {
+    let wide = u64::from(w) * 9 >= u64::from(h) * 16;
+    let sixteen_nine = u64::from(w) * 9 == u64::from(h) * 16;
+    wide && (h == DEFAULT.1 || (h > DEFAULT.1 && sixteen_nine))
+}
+
+/// A shape wider than 16:9 with more than 1440 lines, held to 1440 lines
+/// with its width in proportion (a multiple of 8): 3840x1600 gives 3456x1440.
+fn held_to_1440((w, h): (u32, u32)) -> Option<(u32, u32)> {
+    if h <= DEFAULT.1 || u64::from(w) * 9 <= u64::from(h) * 16 {
+        return None;
+    }
+    let width = (u64::from(DEFAULT.1) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
+    let size = (width, DEFAULT.1);
+    (usable(size) && starts(size)).then_some(size)
+}
 
 fn usable((w, h): (u32, u32)) -> bool {
     (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0
@@ -195,10 +235,27 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     Ok(texture.size.next_multiple_of(64 * 1024))
 }
 
+/// The UI memory pool: two legacy UI surfaces and two UI targets of
+/// `targets`' size, rounded to 2 MiB. Series S's stock pool is this with its
+/// 1920x1080 targets.
+fn ui_pool_bytes(targets: (u32, u32)) -> Result<u32> {
+    let bytes = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(targets.0, targets.1)? * 2;
+    Ok(u32::try_from(bytes.next_multiple_of(2 << 20))?)
+}
+
+/// The Series S UI pool for `output`: the 2560x1440 targets' size (as on
+/// Series X), and at a 3840x2160 output (`DARNER_NATIVE_SIZE=3840x2160`,
+/// experimental, with DLSS) room for 3840x2160 targets, 0x8000000 (128 MiB),
+/// with which a Series S start reached the world (2026-12-02).
+fn ui_pool_s_bytes(output: (u32, u32)) -> Result<u32> {
+    ui_pool_bytes(if output == (3840, 2160) { output } else { DEFAULT })
+}
+
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size. With
 /// `series_s` the Series S pool size is grown too: its stock 82 MiB holds
-/// two 3840x2160 legacy surfaces and two 1920x1080 targets, not 1440p ones.
+/// two 3840x2160 legacy surfaces and two 1920x1080 targets, not 1440p ones
+/// ([`ui_pool_s_bytes`]).
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: bool) -> Result<(u32, u32)> {
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
@@ -218,17 +275,14 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
     // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
     // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
     // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    let pool_size = ui_pool_bytes(DEFAULT)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
     if series_s {
         let pool_s = field::<5>(image, UI_POOL_S)?;
         ensure!(*pool_s == [0xb8, 0, 0, 0x20, 5], "unexpected Series S UI pool size");
-        pool_s[1..].copy_from_slice(&pool_size.to_le_bytes());
+        pool_s[1..].copy_from_slice(&ui_pool_s_bytes(size())?.to_le_bytes());
     }
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
@@ -382,6 +436,26 @@ mod tests {
         assert_eq!(for_monitor((1920, 1200)), (2560, 1440));
         assert_eq!(for_monitor((2560, 1600)), (2560, 1440));
         assert_eq!(for_monitor((3840, 2400)), (2560, 1440));
+        // An asked size the title starts with: 1440 lines or more, no taller than 16:9.
+        assert!(starts((2560, 1440)) && starts((3840, 2160)) && starts((3440, 1440)));
+        assert!(!starts((1920, 1080)) && !starts((2560, 1600)) && !starts((1280, 720)));
+        // A wide shape over 1440 lines did not start (3840x1600): held to 1440 lines.
+        assert!(!starts((3840, 1600)) && !starts((5120, 2160)));
+        assert_eq!(held_to_1440((3840, 1600)), Some((3456, 1440)));
+        assert_eq!(held_to_1440((5120, 2160)), Some((3408, 1440)));
+        assert_eq!(held_to_1440((3840, 2160)), None);
+        assert_eq!(held_to_1440((3440, 1440)), None);
+    }
+
+    /// The pool sizes by the formula: Series S's stock one (1920x1080
+    /// targets), the 1440p one, and Series S's at a 3840x2160 output.
+    #[test]
+    fn ui_pool_sizes() {
+        assert_eq!(ui_pool_bytes((1920, 1080)).unwrap(), 0x520_0000);
+        assert_eq!(ui_pool_bytes(DEFAULT).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes(DEFAULT).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes((3440, 1440)).unwrap(), 0x5e0_0000);
+        assert_eq!(ui_pool_s_bytes((3840, 2160)).unwrap(), 0x800_0000);
     }
 
     #[test]

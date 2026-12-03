@@ -155,6 +155,11 @@ const FRAMEGEN: &str = "DARNER_MENU_FRAMEGEN";
 const CONSOLE: &str = "DARNER_MENU_CONSOLE";
 const X_RES: &str = "DARNER_MENU_RES";
 const S_RES: &str = "DARNER_MENU_S_RES";
+/// The Series S picture's size (the output; `S_RES` is the scene's).
+const S_OUT: &str = "DARNER_MENU_S_OUT";
+/// Shown when 3840x2160 is picked: the one run of it (2026-12-02) peaked at
+/// 5.6 GB of the card's memory, too near an 8 GB card's budget to trust.
+const S_OUT_4K_NOTE: &str = "UNDER 10 GB OF VIDEO MEMORY 4K MAY STRUGGLE OR CRASH";
 /// The top row: a whole set of the rows below it at once (`PRESETS`).
 const PRESET: &str = "DARNER_MENU_PRESET";
 /// Which top corner the frame-rate line and the stats panel are in ([`hud_right`]).
@@ -173,7 +178,7 @@ const PAGE: &str = "DARNER_MENU_PAGE";
 /// The page a row is on (PRESETS and PAGE are on every page).
 fn page_of(var: &str) -> &'static str {
     match var {
-        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" => "picture",
+        X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -258,13 +263,11 @@ fn picked_folder(row: &str) -> String {
     folder_lines().into_iter().find(|(k, _)| k == key).map(|(_, v)| v).unwrap_or_default()
 }
 
-/// The folders this run uses: `DARNER_HOME` (else `%LOCALAPPDATA%\darner`), and
-/// `DARNER_CACHE_DIR` (else the Darner folder's `cache`).
-fn folders_in_use() -> (std::path::PathBuf, std::path::PathBuf) {
+/// The home in use and the cache root selected at startup, including a cache set in darner.toml.
+fn folders_in_use() -> (std::path::PathBuf, Option<std::path::PathBuf>) {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let home = set("DARNER_HOME").or_else(|| set("LOCALAPPDATA").map(|b| b.join("darner"))).unwrap_or_default();
-    let cache = set("DARNER_CACHE_DIR").unwrap_or_else(|| home.join("cache"));
-    (home, cache)
+    (home, crate::pipeline::cache_root())
 }
 
 /// A folder as the menu's letters can show it (they have no backslash).
@@ -281,7 +284,7 @@ fn folder_choices(cache: bool) -> &'static [(&'static str, &'static str)] {
     (if cache { &CACHE } else { &HOME }).get_or_init(|| {
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         let mut all: Vec<(&'static str, &'static str)> =
-            vec![("", if cache { "IN THE DARNER FOLDER" } else { "DEFAULT (APPDATA ON C:)" })];
+            vec![("", if cache { "DEFAULT CACHE FOLDER" } else { "DEFAULT (APPDATA ON C:)" })];
         for (letter, free_gb) in fixed_drives() {
             let path = if cache { format!("{letter}:\\darner-cache") } else { format!("{letter}:\\darner") };
             let shown = format!("{} ({free_gb} GB FREE)", shown_folder(&path));
@@ -339,13 +342,16 @@ fn save_folders(picked: &[(&str, String)]) -> io::Result<()> {
         let Some((_, key, from)) = FOLDER_KEYS.iter().find(|(r, _, _)| r == row) else { continue };
         lines.retain(|(k, _)| k != key);
         lines.push(((*key).to_owned(), value.clone()));
-        if !lines.iter().any(|(k, _)| k == from) {
-            let now = if *row == HOME_ROW { &home } else { &cache };
+        let now = if *row == HOME_ROW { Some(&home) } else { cache.as_ref() };
+        if let Some(now) = now && !lines.iter().any(|(k, _)| k == from) {
             lines.push(((*from).to_owned(), now.display().to_string()));
         }
     }
     // A cache in the Darner folder goes along when that folder moves.
-    if picked.iter().any(|(r, _)| *r == HOME_ROW) && !lines.iter().any(|(k, _)| k == "MOVE_CACHE_FROM") {
+    if let Some(cache) = cache
+        && picked.iter().any(|(r, _)| *r == HOME_ROW)
+        && !lines.iter().any(|(k, _)| k == "MOVE_CACHE_FROM")
+    {
         lines.push(("MOVE_CACHE_FROM".to_owned(), cache.display().to_string()));
     }
     let mut text = String::from("# The folders picked in F1 (TOOLS). Empty: the default.\r\n");
@@ -453,6 +459,8 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (ARMS FLICKER)")], live: false },
     Item { var: "DARNER_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
+    // Series S's picture above 1920x1080 (DARNER_NATIVE_1440P, DARNER_NATIVE_SIZE): needs DLSS.
+    Item { var: S_OUT, label: "PICTURE SIZE", values: &[("", "1920X1080 (THE GAME)"), ("1440", "2560X1440"), ("4k", "3840X2160")], live: false },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "DARNER_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
@@ -539,7 +547,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
     // TOOLS: where our files are kept (`folder_choices`).
     Item { var: HOME_ROW, label: "DARNER FOLDER", values: &[("", "DEFAULT (APPDATA ON C:)")], live: false },
-    Item { var: CACHE_ROW, label: "SHADER CACHE FOLDER", values: &[("", "IN THE DARNER FOLDER")], live: false },
+    Item { var: CACHE_ROW, label: "SHADER CACHE FOLDER", values: &[("", "DEFAULT CACHE FOLDER")], live: false },
 ];
 /// What the HDR row says about this display, and in which colour; none when
 /// Windows did not say (the row's own lines then).
@@ -766,6 +774,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "1920X1080, SHOWN AT 2560X1440.",
         ],
         S_RES => ABOUT_S_RES,
+        S_OUT => [
+            "THE PICTURE'S SIZE. LARGER NEEDS DLSS, NEXT START.",
+            "3840X2160 (ULTRA PERF) MAY STRUGGLE OR CRASH ON CARDS",
+            "UNDER 10 GB: IT USED 5.6 GB IN A SHORT TEST.",
+        ],
         "DARNER_DLSS_PRESET" => [
             "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
             "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
@@ -1824,7 +1837,7 @@ impl Menu {
             return action < CLOSE && page != "tools";
         }
         ITEMS.get(row).is_some_and(|i| {
-            (if series_s { i.var == X_RES } else { i.var == S_RES }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+            (if series_s { i.var == X_RES } else { i.var == S_RES || i.var == S_OUT }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
         })
     }
 
@@ -2080,6 +2093,9 @@ impl Menu {
         self.note.clear();
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
+        }
+        if item.var == S_OUT && self.values[i] == "4k" {
+            S_OUT_4K_NOTE.clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
         if PRESET_ROWS.contains(&item.var)
@@ -3148,6 +3164,35 @@ mod binds {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_folder_pick_records_the_cache_used_by_the_renderer() {
+        const CHILD: &str = "DARNER_TEST_CACHE_FOLDER_PICK";
+        if std::env::var_os(CHILD).is_some() {
+            let picked = std::env::current_dir().unwrap().join("new-cache");
+            crate::pipeline::use_pipeline_cache("configured-cache/pipelines".into());
+            std::env::set_current_dir("game").unwrap();
+            save_folders(&[(CACHE_ROW, picked.display().to_string())]).unwrap();
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("AppData");
+        std::fs::create_dir(tmp.path().join("game")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .current_dir(tmp.path())
+            .env(CHILD, "1")
+            .env("LOCALAPPDATA", &local)
+            .env_remove("DARNER_HOME")
+            .env_remove("DARNER_CACHE_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let record = std::fs::read_to_string(local.join("darner/folders.txt")).unwrap();
+        let from = format!("MOVE_CACHE_FROM={}", tmp.path().join("configured-cache").display());
+        assert!(record.lines().any(|line| line == from), "{record}");
+    }
+
     /// Held by the tests that set where [`settings_file`] points: they run in one process.
     static SETTINGS_FILE_ENV: Mutex<()> = Mutex::new(());
 
@@ -3610,6 +3655,17 @@ mod tests {
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
         assert!(menu.rows().contains(&s) && !menu.rows().contains(&x));
+        // PICTURE SIZE: Series S only, shown and hidden as the console changes
+        let out = at(S_OUT);
+        assert!(menu.rows().contains(&out));
+        "1440".clone_into(&mut menu.values[out]);
+        menu.change(out, 1);
+        assert_eq!((menu.values[out].as_str(), menu.note.as_str()), ("4k", S_OUT_4K_NOTE));
+        menu.change(out, 1);
+        assert!(menu.note.is_empty());
+        "series-x".clone_into(&mut menu.values[console]);
+        assert!(!menu.rows().contains(&out));
+        "series-s".clone_into(&mut menu.values[console]);
         assert_eq!(menu.step(-1), s);
         let shown = menu.rows();
         assert_eq!(menu.step(1), shown[shown.iter().position(|&r| r == console).unwrap() + 1]);
@@ -4549,7 +4605,7 @@ mod tests {
             menu.at = page;
             let rows = menu.rows();
             assert_eq!(&rows[..2], &[preset, page]);
-            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES));
+            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES && ITEMS[i].var != S_OUT));
             let actions = (0..ACTIONS.len()).filter(|&a| *name == "tools" || a >= CLOSE).map(|a| ITEMS.len() + a);
             assert_eq!(rows, settings.chain(actions).collect::<Vec<_>>(), "{name}");
             rows.iter().for_each(|&r| on_a_page[r] += 1);
@@ -4581,7 +4637,7 @@ mod tests {
         for (row, &count) in on_a_page.iter().enumerate() {
             let everywhere = row == preset || row == page || row >= ITEMS.len() + CLOSE;
             // (Blank, the console is Series X: the Series S sizes are left out.)
-            let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES) { 0 } else if everywhere { pages } else { 1 };
+            let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES || i.var == S_OUT) { 0 } else if everywhere { pages } else { 1 };
             assert_eq!(count, want, "row {row}");
         }
         // The page turned to is not saved: every start opens on the first.

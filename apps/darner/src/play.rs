@@ -335,6 +335,7 @@ const KEPT: &[&str] = &[
     // (Said by `darner_core::folders::apply`: these two came from F1's picks, not from Windows.)
     "DARNER_HOME_PICKED",
     "DARNER_CACHE_DIR_PICKED",
+    "DARNER_KEEP_OLD_SHADERS",
     "DARNER_ADAPTER",
     "DARNER_CONFIG",
     "DARNER_GAME_DIR",
@@ -520,7 +521,11 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
 /// deleted; the mark then names `id`.
 fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
-    let old = std::fs::read_to_string(&mark).ok();
+    let old = match std::fs::read(&mark) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
@@ -844,6 +849,7 @@ const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
 /// The saved choices a safe start leaves out ([`safe_start`]).
 const SAFE_START_LEAVES_OUT: &[&str] = &[
     "DARNER_MENU_RES",
+    "DARNER_MENU_S_OUT",
     "DARNER_MENU_RT",
     "DARNER_MENU_PRESET",
     "DARNER_MENU_ULTRA",
@@ -1074,6 +1080,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
+    // Series S picture above 1920x1080 (needs DLSS, like the sizes above).
+    let s_out = saved("DARNER_MENU_S_OUT").filter(|o| series_s && s_output_switches(Some(o)).is_some());
     if ultra {
         // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files the start falls
         // back to the game's own 1280x720 (the other sizes need DLSS). Not 640x360: there the
@@ -1123,6 +1131,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("DARNER_DLSS", "1");
         set("DARNER_DLSS_MODE", dlss);
         set("DARNER_STREAMLINE_DIR", &dir.to_string_lossy());
+        for (k, v) in s_output_switches(s_out).unwrap_or_default() {
+            set(k, v);
+        }
+        // DLAA at the Series X's 4K output, for which the title's render-target heap and
+        // scene pool are too small (`heap_budget`: it stops a few seconds in). Made as big as
+        // ran on an RTX 5090 (8,000 MB and 1,600 MB). The scene stays the title's 2560x1440:
+        // a 3840x2160 one (DARNER_NATIVE_SIZE) stops the title at once on Series X
+        // (0x80000003 at +0x56a2afd, RTX 5070, 2026-12-02).
+        if !series_s && res == "4k" && dlss == "dlaa" {
+            set("DARNER_RT_HEAP_MB", "8000");
+            set("DARNER_SCENE_POOL_MB", "1600");
+        }
         if framegen {
             framegen_x = Some(times);
         } else if o.framegen_ready && !o.no_framegen_ready {
@@ -1227,6 +1247,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("DARNER_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("DARNER_MENU_RES", res);
     set("DARNER_MENU_S_RES", if dlss_on { s_res } else { "720" });
+    set("DARNER_MENU_S_OUT", s_out.filter(|_| dlss_on).unwrap_or(""));
     // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
     set("DARNER_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
     let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
@@ -1241,11 +1262,26 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if series_s && s_res != "720" {
             off.push("SERIES S PICTURE SET BACK TO 1280X720: OTHER SIZES NEED DLSS");
         }
+        if series_s && s_out.is_some() {
+            off.push("SERIES S PICTURE SIZE SET BACK TO 1920X1080: LARGER NEEDS DLSS");
+        }
         if !off.is_empty() {
             set(NO_DLSS_NOTE, &off.join("\n"));
         }
     }
     (s, series_s)
+}
+
+/// F1's Series S PICTURE SIZE (`DARNER_MENU_S_OUT`): the switches of a larger
+/// output, `None` for the game's 1920x1080. The 3840x2160 one also makes the
+/// game's render-target heap and scene pool the Series X's sizes (run.rs
+/// does that by itself; a `--set` of either still wins).
+fn s_output_switches(saved: Option<&str>) -> Option<&'static [(&'static str, &'static str)]> {
+    match saved? {
+        "1440" => Some(&[("DARNER_NATIVE_1440P", "1")]),
+        "4k" => Some(&[("DARNER_NATIVE_1440P", "1"), ("DARNER_NATIVE_SIZE", "3840x2160")]),
+        _ => None,
+    }
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1746,6 +1782,14 @@ pub(crate) fn prefer_hardware_rt_env() {
         // switch yet (`darner_gpu::hwrt::requested` reads it once, at the HLE module list).
         unsafe { std::env::set_var("DARNER_HW_RT", "1") };
         println!("Ray tracing runs on this card's ray tracing cores (DARNER_HW_RT=1; DARNER_RT_HARDWARE=0: in shaders).");
+        // In the play log too: its header names the switches as the menu set them (BVH_BUILDER,
+        // no HW_RT), so a shared log read as "software" ray tracing was hardware all along.
+        if let Some(log) = std::env::var_os("DARNER_LOG_FILE") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
+                let _ = writeln!(f, "# ray tracing: on the card's cores (DARNER_HW_RT=1 from F1 RAY TRACING; DARNER_RT_HARDWARE=0 keeps it in shaders)");
+            }
+        }
     }
 }
 
@@ -1973,6 +2017,11 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
 }
 
+/// This process was started again by an earlier one (F1's restart, or the title's own).
+fn relaunched() -> bool {
+    std::env::var_os("DARNER_MENU_PLAY").is_some() || std::env::var_os("DARNER_RELAUNCHED_FROM").is_some()
+}
+
 /// The warmed mark for this exe's bytes, there or not.
 fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
@@ -2025,9 +2074,9 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     if ready.warmup_mark.is_some() {
         return ready.warmup_mark.clone();
     }
-    // Not forced (user, 2026-11-30): a cache without made pipelines is preloaded only with
-    // `DARNER_FIRST_START_PRELOAD=1`; otherwise only F1's PRELOAD SHADERS preloads.
-    if std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() != Ok("1") {
+    // A start whose shaders are not fully preloaded opens the preload window (user, 2026-12-02);
+    // `DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a restart.
+    if std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || relaunched() {
         return None;
     }
     let cfg = darner_core::Config::load().ok()?;
@@ -2172,14 +2221,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // A named DARNER_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("DARNER_WARMUP_RESTART");
     let named_cache = darner_core::folders::cache_named();
-    // Not forced (user, 2026-11-30): only F1's PRELOAD SHADERS preloads, or
-    // `--set DARNER_FIRST_START_PRELOAD=1` for the old first-start preload.
-    let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_some_and(|v| v == "1");
+    // A start whose shaders are not fully preloaded (no completed preload recorded for this
+    // darner.exe) opens the preload window before the game (user, 2026-12-02); its Play now
+    // skips it, and the next start asks again until one preload completes.
+    // `--set DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a
+    // restart (F1's, or the title's own): the start before it already asked.
+    let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
     let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
     if warmup_mark.is_some() {
-        println!("First start of this version of darner.exe: preloading shaders before the game starts.");
-        println!("This can take a while and is recorded once it succeeds.");
+        println!("The shaders are not fully preloaded for this version of darner.exe: preloading them before the game starts.");
+        println!("This can take a while. \"Play now\" in the window starts the game at once; what was made is kept.");
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("DARNER_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -2793,6 +2845,8 @@ mod tests {
         for name in ["DARNER_HOME", "DARNER_Home", "DARNER_CACHE_DIR", "DARNER_DATA_DIR"] {
             assert!(!stale_switch(name), "{name}");
         }
+        assert!(!stale_switch("DARNER_KEEP_OLD_SHADERS"));
+        assert!(!stale_switch("Darner_Keep_Old_Shaders"));
         assert!(stale_switch("DARNER_PRELOAD"));
         assert!(stale_switch("DARNER_LOG_FILE"));
     }
@@ -2992,6 +3046,23 @@ DARNER_MENU_ULTRA=1
     }
 
     #[test]
+    fn dlaa_at_4k_makes_room_for_the_full_scene() {
+        let mut o = options();
+        (o.res, o.dlss) = ("4k".to_owned(), "dlaa".to_owned());
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("DARNER_RT_HEAP_MB"), get("DARNER_SCENE_POOL_MB")), (Some("8000"), Some("1600")));
+        assert_eq!(get("DARNER_NATIVE_SIZE"), None);
+        // Not at 1440p, not with another mode, not on Series S.
+        for (res, dlss, series_s) in [("1440", "dlaa", false), ("4k", "quality", false), ("4k", "dlaa", true)] {
+            let mut o = options();
+            (o.res, o.dlss, o.series_s) = (res.to_owned(), dlss.to_owned(), series_s);
+            let (s, _) = settings(&o, &[], Some(Path::new("x")));
+            assert!(!s.contains_key("DARNER_RT_HEAP_MB") && !s.contains_key("DARNER_NATIVE_SIZE"), "{res} {dlss} {series_s}");
+        }
+    }
+
+    #[test]
     fn dlaa_does_not_enable_fsr_frame_generation() {
         // DLAA runs at native resolution (scale 1.0), not upscaling; FSR 3 frame generation
         // crashes without DLSS upscaling (0x80000003 at +0x2219650, #663).
@@ -3027,6 +3098,38 @@ DARNER_MENU_ULTRA=1
         assert_eq!((get("DARNER_AMBIENT"), get("DARNER_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("DARNER_BVH_BUILDER"), None);
         assert_eq!(get("DARNER_MENU_FRAMEGEN"), Some("6"));
+    }
+
+    #[test]
+    fn the_series_s_picture_size_sets_its_switches() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let s_menu = |more: &str| parse_menu(&format!("DARNER_MENU_CONSOLE=series-s
+DARNER_MENU_DLSS=performance
+{more}"));
+        let (s, _) = settings(&options(), &s_menu(""), Some(Path::new("x")));
+        assert_eq!((get(&s, "DARNER_NATIVE_1440P"), get(&s, "DARNER_MENU_S_OUT").as_deref()), (None, Some("")));
+        let (s, _) = settings(&options(), &s_menu("DARNER_MENU_S_OUT=1440
+"), Some(Path::new("x")));
+        assert_eq!((get(&s, "DARNER_NATIVE_1440P").as_deref(), get(&s, "DARNER_NATIVE_SIZE")), (Some("1"), None));
+        assert_eq!(get(&s, "DARNER_MENU_S_OUT").as_deref(), Some("1440"));
+        // 4K: the output size too (run.rs gives it the Series X's heap and pool sizes)
+        let (s, _) = settings(&options(), &s_menu("DARNER_MENU_S_OUT=4k
+"), Some(Path::new("x")));
+        assert_eq!((get(&s, "DARNER_NATIVE_1440P").as_deref(), get(&s, "DARNER_NATIVE_SIZE").as_deref()), (Some("1"), Some("3840x2160")));
+        // no DLSS (no NVIDIA files): the game's 1920x1080, and a note says so
+        let (s, _) = settings(&options(), &s_menu("DARNER_MENU_S_OUT=4k
+"), None);
+        assert_eq!((get(&s, "DARNER_NATIVE_1440P"), get(&s, "DARNER_MENU_S_OUT").as_deref()), (None, Some("")));
+        assert!(get(&s, NO_DLSS_NOTE).is_some_and(|n| n.contains("1920X1080")));
+        // Series X: not its row
+        let (s, series_s) = settings(&options(), &parse_menu("DARNER_MENU_CONSOLE=series-x
+DARNER_MENU_DLSS=quality
+DARNER_MENU_S_OUT=4k
+"), Some(Path::new("x")));
+        assert!(!series_s);
+        // (DARNER_NATIVE_1440P there is RESOLUTION's 2560x1440, not this row's.)
+        assert_eq!(get(&s, "DARNER_NATIVE_SIZE"), None);
+        assert_eq!(get(&s, "DARNER_MENU_S_OUT").as_deref(), Some(""));
     }
 
     #[test]

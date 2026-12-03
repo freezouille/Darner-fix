@@ -1029,6 +1029,47 @@ pub(crate) fn paged_sweep(frame: u64) {
     }
 }
 
+/// `DARNER_PAGE_COMPACT=1` (`DARNER_PAGE_BUFFERS=3`): once in `DARNER_PAGE_COMPACT_FRAMES` frames,
+/// the heap in the PC's memory to empty is chosen over every copy held page by page
+/// (`crate::pagebuf::choose_compaction`), and the windows written straight in that have tiles
+/// there are asked to move them (at most `DARNER_PAGE_COMPACT_TILES` a look) and put on the list of
+/// copies the next send looks at: the moves are made at their takes ([`card_dirty`],
+/// `crate::pagebuf::Paged::take_compact`).
+pub(crate) fn paged_compact(frame: u64) {
+    if frame == 0 || !crate::pagebuf::compact_on() || !crate::pagebuf::three() {
+        return;
+    }
+    let every = crate::pagebuf::compact_frames();
+    if every == 0 || !frame.is_multiple_of(every) {
+        return;
+    }
+    let copies: Vec<(Arc<Shadow>, Arc<crate::pagebuf::Paged>)> = PAGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .filter_map(|s| {
+            let paged = s.card.as_ref().and_then(|c| c.paged.clone())?;
+            Some((s, paged))
+        })
+        .collect();
+    let Some(from) = crate::pagebuf::choose_compaction(copies.iter().map(|(_, p)| &**p)) else {
+        return;
+    };
+    let mut left = crate::pagebuf::compact_tiles();
+    for (shadow, paged) in copies {
+        if left == 0 {
+            break;
+        }
+        let asked = paged.want_compact(from, left);
+        if asked > 0 {
+            left -= asked;
+            // (The list of copies the next send looks at, as `crate::hotpages` puts them there.)
+            shadow.hot_touch();
+        }
+    }
+}
+
 /// [`paged_sweep`]'s frames between looks (`DARNER_PAGE_BUFFERS_MOVE_FRAMES`; 60; 0: never).
 fn paged_move_frames() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2112,6 +2153,13 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     // `DARNER_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
                     // this send's list (with no bytes of theirs in it).
                     plan.direct = paged.take_pending();
+                    // `DARNER_PAGE_COMPACT=1`: tiles asked to leave the heap being emptied, copied
+                    // now and mapped ahead of this send's list (`crate::pagebuf::Paged::take_compact`).
+                    if crate::pagebuf::compact_on()
+                        && let Some(host) = host()
+                    {
+                        paged.take_compact(&host.device, &mut plan);
+                    }
                     // `DARNER_PAGE_BUFFERS=4`: hot tiles' moves and sends.
                     if crate::pagebuf::four()
                         && let Some(host) = host()

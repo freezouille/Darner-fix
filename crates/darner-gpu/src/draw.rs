@@ -1417,7 +1417,7 @@ fn first_upload_admission(
 
 #[cfg(test)]
 mod first_upload_window_tests {
-    use super::{WindowAdmission, first_upload_admission};
+    use super::{DEFERRED_MOST, WindowAdmission, first_upload_admission, pass_on_deferred};
 
     fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
         first_upload_admission(window, now, bytes, cap, true) == WindowAdmission::Admitted
@@ -1461,6 +1461,17 @@ mod first_upload_window_tests {
         let spent = window.1;
         assert_eq!(spent, 4000 * each);
         assert!(!first_upload_spend(&mut window, 7, cap - spent + 1, cap));
+    }
+
+    /// `DARNER_TEXTURE_PASS_ON_REFUSAL`: a put-off host copy is passed by only when asked, never
+    /// in a bake, and at most [`DEFERRED_MOST`] times a pass; otherwise the pass stops as before.
+    #[test]
+    fn a_put_off_host_copy_is_passed_by_only_when_asked_and_bounded() {
+        assert!(!pass_on_deferred(false, false, 0));
+        assert!(pass_on_deferred(true, false, 0));
+        assert!(pass_on_deferred(true, false, DEFERRED_MOST - 1));
+        assert!(!pass_on_deferred(true, false, DEFERRED_MOST));
+        assert!(!pass_on_deferred(true, true, 0));
     }
 
     #[test]
@@ -1802,6 +1813,35 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// bake draw), their loops' nanoseconds by kind, and the passes that stopped
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Texture passes and slots met with a host copy the pool put off
+/// (`resource::TextureDeferred`, the park refusing to grow), since the last 5-second line: passes
+/// that stopped there, slots passed by and left due ([`texture_pass_on_refusal`]), and passes
+/// that passed at least one by.
+pub(crate) static TEX_PASS_DEFERRED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The most slots one pass passes by on a put-off host copy before it stops as before.
+const DEFERRED_MOST: u32 = 256;
+
+/// `DARNER_TEXTURE_PASS_ON_REFUSAL=1` (off): a slot whose host copy the pool puts off (the park
+/// refuses to grow) is left due for the next pass, and the pass goes on to the slots behind it,
+/// instead of stopping there. RTX 4080, log darner-nvidia-20261203-213710 (FG 2X, mode 3): with
+/// the PC under the park's 1024 MB floor (free RAM 296-912 MB, 20:49-20:53 UTC) the park refused
+/// 10,826 times across 24,151 passes, each refusal ending its pass; slots were served 17.4 frames
+/// after they were due against 1.85 in the periods without a refusal (556 frames at most), and the
+/// only gray stand-in reads of the run (20) fell in those minutes. Slots behind a refused one need
+/// no new park block: their copy exists and wants bringing up to date, or fits a block there.
+/// Nothing changes in what is shown, only when; bakes keep stopping (they record their own
+/// inputs), and a pass stops as before past [`DEFERRED_MOST`] slots passed by.
+fn texture_pass_on_refusal() -> bool {
+    crate::asked_for!("DARNER_TEXTURE_PASS_ON_REFUSAL")
+}
+
+/// Whether a pass passes a slot whose host copy was put off by, rather than stopping:
+/// `on` ([`texture_pass_on_refusal`]), not a bake, and fewer than [`DEFERRED_MOST`] passed by.
+fn pass_on_deferred(on: bool, bake: bool, passed_by: u32) -> bool {
+    on && !bake && passed_by < DEFERRED_MOST
+}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -4725,6 +4765,8 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        // Slots this pass passed by on a put-off host copy ([`pass_on_deferred`]).
+        let mut deferred_passed: u32 = 0;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
             std::collections::VecDeque::new();
@@ -5205,6 +5247,13 @@ impl State {
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
             let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
+                if pass_on_deferred(texture_pass_on_refusal(), baking || sync.is_some(), deferred_passed) {
+                    // Nothing told: the slot stays due and the next pass looks at it again.
+                    deferred_passed += 1;
+                    TEX_PASS_DEFERRED[1].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                TEX_PASS_DEFERRED[0].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
             };
@@ -5412,6 +5461,11 @@ impl State {
                 }
                 None => Told::Done(again),
             });
+        }
+        if deferred_passed > 0 {
+            // Slots were left due: not all of what was due is served.
+            served = false;
+            TEX_PASS_DEFERRED[2].fetch_add(1, Ordering::Relaxed);
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();

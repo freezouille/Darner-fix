@@ -1337,6 +1337,7 @@ fn screen_wait_once() -> bool {
 }
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
+#[cfg(test)]
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
     wait_for_pipeline_within(p, started, budget, None)
 }

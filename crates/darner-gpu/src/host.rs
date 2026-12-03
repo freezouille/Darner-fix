@@ -9793,6 +9793,13 @@ impl Host {
                 }
             }
         }
+        // Windows given memory tile by tile (`crate::sparse`): the tiles
+        // their sends need get it now, on the queue, ahead of the list that
+        // sends; those the card writes itself (declared shader writes) get
+        // it whole.
+        if crate::sparse::on() {
+            crate::sparse::step(&self.queue, &self.device, &mut dirty, declared.iter().map(|d| &d.0));
+        }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -19633,6 +19640,7 @@ impl Meter {
             crate::procmem::line();
             crate::cardledger::summary_line();
             crate::hwrt::report_line(frames);
+            crate::sparse::line();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -21672,6 +21680,39 @@ impl Host {
             return Some(made);
         }
         self.uav_buffer_now(size)
+    }
+
+    /// A reserved buffer of `size` bytes in the card's memory with no memory
+    /// of its own: its 64 KiB tiles are given memory one by one
+    /// (`crate::sparse`). Unordered access, as [`Host::uav_buffer`]'s.
+    pub(crate) fn sparse_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1).next_multiple_of(64 << 10),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        // (Buffers are row major whatever the layout says: a reserved one takes
+        // the 64 KiB one by the rules, and row major is what the device asks.)
+        let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..desc };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a reserved buffer.
+        let made = unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::warn!(error = %e, size, "no reserved buffer for a window of title memory: it is made whole");
+                }
+                None
+            }
+        }
     }
 
     /// [`Host::uav_buffer`], made now.

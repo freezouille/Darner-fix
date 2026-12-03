@@ -88,7 +88,7 @@ pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("DARNER_WINDOWS_SPARSE").is_some_and(|v| v == "1") {
+        if !crate::asked_for!("DARNER_WINDOWS_SPARSE") {
             return false;
         }
         let Some(host) = crate::host::host() else {

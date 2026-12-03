@@ -19728,6 +19728,12 @@ impl Meter {
                 let parts = crate::draw::HEAP_TEXTURE_REST.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let [stopped, passed_by, passing] = crate::draw::TEX_PASS_DEFERRED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                if stopped + passed_by > 0 {
+                    tracing::info!(
+                        "texture passes and host copies the pool put off (the park refusing to grow), in the last 5 seconds:                          {stopped} passes stopped there, {passed_by} slots passed by and left due in {passing} passes                          (DARNER_TEXTURE_PASS_ON_REFUSAL)"
+                    );
+                }
                 let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if all > 0 {
                     tracing::info!(

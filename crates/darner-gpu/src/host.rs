@@ -9584,6 +9584,13 @@ impl Host {
     /// lists and the compare); made aside ([`made_aside`]) at the first ask.
     /// A copy goes to the card's memory only if it has: a buffer made before
     /// then keeps its copy in the PC's memory.
+    /// Whether the card's compare work is made ([`Host::card_ready`] made it): a take's page plans
+    /// reach the queue only then (`card_take` drops them before). `DARNER_PAGE_COMPACT` moves
+    /// tiles only then, since a move taken and never mapped would leave shaders on the old tile.
+    pub(crate) fn card_work_made() -> bool {
+        CARD_SHARED.get().is_some()
+    }
+
     pub(crate) fn card_ready(&self) -> bool {
         static READY: OnceLock<Option<()>> = OnceLock::new();
         static ASKED: std::sync::Once = std::sync::Once::new();

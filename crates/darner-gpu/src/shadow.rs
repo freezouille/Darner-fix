@@ -2156,6 +2156,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     // `DARNER_PAGE_COMPACT=1`: tiles asked to leave the heap being emptied, copied
                     // now and mapped ahead of this send's list (`crate::pagebuf::Paged::take_compact`).
                     if crate::pagebuf::compact_on()
+                        && crate::host::Host::card_work_made()
                         && let Some(host) = host()
                     {
                         paged.take_compact(&host.device, &mut plan);

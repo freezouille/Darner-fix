@@ -46,7 +46,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
 
@@ -1589,13 +1589,7 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => {
-                if self.tags.get(&i) == Some(&super::Tag::TableLoad) {
-                    Effect::Pure
-                } else {
-                    effects[*f as usize]
-                }
-            }
+            Op::Call(f, _) => effects[*f as usize],
         }
     }
 
@@ -2096,7 +2090,13 @@ impl Module {
                                 }
                                 read_mem.insert(key, V::Inst(i));
                             }
-                            barriers.reset();
+                            // A CPU-published stride word cannot observe an
+                            // LDS exchange or a shader's UAV writes.
+                            if self.tags.get(&i) == Some(&Tag::ViewMetadata) {
+                                barriers.adj = None;
+                            } else {
+                                barriers.reset();
+                            }
                         }
                         Effect::Lanes => {
                             if passes & LOADS != 0
@@ -2252,10 +2252,12 @@ impl Module {
                             }
                         },
                         Effect::Pure => {
-                            if self.tags.get(&i) == Some(&super::Tag::TableLoad) {
-                                barriers.on_load(PtrRoot::ConstGlobal(0));
-                            } else if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
-                                barriers.reset();
+                            if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
+                                if self.tags.get(&i) == Some(&Tag::ViewMetadata) {
+                                    barriers.adj = None;
+                                } else {
+                                    barriers.reset();
+                                }
                             }
                         }
                     },
@@ -2370,9 +2372,6 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
-                if self.tags.get(&i) == Some(&super::Tag::TableLoad) {
-                    return true;
-                }
                 if effects[*f as usize] != Effect::Pure {
                     return false;
                 }
@@ -2883,7 +2882,6 @@ impl Module {
             types: &[TypeDef],
             funcs: &[Func],
             effects: &[Effect],
-            tags: &HashMap<u32, super::Tag>,
             i: u32,
         ) -> bool {
             let inst = &insts[i as usize];
@@ -2895,9 +2893,6 @@ impl Module {
                 }
                 Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) => true,
                 Op::Call(f, _) => {
-                    if tags.get(&i) == Some(&super::Tag::TableLoad) {
-                        return true;
-                    }
                     if effects[*f as usize] != Effect::Pure {
                         return false;
                     }
@@ -3038,7 +3033,7 @@ impl Module {
                     }
                 }
                 op => {
-                    let prop = if can_propagate(&self.insts, &self.types, &self.funcs, &effects, &self.tags, i) {
+                    let prop = if can_propagate(&self.insts, &self.types, &self.funcs, &effects, i) {
                         d
                     } else {
                         Demand::Any
@@ -3221,7 +3216,7 @@ impl Module {
                     }
                     _ => {
                         if !matches!(d, Demand::UnderTrue(_) | Demand::UnderFalse(_))
-                            || !can_propagate(&self.insts, &self.types, &self.funcs, &effects, &self.tags, i)
+                            || !can_propagate(&self.insts, &self.types, &self.funcs, &effects, i)
                         {
                             continue;
                         }

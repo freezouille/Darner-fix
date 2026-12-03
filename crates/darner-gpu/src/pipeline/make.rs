@@ -629,15 +629,15 @@ fn wait_all() -> bool {
 /// Skinned pipelines seen ([`character_wait`]).
 static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
-/// `DARNER_SCREEN_EARLY=1`: a pass over the screen goes in the screen list
-/// when the title creates it, not only once a draw asks for it, so it is not
+/// `DARNER_SCREEN_EARLY=0` disables: a pass over the screen goes in the screen list
+/// when the title creates it (default on), not only once a draw asks for it, so it is not
 /// queued behind the slow list or behind the requests of other draws. Screen
 /// passes had sat 104 s in the queue behind about 2,100 slow-list creates,
 /// their waits ran out 10 s at a time, and the title's 30 s watchdog killed
-/// it. Off by default.
+/// it.
 fn screen_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_SCREEN_EARLY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_SCREEN_EARLY").is_none_or(|v| v != "0"))
 }
 
 /// Pipelines queued and not made yet.
@@ -647,39 +647,14 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `p` is left out on purpose ([`left_out`]): its draws are skipped, not dropped.
+pub(crate) fn is_left_out(p: &Pending) -> bool {
+    p.left_out.is_some()
+}
+
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
-}
-
-/// Records one intentionally skipped draw or dispatch that bypassed [`ready`]
-/// (e.g. ray-tracing BVH builder stages while the builder is off, or an
-/// indirect opaque sky-miss pass).
-pub(crate) fn note_left_out() {
-    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Why [`ready`] returned `None` for a title pipeline (lock-free, cold path).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MissKind {
-    /// Intentionally skipped by policy (`DARNER_LEAVE_OUT`, `WATER_LIGHT`,
-    /// `CS_RaytracingResolve` without BVH, `DARNER_RT_SKIP_DEAD`).
-    LeftOut,
-    /// Queued and still compiling in the background.
-    Making,
-    /// Permanently unavailable (untranslated shader or host PSO creation failed).
-    Failed,
-}
-
-/// Classifies why `p` has no host pipeline without queueing or mutating state.
-pub(crate) fn miss_kind(p: &Pending) -> MissKind {
-    if p.left_out.is_some() {
-        MissKind::LeftOut
-    } else if p.made.get().is_none() {
-        MissKind::Making
-    } else {
-        MissKind::Failed
-    }
 }
 
 /// Pipelines queued and not made yet (for the frame line).
@@ -722,7 +697,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
                     boost(p, false);
                 }
-                compute_spent(frame, began.elapsed());
+                let waited = began.elapsed();
+                if crate::bench::on() {
+                    crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
+                }
+                compute_spent(frame, waited);
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
@@ -1524,7 +1503,11 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() && !keep_up(p) {
         boost(p, false);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    if crate::bench::on() {
+        crate::bench::PIPELINE_WAITS.record(elapsed, p.made.get().is_some_and(Option::is_some));
+    }
+    let waited = elapsed.min(left);
     let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     if let Some(cap) = once
         && Duration::from_millis(before) < cap

@@ -164,7 +164,7 @@ unsafe fn open_adapter(adapter: &IDXGIAdapter1, name: String) -> Option<AdapterH
             name,
             wave_min: opts1.WaveLaneCountMin,
             wave_max: opts1.WaveLaneCountMax,
-            host: Host::from_device(device),
+            host: Host { device },
         })
     }
 }

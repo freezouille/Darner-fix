@@ -265,10 +265,6 @@ fn is_f16(name: &str) -> bool {
 }
 
 impl Wave<'_> {
-    #[allow(dead_code)]
-    fn mask_bits(&self) -> u64 {
-        if self.lanes == 64 { u64::MAX } else { u64::from(u32::MAX) }
-    }
     fn exec(&self) -> u64 {
         let lo = u64::from(self.s[EXEC as usize]);
         if self.lanes == 64 { lo | u64::from(self.s[EXEC as usize + 1]) << 32 } else { lo }
@@ -410,6 +406,8 @@ fn class(x: f32, m: u32) -> bool {
 }
 
 /// A float compare by the opcode's condition token.
+// NaN: clippy's rewrites (`a != b` for `lg`) differ from these unordered compares exactly there.
+#[allow(clippy::double_comparisons, clippy::neg_cmp_op_on_partial_ord)]
 fn fcmp(cond: &str, a: f32, b: f32) -> bool {
     match cond {
         "f" => false,

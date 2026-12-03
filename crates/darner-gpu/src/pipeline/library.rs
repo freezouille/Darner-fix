@@ -99,11 +99,30 @@ fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::F
     loop {
         #[allow(clippy::incompatible_msrv)]
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => {
+                remove_leftovers(dir);
+                return Some(file);
+            }
             Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(_) => return None,
+        }
+    }
+}
+
+/// Removes the temporary library files (`host-pipelines.tmp-<pid>` of a
+/// save, `host-pipelines.tmp` of a compaction) of runs that ended while
+/// writing one: they are sized to the whole library, a run's process id
+/// differs from the last, and nothing else removed them. Only with
+/// [`writer`] held, so no other run is writing one.
+fn remove_leftovers(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("host-pipelines.tmp") {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!(file = %entry.path().display(), "a library file a run left unfinished is removed"),
+                Err(e) => tracing::debug!(file = %entry.path().display(), %e, "a library file a run left unfinished stays for now"),
+            }
         }
     }
 }
@@ -1035,10 +1054,14 @@ pub(crate) fn pipeline(
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
+        // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
+        // stored yet, not a fault (it read as one in #297's removal report).
+        let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+            "not in the library yet".to_owned()
+        } else {
+            format!("the library did not load it: {refused}")
+        };
+        format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
     });
     note_live(&wide, &pso);
     let _all = one_call();
@@ -1183,9 +1206,31 @@ fn store_waiting(library: &Library) {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    let _ = save_inner(now);
+}
+
+/// A preload's workers have joined. The launcher can only mark it complete
+/// after the final write succeeds and the library has no pending entries.
+pub(super) fn save_preload() -> std::io::Result<()> {
+    let saved = save_inner(true);
+    let pending = library().map_or(0, |library| library.added.load(Ordering::Relaxed));
+    check_preload_save(saved, pending)
+}
+
+fn check_preload_save(saved: std::io::Result<usize>, pending: u64) -> std::io::Result<()> {
+    saved?;
+    if pending > 0 {
+        return Err(std::io::Error::other(format!(
+            "{pending} host pipeline library entries remain unsaved"
+        )));
+    }
+    Ok(())
+}
+
+fn save_inner(now: bool) -> std::io::Result<usize> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let Some(dir) = DIR.get() else { return };
+    let Some(dir) = DIR.get() else { return Ok(0) };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1193,7 +1238,7 @@ pub(crate) fn save(now: bool) {
         match LAST.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
         }
     };
     let every = if crate::residency::pressured() {
@@ -1210,7 +1255,7 @@ pub(crate) fn save(now: bool) {
             if library().is_some_and(|library| library.added.load(Ordering::Relaxed) > 0) {
                 follow_up(held);
             }
-            return;
+            return Ok(0);
         }
     }
     *last = Some(std::time::Instant::now());
@@ -1226,15 +1271,15 @@ pub(crate) fn save(now: bool) {
             follow_up(every);
         }
     }
-    let bytes = match saved {
-        Ok(bytes) => bytes,
+    let bytes = match &saved {
+        Ok(bytes) => *bytes,
         Err(error) => {
             tracing::warn!(%error, "host pipeline library not saved");
             0
         }
     };
     if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
-        return;
+        return saved;
     }
     // Both lists describe title pipelines and stay shared across adapters.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -1258,6 +1303,7 @@ pub(crate) fn save(now: bool) {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
+    saved
 }
 
 /// How long [`save`] holds a save back: what is left of the interval since the
@@ -2278,6 +2324,53 @@ mod tests {
         assert_eq!(Arc::strong_count(&pso_a1), 1);
         assert_eq!(Arc::strong_count(&pso_b), 1);
         assert_eq!(Arc::strong_count(&pso_c), 1);
+    }
+
+    /// What a run that ended while saving left (it was sized to the whole
+    /// library) goes once the writer lock is taken; other files stay.
+    #[test]
+    fn the_writer_lock_removes_unfinished_library_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["host-pipelines.tmp-1234", "host-pipelines.tmp", LIBRARY_FILE, "early-pipelines.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let _lock = writer(dir.path(), std::time::Duration::ZERO).expect("acquire writer lock");
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["early-pipelines.txt", LIBRARY_FILE, LOCK_FILE]);
+    }
+
+    #[test]
+    fn preload_requires_the_final_library_entries_to_be_saved() {
+        assert!(check_preload_save(Ok(0), 0).is_ok(), "an already warm library needs no write");
+        assert!(check_preload_save(Ok(0), 2).is_err(), "a skipped write still has pending entries");
+        assert!(check_preload_save(Ok(4096), 1).is_err(), "an entry deferred during the write still needs saving");
+    }
+
+    #[test]
+    fn preload_can_retry_a_failed_library_publication() {
+        let Some(device) = crate::host::host().and_then(|host| host.device.cast::<ID3D12Device1>().ok()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let cache = blocked.join("adapter");
+        let mut library = open(&device, Blob::None).expect("an empty library");
+        library.cache = Some(cache.clone());
+        library.added.store(1, Ordering::Relaxed);
+
+        let failed = save_library(&library, true);
+        let kind = failed.as_ref().unwrap_err().kind();
+        let pending = library.added.load(Ordering::Relaxed);
+        assert_eq!(pending, 1);
+        assert_eq!(check_preload_save(failed, pending).unwrap_err().kind(), kind);
+
+        std::fs::remove_file(&blocked).unwrap();
+        let saved = save_library(&library, true);
+        assert!(check_preload_save(saved, library.added.load(Ordering::Relaxed)).is_ok());
+        assert!(cache.join(LIBRARY_FILE).is_file());
     }
 
     #[test]

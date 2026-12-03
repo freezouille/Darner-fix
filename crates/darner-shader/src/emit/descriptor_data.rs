@@ -442,25 +442,12 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let mut n = field(self, 0);
+                let n = field(self, 0);
+                let n = self.view_size_without_prefix(h, &src, n);
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
                     .is_some_and(|v| self.read_as_number(v));
-                // When a raw/structured view started off a 16-byte boundary, the host
-                // shifted its D3D12 raw view back by `bias` bytes (`0..=15`), so
-                // `getDimensions` includes `bias` leading bytes. Subtract with saturation
-                // (`UMax(n, bias) - bias`, no `select`) so a null view (`n = 0`) stays 0.
-                // Only emit the bias read when dword 2 (record count) is actually read.
-                if props.0 & 0xFF == 11
-                    && counted
-                    && let Some(bias) = self.view_start_bias(&src)?
-                {
-                    let i32t = self.s.t.i32;
-                    let clamped =
-                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, bias]);
-                    n = self.s.m.bin(c, Bin::Sub, clamped, bias);
-                }
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
                     self.s.m.bin(c, Bin::UDiv, n, k)

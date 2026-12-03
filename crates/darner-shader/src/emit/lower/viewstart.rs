@@ -1,133 +1,137 @@
-//! Per-slot byte bias (`0..=15`) for buffer views that start off a 16-byte
-//! boundary.
-//!
-//! The console can start raw, structured, or typed buffer views on any 4-byte
-//! (or 2-byte typed) boundary, while D3D12 raw buffer views must start on a
-//! 16-byte boundary. The host shifts the D3D12 raw view down to `start & !15`
-//! and publishes `bias = start - (start & !15)` in bits `26..=29` of the slot's
-//! `SLOT_STRIDES` / `SLOT_TABLE_STRIDES` dword (`VIEW_START_SHIFT`).
-//!
-//! Shaders read the slot word (tagged `Tag::TableLoad` so `opt.rs` CSE/LICM
-//! deduplicates and hoists it across blocks and loops), extract `bias`, and add
-//! it to raw byte offsets (clamped below `0xFFFF_FF00` with `UMin` so negative
-//! OOB offsets never wrap around into the leading padding).
+//! The host's widened raw descriptors share the original buffer. Keep the
+//! prefix outside the console view and use its logical extent for bounds.
 
-use super::super::bitcode::{Attr, Bin, Tag, V};
-use super::{Lower, RootType, Source, Why};
+use super::{Attr, Bin, Lower, RootType, Source, Tag, V, pred};
+use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, raw_views, view_heap_limit, view_start_remainder};
 
-impl<'a> Lower<'a> {
-    /// Generalized [`Lower::slot_word`] supporting `Loaded`, `Fetched`, `Phi`,
-    /// `Select`, `Lanes`, and `LanePhi` heap/table descriptors.
-    ///
-    /// Tags the `rawBufferLoad.f32` metadata read with [`Tag::TableLoad`] so
-    /// `REUSE` and `LICM` deduplicate and hoist it out of loops.
-    pub(super) fn slot_word_general(
-        &mut self,
-        src: &Source,
-        allow_table: bool,
-    ) -> Result<Option<V>, Why> {
-        let mut any_resource_heap = false;
-        let leaves = src.leaves();
-        if leaves.is_empty() {
-            return Ok(None);
-        }
-        for leaf in leaves {
-            let load = match leaf {
-                Source::Loaded { load, .. } | Source::Fetched { load, .. } => load,
-                _ => return Ok(None),
+pub(super) struct ViewSlot {
+    srv: u8,
+    index: V,
+    physical: V,
+    twin: bool,
+    props: (u32, u32),
+    per_lane: bool,
+}
+
+impl Lower<'_> {
+    pub(super) fn source_heap_handle(
+        &mut self, src: &Source, index: V, sampler: bool, per_lane: bool, props: (u32, u32),
+        mark_key: Option<super::MarkKey>,
+    ) -> V {
+        let (physical, twin) = self.raw_twin(src, index, sampler, props);
+        let h = self.heap_handle_noted(physical, sampler, per_lane, props, twin, mark_key);
+        if !sampler && props.0 & 0xff == 11 && view_start_remainder() {
+            let root = if src.leaves().iter().any(|leaf| {
+                let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                    return false;
+                };
+                self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap)
+            }) { SLOT_STRIDES } else { SLOT_TABLE_STRIDES };
+            let slot = if twin {
+                let first = self.s.m.i32(raw_views() - 1);
+                self.s.m.bin(self.cur, Bin::And, physical, first)
+            } else {
+                self.clamp_view_slot(index)
             };
-            match self
-                .scalar
-                .get(load)
-                .and_then(|a| self.x.native.layout.get(a.param))
-                .map(|p| p.root)
-            {
-                Some(RootType::ResourceHeap) => any_resource_heap = true,
-                Some(RootType::Table) if allow_table => {}
-                _ => return Ok(None),
-            }
+            self.view_slots.insert(h, ViewSlot { srv: root, index: slot, physical, twin, props, per_lane });
         }
-        let srv_slot = if any_resource_heap {
-            super::super::shader::SLOT_STRIDES
-        } else {
-            super::super::shader::SLOT_TABLE_STRIDES
+        h
+    }
+
+    pub(super) fn clamp_view_slot(&mut self, slot: V) -> V {
+        let limit = match view_heap_limit() {
+            0 => SLOT_STRIDES_COUNT - 1,
+            limit => limit.min(SLOT_STRIDES_COUNT - 1),
         };
-        if let Source::Loaded { load, first } = src {
-            let key = (self.cur, *load, *first);
-            if let Some(&v) = self.strides.get(&key) {
-                return Ok(Some(v));
-            }
-        }
-        let slot = match src {
-            Source::Loaded { load, first } => self.heap_index(*load, *first, false)?,
-            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 16)?,
-            Source::Fetched { .. }
-            | Source::Lanes { .. }
-            | Source::Select { .. }
-            | Source::LanePhi { .. } => self.lane_heap_index(src, false)?,
-            _ => return Ok(None),
-        };
+        let last = self.s.m.i32(limit);
+        let v = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[slot, last]);
+        self.s.m.tag(v, Tag::Clamp);
+        v
+    }
+
+    pub(super) fn load_slot_word(&mut self, srv: u8, slot: V) -> V {
         let c = self.cur;
-        // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        self.s.m.tag(slot, Tag::Clamp);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(srv_slot);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        self.s.m.tag(r, Tag::TableLoad);
+        let h = self.s.root_srv_handle(srv);
+        let (u, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, u, mask, align]);
+        if view_start_remainder() {
+            self.s.m.tag(r, Tag::ViewMetadata);
+        }
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
-        if let Source::Loaded { load, first } = src {
-            self.strides.insert((c, *load, *first), v);
-        }
-        Ok(Some(v))
+        self.as_int(f)
     }
 
-    /// The view-start byte bias (`0..=15`) of `src` from `SLOT_STRIDES` or
-    /// `SLOT_TABLE_STRIDES`, or `None` when `DARNER_VIEW_START=0` or `src` is
-    /// not a heap/table descriptor.
-    pub(super) fn view_start_bias(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        if !super::super::shader::view_start() {
-            return Ok(None);
-        }
-        let Some(word) = self.slot_word(src, true)? else {
-            return Ok(None);
+    fn view_bias(&mut self, h: V, src: &Source) -> Option<V> {
+        let &ViewSlot { srv, index, .. } = self.view_slots.get(&h)?;
+        let cached = match src {
+            Source::Loaded { load, first } if srv == SLOT_STRIDES => {
+                self.strides.get(&(self.cur, *load, *first)).copied()
+            }
+            _ => None,
         };
+        let word = cached.unwrap_or_else(|| self.load_slot_word(srv, index));
         let c = self.cur;
-        let shift = self.s.m.i32(super::super::shader::VIEW_START_SHIFT);
-        let shifted = self.s.m.bin(c, Bin::LShr, word, shift);
-        let mask = self.s.m.i32(super::super::shader::VIEW_START_MASK);
-        Ok(Some(self.s.m.bin(c, Bin::And, shifted, mask)))
+        let (mask, shift) = (self.s.m.i32(VIEW_START_MASK), self.s.m.i32(VIEW_START_SHIFT));
+        let part = self.s.m.bin(c, Bin::And, word, mask);
+        Some(self.s.m.bin(c, Bin::LShr, part, shift))
     }
 
-    /// Adds the per-slot view-start byte bias (`0..=15`) to `byte` without
-    /// wrapping negative OOB offsets (`>= 0xFFFF_FF00`) into the leading
-    /// padding, and without emitting any `select` instructions.
-    pub(super) fn add_view_start(&mut self, src: &Source, byte: V) -> Result<V, Why> {
-        let Some(bias) = self.view_start_bias(src)? else {
-            return Ok(byte);
-        };
+    fn logical_bytes(&mut self, bytes: V, bias: V) -> V {
         let c = self.cur;
-        // Clamp above 4 GiB - 256 so negative offsets (e.g. -4 = 0xFFFF_FFFC)
-        // stay OOB even after adding `bias <= 15` and multi-dword `+ 4 * k`
-        // (up to +60 for x16 scalar loads), instead of wrapping to 0..15.
+        let zero = self.s.m.i32(0);
+        let logical = self.s.m.bin(c, Bin::Sub, bytes, bias);
+        let contains_prefix = self.s.m.cmp(c, pred::IUGE, bytes, bias);
+        self.s.m.select(c, contains_prefix, logical, zero)
+    }
+
+    pub(in crate::emit) fn view_size_without_prefix(&mut self, h: V, src: &Source, bytes: V) -> V {
+        self.view_bias(h, src).map_or(bytes, |bias| self.logical_bytes(bytes, bias))
+    }
+
+    pub(super) fn view_bounds(&mut self, h: V, src: &Source) -> Option<(V, V)> {
+        if let Some(&bounds) = self.view_bounds.get(&h) {
+            return Some(bounds);
+        }
+        let bias = self.view_bias(h, src)?;
+        let &ViewSlot { physical, twin, props, per_lane, .. } = self.view_slots.get(&h)?;
+        // AMD drivers can crash when size and accesses share a uniform heap handle.
+        let query = if per_lane { h } else { self.size_heap_handle(physical, props, twin) };
         let i32t = self.s.t.i32;
-        let limit = self.s.m.i32(0xFFFF_FF00);
-        let safe = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[byte, limit]);
-        Ok(self.s.m.bin(c, Bin::Add, safe, bias))
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let dims = self.s.op(self.cur, "getDimensions", Attr::ReadOnly, dims, 72, &[query, mip]);
+        self.s.m.tag(dims, Tag::ViewMetadata);
+        let bytes = self.s.m.extract(self.cur, dims, 0);
+        let logical = self.logical_bytes(bytes, bias);
+        self.view_bounds.insert(h, (bias, logical));
+        Some((bias, logical))
+    }
+
+    /// Clamp invalid accesses outside the host descriptor. Check the size
+    /// before subtracting it, and keep the original address when bias is zero.
+    pub(super) fn view_byte(&mut self, bounds: Option<(V, V)>, addr: V, delta: u32, size: u32) -> V {
+        let c = self.cur;
+        let delta_word = self.s.m.i32(delta);
+        let byte = if delta == 0 { addr } else { self.s.m.bin(c, Bin::Add, addr, delta_word) };
+        let Some((bias, logical)) = bounds else { return byte };
+        let zero = self.s.m.i32(0);
+        let width = self.s.m.i32(delta + size);
+        let long_enough = self.s.m.cmp(c, pred::IUGE, logical, width);
+        let last = self.s.m.bin(c, Bin::Sub, logical, width);
+        let inside = self.s.m.cmp(c, pred::IULE, addr, last);
+        let valid = self.s.m.bin(c, Bin::And, long_enough, inside);
+        let shifted = self.s.m.bin(c, Bin::Add, byte, bias);
+        let outside = self.s.m.i32(VIEW_START_OUTSIDE);
+        let checked = self.s.m.select(c, valid, shifted, outside);
+        let has_bias = self.s.m.cmp(c, pred::NE, bias, zero);
+        self.s.m.select(c, has_bias, checked, byte)
+    }
+
+    pub(super) fn buffer_byte(&mut self, h: V, src: &Source, addr: V, size: u32) -> V {
+        let bounds = self.view_bounds(h, src);
+        self.view_byte(bounds, addr, 0, size)
     }
 }

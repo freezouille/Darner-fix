@@ -30,7 +30,7 @@
 //! The blocks one submission leaves owned are not protected again by the next
 //! (`arm` sees them owned by the same copy and only replaces the fence slot),
 //! so the repeated work is one `VirtualProtect` per newly written block, not
-//! per frame. A copy no submission has touched for [`IDLE_FRAMES`] frames is
+//! per frame. A copy no submission has touched for `idle_frames` frames is
 //! brought back whole (`sweep_idle`), so an idle window's `Arc<Shadow>` can go.
 //!
 //! Everything here is behind the switch: off, `on()` is one cached `String`
@@ -715,7 +715,7 @@ pub(crate) fn drop_range(at: usize, len: usize) {
 }
 
 /// Called before a submission starts (`Shadow::let_go_idle`): brings back the
-/// blocks no submission wrote for `IDLE_FRAMES` frames, so an idle window's
+/// blocks no submission wrote for `idle_frames` frames, so an idle window's
 /// `Arc<Shadow>` can go. With the switch turned off (`DARNER_AB`), every
 /// block is brought back.
 pub(crate) fn sweep_idle(idle_frames: u64) {
@@ -939,7 +939,8 @@ mod tests {
     /// The real Windows trap: `VirtualAlloc` + `PAGE_NOACCESS` + a vectored
     /// handler standing in for the COPY-queue readback. A read gets the card's
     /// bytes; a partial write lands on them and clobbers nothing around it.
-    static TEST: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
+    /// The trapped blocks, each with its pattern until a fault has put it in.
+    static TEST: Mutex<Vec<(usize, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     static TEST_READBACKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -955,9 +956,16 @@ mod tests {
         let _held = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = {
             let mut table = TEST.lock().unwrap_or_else(|e| e.into_inner());
-            match table.iter().position(|(b, _)| *b == block) {
-                Some(i) => table.remove(i).1,
-                None => return EXCEPTION_CONTINUE_EXECUTION,
+            match table.iter_mut().find(|(b, _)| *b == block) {
+                Some((_, pattern)) => match pattern.take() {
+                    Some(bytes) => bytes,
+                    // Another thread's fault already put the block back: go again.
+                    None => return EXCEPTION_CONTINUE_EXECUTION,
+                },
+                // Not a block of these tests. This handler is first in line and stays
+                // for the whole test run, so going on here would make every other
+                // handler's fault (watch, readwatch, `on_fault`) fault again forever.
+                None => return EXCEPTION_CONTINUE_SEARCH,
             }
         };
         let mut old = 0u32;
@@ -979,7 +987,7 @@ mod tests {
         let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(at, 0, "VirtualAlloc");
         assert_eq!(at % BLOCK, 0, "a 64 KiB allocation starts on a 64 KiB line");
-        TEST.lock().unwrap_or_else(|e| e.into_inner()).push((at, vec![pattern; BLOCK]));
+        TEST.lock().unwrap_or_else(|e| e.into_inner()).push((at, Some(vec![pattern; BLOCK])));
         let mut old = 0u32;
         // SAFETY: the allocation just made.
         assert_ne!(unsafe { VirtualProtect(at as *const _, BLOCK, PAGE_NOACCESS, &mut old) }, 0, "VirtualProtect");
@@ -987,6 +995,7 @@ mod tests {
     }
 
     fn untrap(at: usize) {
+        TEST.lock().unwrap_or_else(|e| e.into_inner()).retain(|(b, _)| *b != at);
         // SAFETY: a block of our own allocation, made writable by the handler.
         assert_ne!(unsafe { VirtualFree(at as *mut std::ffi::c_void, 0, MEM_RELEASE) }, 0, "VirtualFree");
     }
@@ -1048,7 +1057,10 @@ mod tests {
             OWNED_BITS.set(view / BLOCK);
             DEMOTED_BITS.set(view / BLOCK);
         }
-        assert!(any_in(first / BLOCK, first / BLOCK + 3));
+        // `any_in` says nothing while no block is owned, whatever the bits say
+        // (`has_any`), and this test sets the bits without making an entry: ask
+        // the bits themselves.
+        assert!(OWNED_BITS.any(first / BLOCK, first / BLOCK + 3));
         for &view in &aliases {
             OWNED_BITS.clear(view / BLOCK);
             DEMOTED_BITS.clear(view / BLOCK);
@@ -1057,6 +1069,6 @@ mod tests {
             assert!(!OWNED_BITS.contains(view / BLOCK));
             assert!(!DEMOTED_BITS.contains(view / BLOCK));
         }
-        assert!(!any_in(first / BLOCK, first / BLOCK + 3));
+        assert!(!OWNED_BITS.any(first / BLOCK, first / BLOCK + 3));
     }
 }

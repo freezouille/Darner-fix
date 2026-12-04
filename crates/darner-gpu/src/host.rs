@@ -2420,6 +2420,14 @@ fn create() -> anyhow::Result<Host> {
             let amd = crate::indirect::amd(&device);
             let forced = std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1");
             darner_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // NVIDIA's own float forms are written only where `DARNER_HOST_FLOAT` asks
+            // (`darner_shader::emit::host_float`, off by default; not with the RDNA forms).
+            let nvidia = crate::indirect::nvidia(&device);
+            darner_shader::emit::set_host_nvidia(nvidia);
+            let float = darner_shader::emit::host_float();
+            if nvidia && !forced && float != 0 {
+                tracing::info!(bits = float, "DARNER_HOST_FLOAT: the console's max, min, med3 and legacy products in NVIDIA's own float forms");
+            }
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).

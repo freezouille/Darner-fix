@@ -626,6 +626,9 @@ struct Card {
     /// What the refreshes wrote into the submission's send memory
     /// (`DARNER_SEND_ONEPASS`, [`onepass`]).
     onepass: onepass::Slot,
+    /// Of a window whose card side is a reserved buffer given memory tile
+    /// by tile (`crate::sparse`, `DARNER_WINDOWS_SPARSE=1`): its tiles.
+    sparse: Option<crate::sparse::Tiles>,
 }
 
 /// Where a copy's "before" hashes lie ([`Card::before`]): a buffer of their
@@ -1559,6 +1562,12 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// [`WINDOW_CARD_BYTES`] now, as a signed number: below zero only if a window
+/// came off it that was never added (for the log, `crate::sparse::line`).
+pub(crate) fn window_card_bytes() -> i64 {
+    WINDOW_CARD_BYTES.load(Ordering::Relaxed) as i64
+}
+
 /// Bytes alive of the card sides of ray-tracing arenas of title memory by address
 /// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
 /// [`WINDOW_CARD_BYTES`] and took the windows' room.
@@ -1867,6 +1876,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// What `buffer_sides` counts for windows made tile by tile (`crate::sparse`):
+/// nothing is taken from it, and it is given back only when the CPU's side
+/// could not be made.
+static WINDOW_SPARSE_BYTES: AtomicU64 = AtomicU64::new(1 << 62);
+
 pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
 
 /// Windows get their side in the card's own memory ([`window_room_for`])
@@ -1995,6 +2009,7 @@ fn card_late_windows() {
             paged: None,
             seen: None,
             onepass: Default::default(),
+            sparse: None,
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -7129,7 +7144,12 @@ impl Drop for Shadow {
             // Only a device-local side is charged to the windows' budget: a window whose
             // second side is system memory is in the placement ledger, and [`CARD_SYSTEM_BYTES`].
             // (One held page by page is in none of these counts: `Card::paged`.)
-            if card.paged.is_none() {
+            // (A window made tile by tile, `crate::sparse`, was never added to
+            // `WINDOW_CARD_BYTES`: `buffer_sides` counted it in `WINDOW_SPARSE_BYTES`.
+            // Taking it off here ran `WINDOW_CARD_BYTES` below zero some minutes into
+            // the city, and from then on every new window was refused the card
+            // (`window_admission`: `Fallback::Cap`) and placed in the PC's memory.)
+            if card.paged.is_none() && card.sparse.is_none() {
                 card_count(card.arena, card.system, window).fetch_sub(card.size, Ordering::Relaxed);
             }
             // As [`carded`] noted it: only a side in the card's own memory, and only one it saw.
@@ -8947,6 +8967,14 @@ impl Shadow {
             let len = len.min(self.left(address));
             list.defer_gpu_write(self, address as usize, len as usize);
             return;
+        }
+        // A window made tile by tile: the tiles shaders may write get memory
+        // before the next submission runs, and keep it (`crate::sparse`).
+        if let Some(tiles) = self.sparse()
+            && address >= self.start
+        {
+            let from = (address - self.start) as usize;
+            tiles.want(self, from, from.saturating_add(len.min(self.left(address)) as usize));
         }
         // `DARNER_UNIFIED_BACK`: the memory class of each piece decides.
         if unified_back().is_some() {
@@ -11173,6 +11201,12 @@ impl Shadow {
         self.changed(from, to);
     }
 
+    /// Of a window whose card side has no memory of its own
+    /// (`crate::sparse`): its tiles.
+    pub(crate) fn sparse(&self) -> Option<&crate::sparse::Tiles> {
+        self.card.as_ref()?.sparse.as_ref()
+    }
+
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
@@ -11650,6 +11684,7 @@ impl Shadow {
                 paged: None,
                 seen: None,
                 onepass: Default::default(),
+                sparse: None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -11881,6 +11916,7 @@ mod land_tests {
             paged: None,
             seen: None,
             onepass: Default::default(),
+            sparse: None,
         });
         Some(shadow)
     }
@@ -12829,6 +12865,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 },
                 seen: crate::pagebuf::Seen::new(size),
                 onepass: Default::default(),
+                sparse: None,
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -13258,6 +13295,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         paged: None,
         seen: None,
         onepass: Default::default(),
+        sparse: None,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -13396,9 +13434,17 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<CardSide> =
-        |len| if card_late() > 0 && !windows_own() && !crate::pagebuf::two() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES, true)?;
+    // On the card tile by tile (`crate::sparse`): a reserved buffer there
+    // without memory of its own, whatever the card holds now.
+    let tiled = crate::sparse::on() && cards() && host().is_some_and(|h| h.card_ready());
+    let card_side: fn(u64) -> Option<CardSide> = if tiled {
+        |len| host().and_then(|h| h.sparse_buffer(len)).map(|b| (b, true))
+    } else {
+        |len| if card_late() > 0 && !windows_own() && !crate::pagebuf::two() { None } else { window_card_for(len) }
+    };
+    let (buffer, data, cpu) =
+        buffer_sides(len, card_side, if tiled { &WINDOW_SPARSE_BYTES } else { &WINDOW_CARD_BYTES }, !tiled)?;
+    let tiled = tiled && cpu.is_some();
     let card = cpu.map(|(staging, on_card)| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -13427,6 +13473,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             },
             seen: crate::pagebuf::Seen::new(len),
             onepass: Default::default(),
+            sparse: tiled.then(|| crate::sparse::Tiles::new(len)),
         }
     });
     // `DARNER_PAGE_BUFFERS=3`: a window written straight into its tiles keeps no mirror (it is
@@ -13447,8 +13494,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    // (A window made tile by tile, `crate::sparse`, is a reserved buffer, which has no heap of its
+    // own for `class_of` to read: it is on the card, not a fallback.)
     if let Some(admission) = admission
-        && shadow.card.as_ref().is_none_or(|c| c.paged.is_none())
+        && shadow.card.as_ref().is_none_or(|c| c.paged.is_none() && c.sparse.is_none())
         && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
     {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));

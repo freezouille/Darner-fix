@@ -2695,7 +2695,8 @@ mod tests {
             assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
         }
         assert_eq!(parse_program_loop_limits(None), []);
-        // None by default; #295's value names CS_ShadowTileBalanceRTCost at 1,024.
+        // None by default (Darner-fix keeps it opt-in; upstream names it by default since PR #76);
+        // #295's value names CS_ShadowTileBalanceRTCost at 1,024.
         assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), []);
         assert_eq!(parse_program_loop_limits(Some("7b2c3c1db2298f44:1024")), [("7b2c3c1db2298f44".to_owned(), 1024)]);
     }

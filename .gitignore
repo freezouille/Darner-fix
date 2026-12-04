@@ -86,3 +86,6 @@ Thumbs.db
 /darner-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
+
+# What scripts/update.ps1 installed here from GitHub (commit and file hashes of this folder)
+/.darner-update.json

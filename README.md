@@ -2307,6 +2307,11 @@ cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
 run's log into frame rate, stalls and memory numbers, so settings can be compared.
 See [docs/rig-launcher.md](docs/rig-launcher.md).
 
+`Darner-Launcher.cmd` (`scripts\launcher.ps1`) is the same idea as a window: it reads the
+PC through `darner rig --keys`, picks the console, DLSS, frame generation and switch packs for it,
+starts the game and compares runs at equal load. English and French. See
+[docs/launcher.md](docs/launcher.md).
+
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
 to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.

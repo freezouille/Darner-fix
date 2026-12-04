@@ -1084,7 +1084,42 @@ pub(crate) fn park_card_target() -> u64 {
         return park_target_less_kept(target, less);
     }
     let budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
-    park_target_less_on(budget, target, less)
+    let kept = park_target_less_on(budget, target, less);
+    park_target_live(budget, kept, park_live_room() && park_framegen_reserve() && crate::streamline::framegen_live())
+}
+
+/// `DARNER_TEX_PARK_LIVE_ROOM=1` (off, under test): once frame generation runs, the park's target
+/// on a card of 13 GB of budget and more is the texture queue's line too (upstream 30dd75d's: the
+/// normal line less 512 MB), not the launcher's 80 %. The launcher's share with frame generation
+/// (`DARNER_TEXTURE_ROOM_PERCENT=80`, `DARNER_FRAMEGEN_ROOM_RESERVE=1`) keeps frame generation's
+/// room free while the world loads; once it runs its memory is in DXGI's figure the target is
+/// weighed against, and 30dd75d raised the queue's line but not the park's. RTX 4080, FG 2X,
+/// logs darner-nvidia-20261204-001937 and -013412: the queue's line at about 91 % of the budget,
+/// the park's target at 80 % (11.3 of 14.1 GB) with the card at 12.1-12.3 GB, so every new
+/// texture block went to the PC's memory: 2.2-3.1 GB of live textures there by the end, and
+/// the card's time a frame at equal draws +5.6 to +7.4 ms in the minutes with 1.5 GB or more
+/// parked (3.9 ms a GB parked, fit over 52 minutes) against minutes under 1 GB, which ran as an
+/// RB7 run with the 80 % line. The textures are the same; only where they lie changes.
+fn park_live_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_TEX_PARK_LIVE_ROOM").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the launcher's share is frame generation's reserve (`DARNER_FRAMEGEN_ROOM_RESERVE`, set
+/// with the 80 % it puts in `DARNER_TEXTURE_ROOM_PERCENT`; a share the player set has none).
+fn park_framegen_reserve() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FRAMEGEN_ROOM_RESERVE").is_some())
+}
+
+/// The park's target `kept` on a card of `budget` bytes, raised to the texture queue's live line
+/// ([`crate::resource::line_for`] less 512 MB) when `live` ([`park_live_room`]) and the budget is
+/// [`PARK_LESS_BIG`] or more; never lowered.
+pub(crate) fn park_target_live(budget: u64, kept: u64, live: bool) -> u64 {
+    if !live || budget < PARK_LESS_BIG {
+        return kept;
+    }
+    kept.max(crate::resource::line_for(budget).saturating_sub(512 << 20))
 }
 
 /// Cards of this budget and more ([`park_target_less_on`]): 16 GB ones (about 14.6 to 15.2
@@ -2962,6 +2997,25 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, None, None, 80), 10_800 * MB / 100 * 80);
         assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
+    }
+
+    /// `DARNER_TEX_PARK_LIVE_ROOM`: once frame generation runs, a card of 13 GB of budget and more
+    /// takes textures up to the queue's live line (the normal line less 512 MB), not the 80 %;
+    /// smaller cards, and the park before frame generation runs, keep their target; never lower.
+    #[test]
+    fn the_parks_target_follows_the_queues_line_once_frame_generation_runs() {
+        const MB: u64 = 1 << 20;
+        let (gb16, gb12) = (14_108 * MB, 11_200 * MB);
+        let share = |b: u64| b / 100 * 80;
+        // Before frame generation runs (or with the switch off): the share.
+        assert_eq!(park_target_live(gb16, share(gb16), false), share(gb16));
+        // Running: 14,108 - 768 - 512 MB, about 91 % of the budget.
+        assert_eq!(park_target_live(gb16, share(gb16), true), gb16 - 768 * MB - 512 * MB);
+        assert!(park_target_live(gb16, share(gb16), true) > share(gb16));
+        // 12 GB cards keep theirs.
+        assert_eq!(park_target_live(gb12, share(gb12), true), share(gb12));
+        // A target already higher (a player's DARNER_TEX_PARK_CARD_MB) is not lowered.
+        assert_eq!(park_target_live(gb16, 13_500 * MB, true), 13_500 * MB);
     }
 
     #[test]

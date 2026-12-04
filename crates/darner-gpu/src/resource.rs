@@ -4023,7 +4023,7 @@ fn room_line_for(
 /// 9,881 MB weighed against 9,519 to 9,583); this gives about 290 MB of it
 /// to textures there, and keeps 90 % on cards of 7.5 GB or less.
 #[cfg(any(windows, test))]
-fn line_for(budget: u64) -> u64 {
+pub(crate) fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 

@@ -39,6 +39,7 @@ RTX 40. `--apply` writes the F1 base rows for that tier. The launcher reads the 
 | Screen height | 1440p, or 1080p upscaled to 1440p, for Series X |
 | Free commit room (RAM + page file) | 8 shader workers at most, 4 under 32 GB free, 2 under 26 GB; a page file to set when the commit limit is under RAM + 32 GB |
 | A new darner.exe or graphics driver | one shader preload (`play --preload`) before the game |
+| DXR 1.1 (`darner hardware-rt`, else RTX 20+, RX 6000+, Arc) | the HARDWARE ray tracing pill; auto-config keeps the rig's `off` (RT crashed on nearly every card class), a choice in SETTINGS or a named configuration turns it on |
 | The game's drive (HDD, SATA, NVMe), RAM speed against its rating, the power plan, Resizable BAR | advice in AUTO-CONFIG |
 
 A darner.exe without `rig --keys` (an older release) gets the same tier rule worked out in the
@@ -58,8 +59,43 @@ Switches measured together, on or off as a whole:
 | Video memory | `DARNER_TEXTURE_ROOM_PERCENT` from `darner rig` or from what a run learned | yes |
 | RAM and CPU | `DARNER_PIPELINE_WORKERS` as above | yes |
 | Anti-stutter | `DARNER_FAST_PUBLISH`, `DUE_INDEX`, `PLACED_FILLS` | yes |
+| Sharper textures | `DARNER_SAMPLE_GRAD=1` (+ `FG_PANEL_UI` goes with `FG_UI_RECOMP` under frame generation) | no: costs GPU time, ticked by hand |
+
+Each pack's switches are looked for in the bytes of the darner.exe in use. A build without one (an
+older release, a branch without that change) does not get it: the pack is shown with "not in this
+darner.exe" and the switch is left out of the start rather than passed for nothing. Switches that go
+into the shader cache key (`HOST_FLOAT`, `SAMPLE_GRAD`, `HW_RT`, ...) also go into the preload key,
+so turning one on brings one preload.
 
 Changing any setting turns auto-config off; "Back to auto-config" turns it on again.
+
+## Named configurations
+
+SETTINGS can keep the current settings (profile, packs, extra switches) under a name, for instance
+"RT 30" for 1440p DLSS Quality + frame generation 2X + hardware ray tracing at 30 frames
+(60 shown) and "Light" for the rig's picks. A name pill applies it (auto-config off); Delete removes
+it. They are kept in `launcher.json` with the rest of the state.
+
+```powershell
+.\Darner-Launcher.cmd -Config "RT 30"              # the window, that configuration applied
+.\scripts\launcher.ps1 -Config "RT 30" -Check      # what that configuration would start, as text
+```
+
+An unknown name is said in JEU and in `-Check`, and the last settings stay.
+
+## On any PC, with any build
+
+| What differs | What the launcher does |
+|---|---|
+| Darner's folder | `DARNER_HOME`, else the folder chosen in F1 (`%LOCALAPPDATA%\darner\folders.txt`), else `%LOCALAPPDATA%\darner`. An old `%LOCALAPPDATA%\victory` is moved there as `darner.exe` does (`renamed.rs`), only when the window first writes something |
+| The saves | a folder picked in SYSTEM, else `DARNER_DATA_DIR` set in Windows, else `<Darner folder>\data` when it holds saves, else `%LOCALAPPDATA%\victory\data` when that is still a real folder with saves (not moved at the rename). SYSTEM shows which and why; "Default" forgets the picked one |
+| NVIDIA's and AMD's files | also found in this source's `nvidia-sdk\Streamline\bin\x64` and `amd-sdk\FidelityFX\bin` (`scripts\get-*.ps1` put them there); darner.exe does not look there by itself, so the start passes `DARNER_STREAMLINE_DIR` / `DARNER_FIDELITYFX_DIR` |
+| Where the game is | as under Files; without any, the fixed drives are searched two folders deep (and `Content\` as Xbox app installs have it) for `game_scarlett_master.exe`, 6 s at most, once |
+| The build | switches per build as above; the RT pill and the preload key follow it |
+| The logs | `darner-*`, `victory-*` and `bench-*` logs, colour codes removed (`play-nvidia.ps1` writes them in colour) |
+
+With "Frame CSV" ticked (SETTINGS), each start also writes `logs\bench-launcher-<time>.csv`
+(`DARNER_BENCH_CSV`, when the build has it) for A/B comparisons.
 
 ## What a run teaches it
 
@@ -131,7 +167,7 @@ them. JEU then says which commit it is; SYSTEM shows the version, "Update at eac
 
 | File | |
 |---|---|
-| `%LOCALAPPDATA%\darner\launcher.json` (or `DARNER_HOME`) | the window's state: paths, auto or manual, the profile, packs, what was learned, the last run |
+| `<Darner folder>\launcher.json` | the window's state: paths, auto or manual, the profile, packs, named configurations, the saves folder, what was learned, the last run |
 | `.darner-update.json` (this folder, git-ignored) | what the last update installed: commit, date, message, each file's SHA-256, whether darner.exe was rebuilt |
 | `locales\launcher\*.json` | the texts; `en.json` is the fallback for a missing key. Add a language by copying it, with its own `tag`, `name`, `aliases` and `culture` |
 
@@ -162,3 +198,13 @@ github.com/freezouille/Darner-fix (556 files in about 4 s, a change kept aside, 
 cargo, a git clone refused) and, in a copy of the folder, the window updating itself at the start and
 starting again after its script changed. Not tested: a real game run through the window, a real cargo
 rebuild after an update, NVIDIA cards, frame generation.
+
+On a second PC: NVIDIA RTX 4080 16 GB (driver 621.40), Core i7-13700, 32 GB, 2560x1440 at 170 Hz,
+Windows 11 build 26300, with `target\release\darner.exe` built from this source and the DLSS files
+in `nvidia-sdk\`. `-Check` (6 s; tier 3, DXR 1.1, DLSS found in `nvidia-sdk\`, the game found on
+`E:` by the search in 0.3 s; a named configuration with hardware ray tracing; the packs' switches
+checked against that build), `-Snapshot` in English and French, Pester (`launcher.Tests.ps1` 32,
+`update.Tests.ps1` 3), and PLAY through UI Automation with a stand-in exe holding only some switch
+names: the arguments it received (`--fps 30 --framegen 2`, the packs' `--set`, the CSV),
+`DARNER_DATA_DIR` and `DARNER_STREAMLINE_DIR`, the F1 rows written (`DARNER_MENU_RT=hardware`), the
+end of the run read from its log. Not tested there: a real game run through the window.

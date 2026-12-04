@@ -506,6 +506,10 @@ enum Command {
         /// each change is shown.
         #[arg(long)]
         apply: bool,
+        /// Print it all as name=value lines, for a launcher (with --write or --apply, what was
+        /// written too).
+        #[arg(long)]
+        keys: bool,
     },
     #[command(about = i18n::text("cli.command.run"))]
     Run {
@@ -868,7 +872,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Command::Rig { home, write, apply } => rig::run(home, write, apply),
+        Command::Rig { home, write, apply, keys } => rig::run(home, write, apply, keys),
         #[cfg(windows)]
         Command::HardwareRt => {
             match darner_hle::streamline::card_hardware_rt() {

@@ -32,6 +32,13 @@ c'est le seul fichier à lancer pour jouer.
    / Double-cliquez sur `Darner-Launcher.cmd`. S'il ne trouve pas le jeu, choisissez
    `game_scarlett_master.exe` dans **SYSTÈME**, puis **JOUER**.
 
+If a black window flashed and closed with nothing else: take the newest ZIP. Before 2026-12-06 a
+folder name with parentheses, such as `Darner-fix-main (1)`, closed it at once. It now stays open
+when the launcher cannot start, and shows why.
+/ Si une fenêtre noire s'ouvrait et se fermait aussitôt : reprenez le dernier ZIP. Avant le 06/12/2026,
+un nom de dossier avec des parenthèses, comme `Darner-fix-main (1)`, la fermait. Désormais, elle reste
+ouverte si le launcher ne peut pas démarrer, et affiche pourquoi.
+
 The other `.cmd` files come from the upstream project. A player does not need them.
 / Les autres fichiers `.cmd` viennent du projet d'origine : inutiles pour jouer.
 

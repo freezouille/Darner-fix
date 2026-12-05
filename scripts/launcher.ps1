@@ -2869,18 +2869,18 @@ $win.Width = 1180 * $fit; $win.Height = 720 * $fit
 Draw-Hero $ui.Hero
 Set-StaticTexts $win
 
-# The console the .cmd started this from: hidden once the window is there (the game opens a console of its own).
-if ($env:LAUNCHER_HIDE_CONSOLE -eq '1') {
-    try {
-        Add-Type -Namespace LauncherNative -Name Console -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
-        [void][LauncherNative.Console]::ShowWindow([LauncherNative.Console]::GetConsoleWindow(), 0)
-    } catch { }
-}
-
 $script:Started = $false
 $win.Add_ContentRendered({
     if ($script:Started) { return }
     $script:Started = $true
+    # The console the .cmd started this from: hidden only once the window is drawn (the game opens a console of its
+    # own). Hidden earlier, a window that failed to open left its error and the .cmd's pause in a hidden console.
+    if ($env:LAUNCHER_HIDE_CONSOLE -eq '1') {
+        try {
+            Add-Type -Namespace LauncherNative -Name Console -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
+            [void][LauncherNative.Console]::ShowWindow([LauncherNative.Console]::GetConsoleWindow(), 0)
+        } catch { }
+    }
     try {
         Update-Pc
         $script:Version = Read-Version

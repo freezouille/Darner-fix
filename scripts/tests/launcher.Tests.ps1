@@ -12,7 +12,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$token
 $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile', 'Get-Profile', 'Get-CardKind', 'Get-Components', 'Get-MissingComponents',
     'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-Plan',
-    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median'
+    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -178,6 +178,27 @@ Describe 'what adapts to the PC, the build and the player' {
         $script:State = @{ auto = $true; installSkip = @{} }
     }
 
+    It 'shows the ray tracing guard with ray tracing on only, never ticked by itself, greyed where the build lacks it' {
+        $exe = Join-Path $tmp 'guard.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_HW_RT_REFIT_BUILT.DARNER_POOL_SMALL."))
+        $script:DarnerExe = $exe; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; adjust = @{} }
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280
+        @(Get-Packs $pc @{ fg = 0; rt = 'off' } | Where-Object Id -eq 'rtsafe').Count | Should Be 0
+        $g = Get-Packs $pc @{ fg = 0; rt = 'hardware' } | Where-Object Id -eq 'rtsafe'
+        $g.Usable | Should Be $true
+        $g.On | Should Be $false
+        $g.Set['DARNER_HW_RT_REFIT_BUILT'] | Should Be '1'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_POOL_SMALL."))
+        (Get-Item -LiteralPath $exe).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(1)
+        (Get-Packs $pc @{ fg = 0; rt = 'software' } | Where-Object Id -eq 'rtsafe').Usable | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
     It 'finds the saves: picked, then Windows, then Darner own, then Victory, never an empty new folder over them' {
         $saved = $env:LOCALAPPDATA
         try {
@@ -246,4 +267,38 @@ Describe 'what adapts to the PC, the build and the player' {
     }
 
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+Describe 'Shader cache key switches' {
+    It 'asks for a preload for the key''s switches only' {
+        foreach ($k in 'DARNER_HW_RT', 'DARNER_HW_RT_LIFT', 'DARNER_SAMPLE_GRAD', 'DARNER_SAMPLED_MARKS', 'DARNER_MASK_RECIPES', 'DARNER_WAVE_FOLDED_SKIP', 'DARNER_LICM_CBUF', 'DARNER_QUAD_HELPERS', 'DARNER_CBV_SLOT_GUARD') {
+            $k -match $ShaderKeySwitches | Should Be $true
+        }
+        foreach ($k in 'DARNER_HW_RT_REFIT_BUILT', 'DARNER_HW_RT_KEEP_BUILT', 'DARNER_PIPELINE_WORKERS', 'DARNER_FG_UI_RECOMP', 'DARNER_DEFRAG_X') {
+            $k -match $ShaderKeySwitches | Should Be $false
+        }
+    }
+}
+
+Describe 'NVIDIA shader heap size' {
+    It 'asks for 1 GiB on a card of 8 GB or less, 2 GiB above or unknown' {
+        Get-NvHeapMB @{ VramMB = 8192 } | Should Be 1024
+        Get-NvHeapMB @{ VramMB = 16376 } | Should Be 2048
+        Get-NvHeapMB @{ VramMB = 0 } | Should Be 2048
+        Get-NvHeapMB $null | Should Be 2048
+    }
+}
+
+Describe 'NVIDIA shader heap' {
+    It 'reads darner nv-profile --status: set, not set, another exe, nothing' {
+        $set = ConvertFrom-NvProfileStatus @('darner.exe: profile "Darner (shader heap)", shader heap 2048 MiB (0x80000000)')
+        $set.MB | Should Be 2048
+        $set.Set | Should Be $true
+        $none = ConvertFrom-NvProfileStatus @('darner.exe: in no profile, shader heap not set (the driver''s 512 MiB)')
+        $none.MB | Should Be 512
+        $none.Set | Should Be $false
+        $other = ConvertFrom-NvProfileStatus @('game.exe: profile "x", shader heap 1024 MiB (0x40000000)', 'darner-ab.exe: in no profile, shader heap not set (the driver''s 512 MiB)') 'darner-ab.exe'
+        $other.MB | Should Be 512
+        ConvertFrom-NvProfileStatus @('error: no NVIDIA driver') | Should BeNullOrEmpty
+        ConvertFrom-NvProfileStatus @() | Should BeNullOrEmpty
+    }
 }

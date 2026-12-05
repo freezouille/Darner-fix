@@ -59,6 +59,7 @@ Switches measured together, on or off as a whole:
 | Video memory | `DARNER_TEXTURE_ROOM_PERCENT` from `darner rig` or from what a run learned | yes |
 | RAM and CPU | `DARNER_PIPELINE_WORKERS` as above | yes |
 | Anti-stutter | `DARNER_FAST_PUBLISH`, `DUE_INDEX`, `PLACED_FILLS` | yes |
+| Ray tracing guard | `DARNER_HW_RT_REFIT_BUILT=1` (gtahub #446: a BLAS refit only from a source already submitted) | no: not measured on our PCs yet; shown only on a card with ray tracing cores |
 | Sharper textures | `DARNER_SAMPLE_GRAD=1` (+ `FG_PANEL_UI` goes with `FG_UI_RECOMP` under frame generation) | no: costs GPU time, ticked by hand |
 
 Each pack's switches are looked for in the bytes of the darner.exe in use. A build without one (an
@@ -133,6 +134,20 @@ AUTO-CONFIG has one on each missing file, and PLAY asks first when the card woul
 one (No: played without, not asked again). One install at a time, hidden, with its progress in
 SYSTEM and its output in `logs\install-<id>.log`; it counts as done only once the files are where
 darner.exe looks. `scripts\tests\launcher.Tests.ps1` checks the table for 20 card names.
+
+## NVIDIA's shader heap
+
+On an NVIDIA card the driver gives each process a shader heap of 512 MiB. This game fills it after
+some 2,000 pipelines, and the device is then lost (0x887A0005, with no page fault and no kernel
+event), usually a few minutes in. `darner nv-profile` (apps\darner\src\nvprofile.rs) sets the heap
+to 1 or 2 GiB in a driver profile of darner.exe's own; it stopped those losses on every PC that
+reported back (an RTX 4080 SUPER went from 1.9 min to 68 min without a loss at 2048 MiB).
+
+The launcher asks `darner nv-profile --status` (no administrator needed) and shows the heap in
+AUTO-CONFIG. Below 1 GiB, the list of what only the player can do gets a line with a **Fix
+(administrator)** button: Windows asks for consent, and `darner nv-profile --mb 2048` runs
+(`--mb 1024` on a card of 8 GB or less, as larp's README advises). Nothing else is changed, and `darner nv-profile --remove` takes the profile away. A darner.exe without the
+command, or a card from another maker, shows no line.
 
 ## Updates from GitHub
 

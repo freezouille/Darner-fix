@@ -12,6 +12,45 @@ early development: one game runs so far, and compatibility with others varies.
 > or endorsed by Microsoft, by any game's developer or publisher, or by NVIDIA. See
 > [docs/asset-policy.md](docs/asset-policy.md).
 
+## Which file do I run? / Quel fichier lancer ?
+
+**Double-click [`Darner-Launcher.cmd`](Darner-Launcher.cmd)**, at the top of this folder. It is the
+only file a player needs to start.
+**Double-cliquez sur [`Darner-Launcher.cmd`](Darner-Launcher.cmd)**, à la racine de ce dossier :
+c'est le seul fichier à lancer pour jouer.
+
+1. On this page, **Code > Download ZIP** (or `git clone`), then extract the folder anywhere.
+   / Sur cette page, **Code > Download ZIP** (ou `git clone`), puis extrayez le dossier où vous voulez.
+2. Have a `darner.exe`: next to your `game_scarlett_master.exe`, in this folder, or built here
+   (`cargo build --release --locked -p darner`). The launcher finds it; otherwise pick it on the
+   **SYSTEM** page.
+   / Ayez un `darner.exe` : à côté de votre `game_scarlett_master.exe`, dans ce dossier, ou compilé
+   ici. Le launcher le trouve ; sinon choisissez-le dans la page **SYSTÈME**.
+3. Double-click `Darner-Launcher.cmd`. If it does not find the game, pick `game_scarlett_master.exe`
+   on the **SYSTEM** page, then press **PLAY**. The window speaks English or French
+   ([docs/launcher.md](docs/launcher.md)).
+   / Double-cliquez sur `Darner-Launcher.cmd`. S'il ne trouve pas le jeu, choisissez
+   `game_scarlett_master.exe` dans **SYSTÈME**, puis **JOUER**.
+
+The other `.cmd` files come from the upstream project. A player does not need them.
+/ Les autres fichiers `.cmd` viennent du projet d'origine : inutiles pour jouer.
+
+| File / Fichier | What it is / Ce que c'est |
+| --- | --- |
+| **`Darner-Launcher.cmd`** | **The launcher window: use this one.** It reads the PC, picks the settings, starts the game and compares runs. / **Le launcher : c'est lui qu'il faut lancer.** |
+| `Play-MyRig.cmd` | The same checks and settings without a window, in a console. / La même chose sans fenêtre. |
+| `Play-Darner.cmd` | The upstream start: runs the release's `darner.exe` with nothing worked out for the PC. / Le lancement d'origine, sans réglages adaptés. |
+| `PLAY_FRAMEGEN.cmd`, `PLAY_FACES_FIX.cmd` | Developer script menus (`scripts\play-nvidia*.ps1`) for a build from source. / Menus pour développeurs. |
+| `Get-NVIDIA-DLSS.cmd`, `Get-AMD-FSR.cmd`, `Get-D3D12.cmd` | Fetch NVIDIA's, AMD's or Microsoft's files once; the launcher's **SYSTEM** page does the same with its Install buttons. / Téléchargements ponctuels, aussi faits par les boutons Installer de **SYSTÈME**. |
+
+> **Get Darner only from its own sources:** the project at
+> [git.gtahub.st/TrustNo1/Darner](https://git.gtahub.st/TrustNo1/Darner) (and its releases), its
+> GitHub mirror [tyr0nsur/Darner](https://github.com/tyr0nsur/Darner), and this fork,
+> [freezouille/Darner-fix](https://github.com/freezouille/Darner-fix), whose `scripts\update.ps1`
+> takes updates from there only, over HTTPS. Other GitHub repositories named "Darner" that offer
+> an installer or a zip of executables are clones that trackers flag as malware lures (PortWatch VI,
+> December 2026): don't run them. Build from source, or check where a `darner.exe` comes from.
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer for the default paths below. With `DARNER_HOME` set,
@@ -58,6 +97,9 @@ early development: one game runs so far, and compatibility with others varies.
   to `darner.exe`, or `DARNER_FIDELITYFX_DIR`, works too.
 
 ## Quick start: how to run it
+
+In this fork, start with **`Darner-Launcher.cmd`** (see
+[Which file do I run?](#which-file-do-i-run--quel-fichier-lancer-)); it uses the `darner.exe` below.
 
 **The easy way: one file, nothing to build**
 

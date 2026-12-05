@@ -547,11 +547,40 @@ function Get-Pc([string]$game, [string]$darner) {
     $pc.Tier = if ($rig) { Get-IntOr $rig.Keys['tier'] 1 } else { Get-FallbackTier $pc }
     $pc.TierRange = if ($rig) { $rig.Keys['tier.range'] } else { '' }
     $pc.TierMeasured = [bool]($rig -and $rig.Keys['tier.measured'] -eq '1')
+    $pc.ShaderHeap = Get-ShaderHeap $darner $gpu
     [pscustomobject]$pc
+}
+
+# NVIDIA's shader heap for darner.exe, as the driver applies it now (`darner nv-profile --status`, nvprofile.rs; no
+# administrator needed). At the driver's 512 MiB it fills after some 2,000 pipelines and the device is lost
+# (0x887A0005, no page fault, no kernel event); 1 or 2 GiB in a driver profile of darner.exe's own stops that.
+# Null: not an NVIDIA card, a darner.exe without the command, or no answer.
+function ConvertFrom-NvProfileStatus([string[]]$lines, [string]$exe = 'darner.exe') {
+    foreach ($line in $lines) {
+        if ($line -notlike "${exe}:*") { continue }
+        if ($line -match 'shader heap (\d+) MiB') { return [pscustomobject]@{ MB = [int]$Matches[1]; Set = $true } }
+        if ($line -match 'shader heap not set') { return [pscustomobject]@{ MB = 512; Set = $false } }
+    }
+    $null
+}
+
+function Get-ShaderHeap([string]$darner, $gpu) {
+    if (-not $darner -or $gpu.Vendor -ne 'NVIDIA') { return $null }
+    if (-not (Get-KnownSwitches $darner @('nv-profile'))['nv-profile']) { return $null }
+    try { $out = & $darner nv-profile --status 2>$null } catch { return $null }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    ConvertFrom-NvProfileStatus @($out) (Split-Path -Leaf $darner)
 }
 
 # Whether the card runs DXR 1.1, as hardware ray tracing needs: darner.exe asks the card itself (`darner hardware-rt`,
 # main.rs); an older darner.exe that cannot say: by the name (RTX, Radeon RX 6000 and later, Arc).
+# The size darner nv-profile is asked for (it takes 1024 or 2048): 1 GiB on a card of 8 GB or less, as larp's README
+# advises for those cards; 2 GiB above, where an RTX 4080 SUPER ran 68 min without a loss (#164).
+function Get-NvHeapMB($gpu) {
+    if ($gpu -and $gpu.VramMB -gt 0 -and $gpu.VramMB -le 8704) { return 1024 }
+    2048
+}
+
 function Get-HwRt([string]$darner, $gpu, [int]$rtx) {
     $key = "$darner|$($gpu.Name)|$($gpu.Driver)"
     if ($script:HwRtCache -and $script:HwRtCache.Key -eq $key) { return $script:HwRtCache.Value }
@@ -671,6 +700,7 @@ function Get-PcRows($pc) {
         , @((T 'pc.power'), $(if ($pc.Plan) { $pc.Plan } else { '-' }))
         , @((T 'pc.windows'), (T 'pc.windows_value' $(if ($pc.Windows10) { 10 } else { 11 }) $pc.Build))
         , @((T 'pc.dlss_fsr'), (T 'pc.dlss_fsr_value' $dlss $fsr))
+        , @((T 'pc.nv_heap'), $(if (-not $pc.ShaderHeap) { '-' } elseif ($pc.ShaderHeap.Set) { T 'pc.nv_heap_set' $pc.ShaderHeap.MB } else { T 'pc.nv_heap_default' }))
         , @((T 'pc.tier'), $tier)
         , @((T 'pc.build'), (Format-DarnerOrigin (Get-DarnerOrigin $script:DarnerExe)))
     )
@@ -773,6 +803,15 @@ function Get-Packs($pc, $profile) {
     $packs.Add([pscustomobject]@{ Id = 'stutter'; Title = T 'pack.stutter.title'; Sub = T 'pack.stutter.sub'; Why = T 'pack.stutter.why'; Recommended = $true
         Set = [ordered]@{ DARNER_FAST_PUBLISH = '1'; DARNER_DUE_INDEX = '1'; DARNER_PLACED_FILLS = '1' } })
 
+    # Ray tracing on the card: a BLAS refit reads only a source whose build list was submitted (gtahub #446, on by
+    # default upstream; without it Aftermath showed an MMU fault in "AS Build or Refit" on about 8 % of a 4070 Ti's
+    # starts). Not measured on our PCs yet, so ticked by hand; a build without it shows the pack greyed. Shown with ray
+    # tracing on only: software ray tracing runs on the card's cores too where it has them (Get-Plan).
+    if ($pc.HwRt -and $profile.rt -ne 'off') {
+        $packs.Add([pscustomobject]@{ Id = 'rtsafe'; Title = T 'pack.rtsafe.title'; Sub = T 'pack.rtsafe.sub'; Why = T 'pack.rtsafe.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_HW_RT_REFIT_BUILT = '1' } })
+    }
+
     # The console's own mip levels for the compute programs (sky, reflections, occlusion; foxhound #591): closer to the
     # console's picture, 4 to 8 ms more on the card, a new shader key (one preload). Never on by itself.
     $packs.Add([pscustomobject]@{ Id = 'fidelity'; Title = T 'pack.fidelity.title'; Sub = T 'pack.fidelity.sub'; Why = T 'pack.fidelity.why'; Recommended = $false
@@ -801,8 +840,10 @@ function Get-ExtraSwitches {
     $o
 }
 
-# Switches in the shader cache's key (crates\darner-gpu\src\shader_cache.rs): a change of one translates again.
-$ShaderKeySwitches = '^DARNER_(HOST_FLOAT|SAMPLE_GRAD|HW_RT|HWRT_|BVH_|EXACT64|SHADER_|WAVE_|LDS_|LEGACY_|RDNA_FLOAT|MED3_|NAN_SCRUB|PORT_CBV|MINMAX_|F16_|FILTER_3D|EARLY_DEPTH)'
+# Switches in the shader cache's key (crates\darner-gpu\src\shader_cache.rs: KEYED, and what its key adds): a change
+# of one translates again. Whole names first, then families; a name only some builds have does no harm here. The
+# ray tracing switches other than HW_RT and HW_RT_LIFT change no shader (hwrt.rs): they ask for no preload.
+$ShaderKeySwitches = '^DARNER_((HOST_FLOAT|SAMPLE_GRAD|SAMPLED_MARKS|HW_RT|HW_RT_LIFT|EXACT64|RDNA_FLOAT|NAN_SCRUB|PORT_CBV|FILTER_3D|EARLY_DEPTH|VIEW_START_REMAINDER|WATER_VOLUME_PORTALS|HELPER_OWN|FIRST_HALF|STRICT_JOINS|UNIFORM_LOADS|SHADOW_RAYS_LIT|MEMORY_NEAR|THREAD_TICKET|RAW_HIGH|LOOPS_WAVE|HDR_CLAMP|DEFRAG|SAFE_SINGLE_WAVE|CODE_TABLE_AFTER|VMEM_ALIGN4|PAIR_FIRST|MOVREL_WATERFALL|LICM_CBUF|CB_ROWS|CBV_SLOT_GUARD|PARTICLE_KNEE|MASK_RECIPES|FOLD_MOVREL)$|(HWRT_|BVH_|SHADER_|WAVE_|LDS_|LEGACY_|MED3_|MINMAX_|F16_|MESH_|FIRSTLANE_|GUARD_|QUAD_))'
 
 # A preload for each darner.exe (its bytes), graphics driver and processor: each changes what the pipelines are.
 function Get-PreloadKey($pc, [string]$darner) {
@@ -984,6 +1025,7 @@ function Get-Todo($pc) {
     if ($pc.RamRated -gt $pc.RamSpeed + 200) { & $add 'warn' (T 'todo.xmp' $pc.RamSpeed $pc.RamRated) }
     if ($pc.Plan -and $pc.Plan -match 'saver|economi|Energiebesparing|Energiespar') { & $add 'warn' (T 'todo.power' $pc.Plan) }
     if ($pc.Rtx -ge 40 -and -not $pc.Hags) { & $add 'fix' (T 'todo.hags') }
+    if ($pc.ShaderHeap -and $pc.ShaderHeap.MB -lt 1024) { $t.Add([pscustomobject]@{ Level = 'fix'; Text = (T 'todo.nv_heap' $pc.ShaderHeap.MB (Get-NvHeapMB $pc.Gpu)); Action = 'nvprofile' }) }
     foreach ($c in @(Get-Components $pc | Where-Object { $_.Show -and -not $_.Present -and ($_.Useful -or $_.Required -or $_.Partial) })) {
         $level = if ($c.Required) { 'fix' } elseif ($c.Id -eq 'dlss') { 'warn' } else { 'info' }
         $text = if ($c.Partial) { T 'todo.component_partial' $c.Name } else { T "todo.$($c.Id)_files" }
@@ -1820,7 +1862,7 @@ function New-Line([string]$glyph, [string]$color, [string]$text, [string]$instal
     [void]$g.Children.Add($i); [void]$g.Children.Add($t)
     if ($install) {
         $c3 = New-Object Windows.Controls.ColumnDefinition; $c3.Width = 'Auto'; $g.ColumnDefinitions.Add($c3)
-        $b = New-InstallButton $install
+        $b = if ($install -eq 'nvprofile') { New-NvProfileButton } else { New-InstallButton $install }
         $b.Margin = '10,0,0,0'
         [Windows.Controls.Grid]::SetColumn($b, 2)
         [void]$g.Children.Add($b)
@@ -1840,6 +1882,36 @@ $script:InstallFailed = @{}
 $script:InstallDone = @()
 $script:InstallErrors = @()
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+# `darner nv-profile` from the window: NVIDIA's shader heap at 2 GiB for darner.exe (Windows asks for the
+# administrator's consent; the driver profile is the only thing it changes, `darner nv-profile --remove` undoes it).
+function New-NvProfileButton {
+    $b = New-Object Windows.Controls.Button
+    $b.Style = $win.FindResource('Ghost'); $b.VerticalAlignment = 'Center'
+    $b.Content = T 'nvheap.button'
+    $b.IsEnabled = [bool]$script:DarnerExe
+    $b.Add_Click({ Invoke-Safe { Invoke-NvProfile } })
+    $b
+}
+
+function Invoke-NvProfile {
+    if (-not $script:DarnerExe) { return }
+    $mb = Get-NvHeapMB $script:Pc.Gpu
+    if ([Windows.MessageBox]::Show($win, (T 'nvheap.confirm' $mb), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return }
+    try {
+        $p = Start-Process -FilePath $script:DarnerExe -ArgumentList 'nv-profile', '--mb', ([string]$mb) -Verb RunAs -WindowStyle Hidden -PassThru -Wait
+        $code = $p.ExitCode
+    } catch {
+        # Windows' consent refused: nothing changed.
+        Show-Message (T 'nvheap.cancelled') 'Warning'
+        return
+    }
+    Update-Pc
+    Update-All
+    $h = $script:Pc.ShaderHeap
+    if ($h -and $h.MB -ge 1024) { Show-Message (T 'nvheap.done' $h.MB) }
+    else { Show-Message (T 'nvheap.failed' $code) 'Warning' }
+}
 
 function New-InstallButton([string]$id) {
     $b = New-Object Windows.Controls.Button

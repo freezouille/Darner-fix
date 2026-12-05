@@ -454,7 +454,10 @@ $paths = 'DARNER_MENU_PAD', 'DARNER_HOME', 'DARNER_ADAPTER', 'DARNER_CONFIG', 'D
 Get-ChildItem Env:DARNER_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 # Play mode's defaults that are part of the shader translation key (apps\darner\src\play.rs): without them
 # a cache made by `darner preload` is never hit and every shader is translated again in play (#4067).
-foreach ($k in 'DARNER_BVH_MISS', 'DARNER_NAN_SCRUB', 'DARNER_SAMPLED_MARKS') { if (-not $settings.ContainsKey($k)) { $settings[$k] = '1' } }
+foreach ($k in 'DARNER_BVH_MISS', 'DARNER_NAN_SCRUB') { if (-not $settings.ContainsKey($k)) { $settings[$k] = '1' } }
+# Off in play since 2026-11-30 (play.rs: the same picture, 62.8 -> 52.1 ms a frame on an RTX 3090). '1' here missed
+# the preload's cache and paid that cost at every start without it in darner-settings.txt.
+if (-not $settings.ContainsKey('DARNER_SAMPLED_MARKS')) { $settings['DARNER_SAMPLED_MARKS'] = '0' }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null

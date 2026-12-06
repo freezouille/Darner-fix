@@ -1046,7 +1046,8 @@ function Get-Todo($pc) {
     if ($script:State.dataDir -and $data.Why -ne 'picked') { & $add 'warn' (T 'todo.saves_missing' $script:State.dataDir $data.Path) }
     $origin = Get-DarnerOrigin $script:DarnerExe
     if ($origin -and $origin.Stale) { & $add 'warn' (T 'todo.stale_build' $origin.Profile $origin.Built) }
-    elseif ($origin -and $origin.Kind -ne 'source') { & $add 'warn' (T 'todo.not_source') }
+    # Only where this source was built: a player running a release darner.exe has nothing to rebuild.
+    elseif ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { & $add 'warn' (T 'todo.not_source') }
     if (-not $pc.Rig) { & $add 'info' (T 'todo.old_darner') }
     $t
 }
@@ -1716,9 +1717,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                   </Grid>
                   <TextBlock Uid="sys.darner" FontSize="12"/>
                   <Grid Margin="0,4,0,10">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <TextBox x:Name="DarnerPath" IsReadOnly="True"/>
                     <Button x:Name="BrowseDarner" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                    <Button x:Name="GetDarner" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.get_darner" Margin="8,0,0,0" Visibility="Collapsed"/>
                   </Grid>
                   <Grid Margin="0,-4,0,10">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -2503,6 +2505,8 @@ function Update-System {
     $ui.DarnerOrigin.Text = Format-DarnerOrigin $origin
     $ui.DarnerOrigin.Foreground = if ($origin -and $origin.Kind -eq 'source' -and -not $origin.Stale) { '#6FD36A' } else { '#F0B050' }
     $ui.UseSourceBuild.Visibility = if ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { 'Visible' } else { 'Collapsed' }
+    # No darner.exe at all: the releases page, for a player who did not build this source.
+    $ui.GetDarner.Visibility = if ($script:DarnerExe) { 'Collapsed' } else { 'Visible' }
     $data = Get-DataDir
     $ui.SavesPath.Text = $data.Path
     $ui.SavesWhy.Text = T "sys.saves_$($data.Why)" $data.Path
@@ -2586,7 +2590,7 @@ function Start-GameSize {
 # Auto-config and the start
 # ---------------------------------------------------------------------------------------------------------------
 function Invoke-AutoConfig {
-    if (-not $script:DarnerExe) { Show-Message (T 'home.status_nodarner') 'Warning'; return }
+    if (-not $script:DarnerExe) { Show-Message (T 'home.status_nodarner') 'Warning'; Show-Page 'system'; return }
     Set-Busy (T 'busy.auto')
     try {
         $rig = Get-RigKeys $script:DarnerExe 'apply'
@@ -2830,6 +2834,8 @@ $ui.ClearShaders.Add_Click({
 })
 
 $ui.DriverLink.Add_Click({ if ($ui.DriverLink.Tag) { Start-Process ([string]$ui.DriverLink.Tag) } })
+# darner.exe comes from the project's own releases (README: only these sources; clones with an installer are lures).
+$ui.GetDarner.Add_Click({ Start-Process 'https://git.gtahub.st/TrustNo1/Darner/releases/latest' })
 $ui.InstallMissing.Add_Click({ Invoke-Safe { [void](Start-Install @(Get-MissingComponents $script:Pc -all | ForEach-Object Id) -Confirm) } })
 $ui.AutoUpdate.Add_Click({ $script:State.autoUpdate = [bool]$ui.AutoUpdate.IsChecked; Save-State })
 $ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update } })

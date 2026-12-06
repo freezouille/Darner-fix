@@ -310,6 +310,30 @@ function Get-DarnerOrigin([string]$darner) {
     [pscustomobject]@{ Kind = $kind; Profile = $prof; Built = $item.LastWriteTime; Stale = ($kind -eq 'source' -and (Get-SourceTime) -gt $item.LastWriteTime.AddSeconds(5)) }
 }
 
+# A darner.exe the player downloaded but left where the browser put it: the release's file is called
+# darner.exe (20 MB), so it lands in Downloads. Never taken by itself (a file from a lure repo would be taken
+# too): SYSTEME shows the path and the player presses the button.
+function Get-DarnerNearby {
+    $dirs = New-Object Collections.Generic.List[string]
+    foreach ($n in 'UserProfile', 'Desktop', 'MyDocuments') { $d = [Environment]::GetFolderPath($n); if ($d) { $dirs.Add($d) } }
+    $dl = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+    foreach ($d in @($dl, (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'))) { if ($d) { $dirs.Add([Environment]::ExpandEnvironmentVariables($d)) } }
+    $seen = @{}
+    foreach ($d in $dirs) {
+        $f = Join-Path $d 'darner.exe'
+        if ($seen[$f.ToLowerInvariant()]) { continue }
+        $seen[$f.ToLowerInvariant()] = $true
+        if (Test-Path -LiteralPath $f -PathType Leaf) { return (Get-Item -LiteralPath $f).FullName }
+    }
+    $null
+}
+
+# What to tell a player with no darner.exe: where to get it, or where the one already on this PC is.
+function Get-NoDarnerText {
+    $n = Get-DarnerNearby
+    if ($n) { T 'home.status_nodarner_nearby' $n } else { T 'home.status_nodarner' }
+}
+
 function Format-DarnerOrigin($o) {
     if (-not $o) { return T 'sys.no_darner' }
     $s = switch ($o.Kind) { 'source' { T 'build.source' $o.Profile $o.Built } 'manual' { T 'build.manual' $o.Built } default { T 'build.other' $o.Built } }
@@ -1727,6 +1751,11 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                     <TextBlock x:Name="DarnerOrigin" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center"/>
                     <Button x:Name="UseSourceBuild" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_source" Margin="8,0,0,0" Visibility="Collapsed"/>
                   </Grid>
+                  <Grid x:Name="NearbyRow" Margin="0,-4,0,10" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock x:Name="NearbyText" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6FD36A"/>
+                    <Button x:Name="UseNearby" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_nearby" Margin="8,0,0,0"/>
+                  </Grid>
                   <TextBlock Uid="sys.saves" FontSize="12"/>
                   <Grid Margin="0,4,0,4">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -2301,7 +2330,7 @@ function Update-Home {
     if ($script:GameExe) { $parts += (Split-Path $script:GameExe -Parent) } else { $parts += T 'home.info_nogame' }
     $ui.HomeInfo.Text = [string]::Join('   |   ', $parts)
     if (-not $script:Running -and -not $script:StatusHeld) {
-        $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { T 'home.status_nodarner' } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
+        $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
     }
     $ui.FgBig.Text = if ($p.fg -ge 2) { T 'home.fg_on' $p.fg } else { T 'home.fg_off' }
     $console = if ($p.console -eq 'series-s') { 'Series S' } else { 'Series X' }
@@ -2505,8 +2534,13 @@ function Update-System {
     $ui.DarnerOrigin.Text = Format-DarnerOrigin $origin
     $ui.DarnerOrigin.Foreground = if ($origin -and $origin.Kind -eq 'source' -and -not $origin.Stale) { '#6FD36A' } else { '#F0B050' }
     $ui.UseSourceBuild.Visibility = if ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { 'Visible' } else { 'Collapsed' }
-    # No darner.exe at all: the releases page, for a player who did not build this source.
+    # No darner.exe at all: the releases page, for a player who did not build this source, and the one the
+    # browser left in Downloads or on the Desktop, which the player takes with the button.
     $ui.GetDarner.Visibility = if ($script:DarnerExe) { 'Collapsed' } else { 'Visible' }
+    $nearby = if ($script:DarnerExe) { $null } else { Get-DarnerNearby }
+    $ui.NearbyRow.Tag = $nearby
+    $ui.NearbyRow.Visibility = if ($nearby) { 'Visible' } else { 'Collapsed' }
+    if ($nearby) { $ui.NearbyText.Text = T 'sys.nearby' $nearby }
     $data = Get-DataDir
     $ui.SavesPath.Text = $data.Path
     $ui.SavesWhy.Text = T "sys.saves_$($data.Why)" $data.Path
@@ -2590,7 +2624,7 @@ function Start-GameSize {
 # Auto-config and the start
 # ---------------------------------------------------------------------------------------------------------------
 function Invoke-AutoConfig {
-    if (-not $script:DarnerExe) { Show-Message (T 'home.status_nodarner') 'Warning'; Show-Page 'system'; return }
+    if (-not $script:DarnerExe) { Show-Message (Get-NoDarnerText) 'Warning'; Show-Page 'system'; return }
     Set-Busy (T 'busy.auto')
     try {
         $rig = Get-RigKeys $script:DarnerExe 'apply'
@@ -2625,7 +2659,7 @@ function Start-Game([switch]$NoAsk) {
     if (-not $script:GameExe) { Show-Message (T 'home.status_nogame') 'Warning'; Show-Page 'system'; return }
     $now = Find-Darner $script:GameExe
     if ($now -and $now -ne $script:DarnerExe) { $script:DarnerExe = $now; $script:PreloadKey = $null }
-    if (-not $script:DarnerExe) { Show-Message (T 'home.status_nodarner') 'Warning'; Show-Page 'system'; return }
+    if (-not $script:DarnerExe) { Show-Message (Get-NoDarnerText) 'Warning'; Show-Page 'system'; return }
     if (@(Get-DarnerProcesses | Where-Object { $_.Kind -eq 'game' -and -not $_.LeftBehind }).Count) { Show-Message (T 'play.already') 'Warning'; return }
     # An install under way: the game starts once it is done (Watch-Install).
     if ($script:Install) { $script:StartAfterInstall = $true; return }
@@ -2794,6 +2828,17 @@ $ui.BrowseDarner.Add_Click({
             $script:PreloadKey = $null
             Save-State; Update-Pc; Update-All
         }
+    }
+})
+$ui.UseNearby.Add_Click({
+    Invoke-Safe {
+        $f = [string]$ui.NearbyRow.Tag
+        if (-not $f -or -not (Test-Path -LiteralPath $f -PathType Leaf)) { return }
+        $script:State.darnerManual = $true
+        $script:State.darner = $f
+        $script:DarnerExe = Find-Darner $script:GameExe
+        $script:PreloadKey = $null
+        Save-State; Update-Pc; Update-All
     }
 })
 $ui.UseSourceBuild.Add_Click({

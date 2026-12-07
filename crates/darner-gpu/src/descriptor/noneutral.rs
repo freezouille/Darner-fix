@@ -96,6 +96,25 @@ pub(crate) fn tiny_only() -> bool {
     mode() == 3
 }
 
+/// `DARNER_NULL_ZERO=1` (off): with `DARNER_NO_NEUTRAL` off, a slot whose view the host
+/// cannot make because it is the title's null view, a ray-tracing structure without a host
+/// structure or a multisampled view ([`Class::Null`], [`Class::Structure`],
+/// [`Class::Multisampled`]) gets a null view of its kind, which reads zeros as the console
+/// reads its null view, not the gray stand-in (0x80, alpha one half). A null descriptor:
+/// no tiny copy, nothing made. Textures still waiting for their upload keep the stand-in.
+/// RTX 4080, log 052810: in a wooded area the draws read the stand-in through their tables
+/// 130 to 390 times a frame (11-14 elsewhere), the title's null views growing from 6.2 to
+/// 76 million in the meantime, and no texture of the title's shown gray at that site; trees
+/// blinked there.
+pub(crate) fn null_zero() -> bool {
+    crate::asked_for!("DARNER_NULL_ZERO")
+}
+
+/// Whether a view of `class` reads zeros in place of the stand-in ([`null_zero`]).
+pub(crate) fn zero_for(class: Class) -> bool {
+    matches!(class, Class::Null | Class::Structure | Class::Multisampled) && null_zero()
+}
+
 /// Mode 2 or 3: a slot that would keep another texture shows its own tiny
 /// copy instead.
 pub(crate) fn tiny_over_kept() -> bool {
@@ -1315,6 +1334,17 @@ fn placed(device: &ID3D12Device, heap: &D3D12_HEAP_PROPERTIES, desc: &D3D12_RESO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_null_structure_and_multisampled_views_read_zeros() {
+        // Whatever DARNER_NULL_ZERO says, a texture of the title's and a target keep their way.
+        assert!(!zero_for(Class::Texture));
+        assert!(!zero_for(Class::Target));
+        // The others follow the switch.
+        for class in [Class::Null, Class::Structure, Class::Multisampled] {
+            assert_eq!(zero_for(class), null_zero(), "{class:?}");
+        }
+    }
 
     #[test]
     fn the_switch_reads_one_and_two_only() {

@@ -3958,6 +3958,17 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     static FRAMEGEN_RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let framegen_reserve = *FRAMEGEN_RESERVE
         .get_or_init(|| std::env::var_os("DARNER_FRAMEGEN_ROOM_RESERVE").is_some());
+    static START_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if budget > 0 {
+        let _ = START_BUDGET.compare_exchange(
+            0,
+            budget,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let start_budget = START_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+    let budget_dropped = start_budget > 0 && start_budget.saturating_sub(budget) >= 1 << 30;
     static SEEN_BIG_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if budget >= 13 << 30 {
         SEEN_BIG_BUDGET.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3976,6 +3987,7 @@ pub(crate) fn room_line(budget: u64) -> u64 {
         crate::streamline::framegen_available(),
         live,
         lift_for_budget,
+        budget_dropped,
     )
 }
 
@@ -4028,19 +4040,27 @@ fn room_line_for(
     framegen_available: bool,
     framegen_live: bool,
     lift_for_budget: bool,
+    budget_dropped: bool,
 ) -> u64 {
     if framegen_reserve && !framegen_available {
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
     let line = percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97));
+    // When an external GPU app (live stream, browser) cuts the DXGI budget by >= 1 GiB
+    // mid-run while frame generation is already live, drop the startup percentage and
+    // let `line_for(budget)` follow the real budget directly (11,352 MB at 12,120 MB
+    // instead of 10,180 MB at 84 % or 10,840 MB with -512 MB).
+    if framegen_reserve && framegen_live && budget_dropped {
+        return line.max(line_for(budget));
+    }
     // The launcher's 80 % with frame generation keeps its room free before it
     // runs; once it runs, its memory is in the card's use the line is weighed
     // against, so the room was kept twice. An RTX 4080 with frame generation
     // 4x had a line of 11,764 MB of a 14,705 MB budget, 12,964 MB in use,
     // 4,591 textures refused and plants that came and went. Once it runs (for
-    // a 16 GB+ card even if its budget later drops below 13 GiB, or under
-    // `DARNER_FRAMEGEN_LIVE_ROOM=all`), the line is the normal one less 512 MB
-    // for what frame generation still makes; 12 GB cards stay unchanged by default.
+    // a 16 GB+ card, or under `DARNER_FRAMEGEN_LIVE_ROOM=all`), the line is
+    // the normal one less 512 MB for what frame generation still makes; 12 GB
+    // cards stay unchanged by default.
     if framegen_reserve && framegen_live && lift_for_budget {
         return line.max(line_for(budget).saturating_sub(512 << 20));
     }
@@ -8870,7 +8890,7 @@ mod tests {
         // A 50% texture room setting is supported. The 256 MiB face
         // headroom puts the queue below the minimum percentage for eviction.
         let budget = mb(6910);
-        let line = room_line_for(budget, Some(50), false, false, false, false) - mb(256);
+        let line = room_line_for(budget, Some(50), false, false, false, false, false) - mb(256);
         let settings = (85, 75, mb(256));
         assert_eq!(
             slot_plan_for_queue(false, budget, line, settings, line, false),
@@ -10848,44 +10868,47 @@ float4 lit() : SV_Target { return 1.0; }
     fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
         const MIB: u64 = 1 << 20;
         let budget = 5_221 * MIB;
-        assert_eq!(room_line_for(budget, Some(86), true, false, false, false), budget / 100 * 80);
-        assert_eq!(room_line_for(budget, Some(86), true, true, false, false), budget / 100 * 86);
-        assert_eq!(room_line_for(budget, Some(86), false, false, false, false), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), true, false, false, false, false), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(86), true, true, false, false, false), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), false, false, false, false, false), budget / 100 * 86);
     }
 
     /// Once frame generation runs its memory is in the card's use, so a big
-    /// card's line no longer keeps its room a second time (including if a background
-    /// app drops its DXGI budget below 13 GiB mid-run, or opt-in on smaller cards).
+    /// card's line no longer keeps its room a second time (and if a background
+    /// app cuts the DXGI budget by >= 1 GiB mid-run, the startup percent goes
+    /// altogether in favour of `line_for(budget)`).
     #[test]
     fn running_frame_generation_is_not_kept_room_for_twice() {
         const MIB: u64 = 1 << 20;
         let big = 14_705 * MIB;
         // Before it runs, and on a 12 GB card by default, the launcher's 80 % stays.
-        assert_eq!(room_line_for(big, Some(80), true, true, false, true), big / 100 * 80);
+        assert_eq!(room_line_for(big, Some(80), true, true, false, true, false), big / 100 * 80);
         let small = 11_000 * MIB;
-        assert_eq!(room_line_for(small, Some(80), true, true, true, false), small / 100 * 80);
-        // A percent the player set (no reserve) is kept as it is.
-        assert_eq!(room_line_for(big, Some(80), false, true, true, true), big / 100 * 80);
+        assert_eq!(room_line_for(small, Some(80), true, true, true, false, false), small / 100 * 80);
+        // A percent the player set (no reserve) is kept as it is, even across a budget drop.
+        assert_eq!(room_line_for(big, Some(80), false, true, true, true, false), big / 100 * 80);
+        assert_eq!(room_line_for(12_120 * MIB, Some(70), false, true, true, true, true), 12_120 * MIB / 100 * 70);
         // Running on a 16 GB card: the normal line less 512 MB.
-        let line = room_line_for(big, Some(80), true, true, true, true);
+        let line = room_line_for(big, Some(80), true, true, true, true, false);
         assert_eq!(line, line_for(big) - 512 * MIB);
         assert!(line > 12_964 * MIB);
-        // 16 GB card whose budget dropped mid-run to 12,120 MB: latched lift avoids 84 % crash.
+        // 16 GB card whose budget dropped mid-run from 15,280 to 12,120 MB (`budget_dropped = true`):
+        // drops startup 84 % to full `line_for(12,120) = 11,352 MB` (+1,171 MB vs 10,180 MB).
         let dropped = 12_120 * MIB;
         assert_eq!(
-            room_line_for(dropped, Some(84), true, true, true, true),
-            line_for(dropped) - 512 * MIB
+            room_line_for(dropped, Some(84), true, true, true, true, true),
+            line_for(dropped)
         );
-        // Live stream stopped mid-run (budget climbs back from 12,120 to 15,280 MB, even if start
-        // began at 12,120 with 81 %): once budget >= 13 GiB, line climbs straight back to 14,004 MB.
+        // Live stream stopped mid-run (budget climbs back to 15,280 MB, `budget_dropped = false`):
+        // returns to normal `line_for(15,280) - 512 MB = 14,004 MB`.
         let recovered = 15_280 * MIB;
         assert_eq!(
-            room_line_for(recovered, Some(81), true, true, true, true),
+            room_line_for(recovered, Some(84), true, true, true, true, false),
             line_for(recovered) - 512 * MIB
         );
         // 12 GB card with opt-in DARNER_FRAMEGEN_LIVE_ROOM=all (`lift_for_budget = true`).
         assert_eq!(
-            room_line_for(small, Some(80), true, true, true, true),
+            room_line_for(small, Some(80), true, true, true, true, false),
             line_for(small) - 512 * MIB
         );
     }

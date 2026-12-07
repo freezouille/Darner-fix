@@ -4524,7 +4524,7 @@ impl Menu {
                     crate::barstat::rb(&list.list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
                 }
             }
-            if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, (w, h), solid) {
+            if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, (w, h), solid, false) {
                 // No pipeline: fall back to solid from the next frame on.
                 // SAFETY: plain variable change, read by this thread.
                 unsafe { std::env::remove_var("DARNER_PANEL_SEE") };

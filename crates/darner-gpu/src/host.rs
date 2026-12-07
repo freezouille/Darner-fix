@@ -22166,6 +22166,21 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let flicker_slot = p.flicker.as_mut().and_then(|d| d.record(self, list, &back, format, (width, height), frame));
             p.panel.draw(self, copy, &back, (width, height), format);
+            // The interface plane frame generation is given: the title's own,
+            // or the centred one.
+            let ui_source = if overlay_centered {
+                centered_ui.as_ref().map(|ui| (ui, crate::compose::UI_COLOR_STATE.0 as u32))
+            } else {
+                overlay.filter(|_| composed)
+            };
+            // `DARNER_FG_PANEL_UI=1`: frame generation lays the interface plane back over its
+            // generated frames, and our panel drawn into the picture alone was interpolated with
+            // the scene (garbled); a copy of that plane with the panel in it is tagged in its place
+            // (`crate::streamline::panel_into_ui_plane`). The notice, advisor and menu stay in the
+            // picture only.
+            let ui_plane = ui_source
+                .filter(|_| composed && crate::streamline::panel_into_ui_plane())
+                .and_then(|(over, over_state)| p.panel.draw_into_plane(self, copy, over, over_state, (width, height)));
             p.notice.draw(self, copy, &back, (width, height), format);
             if !p.notice.showing()
                 && let Some(n) = p.low_commit.due()
@@ -22266,11 +22281,8 @@ impl Host {
                 crate::streamline::Planes {
                     base: (scene, scene_state.0 as u32),
                     has_overlay: composed && overlay.is_some(),
-                    ui_color: if overlay_centered {
-                        centered_ui.as_ref().map(|ui| (ui, crate::compose::UI_COLOR_STATE.0 as u32))
-                    } else {
-                        overlay.filter(|_| composed)
-                    },
+                    // (The plane with our panel in it, `DARNER_FG_PANEL_UI`, in the title's place.)
+                    ui_color: ui_plane.as_ref().map(|(plane, state)| (plane, *state)).or(ui_source),
                     size: [width, height],
                 },
                 video,

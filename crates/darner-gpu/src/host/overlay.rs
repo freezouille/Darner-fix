@@ -8,6 +8,12 @@
 //! there is text and 0 for the background, into a buffer in the card's
 //! memory; one triangle over the box's rectangle reads its pixel from that
 //! buffer and blends it over the back buffer.
+//!
+//! The same draw also goes into a copy of the title's interface plane
+//! (`DARNER_FG_PANEL_UI`, `crate::streamline::panel_into_ui_plane`), which
+//! frame generation lays back over its generated frames: there the alpha is
+//! written too, premultiplied as the plane's own is (`compose` blends it so),
+//! so the box covers what it covers in the picture ([`blend_target`]).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -60,8 +66,9 @@ struct Pass {
     root: ID3D12RootSignature,
     vs: Vec<u8>,
     ps: Vec<u8>,
-    /// One pipeline for each back buffer format met.
-    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    /// One pipeline for each back buffer format met, and for each interface
+    /// plane format (the alpha written: [`blend_target`]).
+    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -84,34 +91,23 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn pipeline(&self, host: &Host, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, host: &Host, format: DXGI_FORMAT, plane: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+        if let Some((.., pipeline)) = made.iter().find(|m| m.0 == format.0 && m.1 == plane) {
             return pipeline.clone();
         }
         let pipeline = self
-            .make(host, format)
-            .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "no see-through pipeline for this back buffer format"))
+            .make(host, format, plane)
+            .inspect_err(|e| tracing::warn!(error = %e, format = format.0, plane, "no see-through pipeline for this format"))
             .ok();
-        made.push((format.0, pipeline.clone()));
+        made.push((format.0, plane, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, host: &Host, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, host: &Host, format: DXGI_FORMAT, plane: bool) -> windows::core::Result<ID3D12PipelineState> {
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
-        // Ours over what is there by our alpha; the back buffer's alpha kept.
-        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D12_BLEND_SRC_ALPHA,
-            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
-            ..Default::default()
-        };
+        blend.RenderTarget[0] = blend_target(plane);
         let mut formats = [DXGI_FORMAT(0); 8];
         formats[0] = format;
         // SAFETY: the description points at live data and never releases its pointer.
@@ -139,6 +135,25 @@ impl Pass {
     }
 }
 
+/// How the box blends over its target. Over the back buffer: ours over what is
+/// there by our alpha, the back buffer's alpha kept. Into a copy of the
+/// interface plane (`plane`): the same colour, and the alpha written over the
+/// plane's (premultiplied "over"), so frame generation lays the box back as
+/// solid as it is in the picture.
+fn blend_target(plane: bool) -> D3D12_RENDER_TARGET_BLEND_DESC {
+    D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D12_BLEND_SRC_ALPHA,
+        DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: if plane { D3D12_BLEND_ONE } else { D3D12_BLEND_ZERO },
+        DestBlendAlpha: if plane { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ONE },
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        RenderTargetWriteMask: if plane { 0xF } else { 0x7 },
+        ..Default::default()
+    }
+}
+
 /// How much of the box's background is solid (0 to 1) for `DARNER_PANEL_SEE`
 /// (percent seen through), or none for a solid box.
 pub(super) fn solid() -> Option<f32> {
@@ -155,7 +170,9 @@ pub(super) fn takes(format: DXGI_FORMAT) -> bool {
 /// Records the box `picture` (RGBA8 rows of `pitch` bytes, `size` pixels,
 /// readable by pixel shaders) blended over `back` (in the copy destination
 /// state, as the overlays have it, and left so) at `at`, its background
-/// `solid` (0 to 1). False if nothing was recorded.
+/// `solid` (0 to 1). False if nothing was recorded. `plane`: `back` is a copy
+/// of the interface plane instead, its alpha written too ([`blend_target`];
+/// an SDR plane, never PQ).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     host: &Host,
@@ -168,15 +185,16 @@ pub(super) fn draw(
     at: (u32, u32),
     size: (u32, u32),
     solid: f32,
+    plane: bool,
 ) -> bool {
     if !takes(format) || at.0 >= width || at.1 >= height {
         return false;
     }
     let Some(pass) = pass(host) else { return false };
-    let Some(pipeline) = pass.pipeline(host, format) else { return false };
+    let Some(pipeline) = pass.pipeline(host, format, plane) else { return false };
     let rtv = host.rtv(Some(back), None);
     let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-    let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && super::hdr_active());
+    let pq = u32::from(!plane && format == DXGI_FORMAT_R10G10B10A2_UNORM && super::hdr_active());
     let words = [at.0, at.1, pitch, linear, solid.to_bits(), size.0.max(1), size.1.max(1), pq, super::paper_white().to_bits(), 0];
     let rect = RECT {
         left: at.0 as i32,
@@ -214,6 +232,17 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_the_picture_the_alpha_stays_and_into_the_plane_it_is_written() {
+        let back = blend_target(false);
+        assert_eq!((back.SrcBlendAlpha, back.DestBlendAlpha, back.RenderTargetWriteMask), (D3D12_BLEND_ZERO, D3D12_BLEND_ONE, 0x7));
+        let plane = blend_target(true);
+        // Premultiplied "over": alpha = ours + theirs * (1 - ours).
+        assert_eq!((plane.SrcBlendAlpha, plane.DestBlendAlpha, plane.RenderTargetWriteMask), (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, 0xF));
+        // The colour blends the same way into both.
+        assert_eq!((back.SrcBlend, back.DestBlend), (plane.SrcBlend, plane.DestBlend));
+    }
 
     #[test]
     fn the_see_through_shader_compiles() {

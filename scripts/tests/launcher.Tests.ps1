@@ -12,7 +12,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$token
 $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile', 'Get-Profile', 'Get-CardKind', 'Get-Components', 'Get-MissingComponents',
     'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-Plan',
-    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
+    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -442,6 +442,65 @@ Describe 'F1 restarts through the launcher' {
         # Start-Game clears it; the start after is a plain one again.
         $script:ForcePreload = $false
         (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'loads built-in low/mid presets, validates F1 rows, and strips unsupported options' {
+        $script:State = @{ auto = $true; configs = @{}; installSkip = @{}; packs = @{}; adjust = @{} }
+        foreach ($name in 'low-6gb', 'eco-8gb', 'mid-10gb') {
+            Use-NamedConfig $name | Should Be $true
+            $script:State.auto | Should Be $false
+            $script:State.config | Should Be $name
+            $pc = New-Pc 'NVIDIA GeForce RTX 4070 Laptop GPU' 'NVIDIA'
+            $pc.DlssFiles = $true
+            $rows = Get-ProfileRows (Get-Profile $pc)
+            $full = '{"items":[' + (@($rows.Keys | ForEach-Object {
+                '{"var":"' + $_ + '","page":"video","page_label":"VIDEO","label":"' + $_ + '","live":false,"values":[{"value":"' +
+                [string]$rows[$_] + '","label":"X"}],"help":[]}' }) -join ',') + ']}'
+            @(Test-MenuRows $rows (ConvertFrom-MenuItems $full)).Count | Should Be 0
+        }
+        Use-NamedConfig 'eco-8gb' | Should Be $true
+        $amd = New-Pc 'AMD Radeon RX 6700' 'AMD'
+        $p = Get-Profile $amd
+        $p.dlss | Should Be 'off'
+        $p.fg | Should Be 0
+        $amd.FsrUpscaler = $true
+        $script:State.profile.fgType = 'fsr4'
+        $script:State.profile.dlss = 'quality'
+        (Get-Profile $amd).dlss | Should Be 'quality'
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'keeps framegen room reserve with rig percent, drops on extra override, and sets 16 GB window grid' {
+        $exe = Join-Path $dir 'lowmid.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes('MZ.DARNER_TEXTURE_ROOM_PERCENT.DARNER_FRAMEGEN_ROOM_RESERVE.DARNER_PIPELINE_WORKERS.DARNER_WINDOW_KB.DARNER_WINDOW_TAILS.DARNER_POOL_SMALL.'))
+        $script:DarnerExe = $exe; $script:KnownCache = $null; $script:PreloadKey = 'k'
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc.DlssFiles = $true
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 16 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc | Add-Member -NotePropertyName RamGB -NotePropertyValue 16.0 -Force
+        $pc.Gpu.BudgetMB = 15280; $pc.Gpu.Vendor = 'NVIDIA'
+        $pc.Rig = @{ Set = @{}; Start = @{ DARNER_TEXTURE_ROOM_PERCENT = '84' } }
+
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; extra = ''; adjust = @{} }
+        $plan = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan.Set['DARNER_TEXTURE_ROOM_PERCENT'] | Should Be '84'
+        $plan.Set['DARNER_FRAMEGEN_ROOM_RESERVE'] | Should Be '1'
+        $plan.Set['DARNER_WINDOW_KB'] | Should Be '1024'
+        $plan.Set['DARNER_WINDOW_TAILS'] | Should Be '1'
+
+        # Override via extra switches (e.g. eco-8gb room 70) drops the implicit reserve.
+        $script:State = @{ auto = $false; configs = @{}; installSkip = @{}; packs = @{}; extra = 'DARNER_TEXTURE_ROOM_PERCENT=70'; adjust = @{} }
+        $plan2 = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan2.Set['DARNER_TEXTURE_ROOM_PERCENT'] | Should Be '70'
+        $plan2.Set.Contains('DARNER_FRAMEGEN_ROOM_RESERVE') | Should Be $false
+
+        # 32 GB RAM omits the 1 MiB window grid.
+        $pc.RamGB = 32.0
+        $plan3 = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan3.Set.Contains('DARNER_WINDOW_KB') | Should Be $false
         $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
         $script:State = @{ auto = $true; installSkip = @{} }
     }

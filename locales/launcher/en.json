@@ -342,6 +342,9 @@
     "sys.home_short": "Darner folder",
     "sys.cache": "Shader cache",
     "sys.cache_line": "Shader cache: {0}",
-    "set.fps_fg": "{0} ({1} shown)"
+    "set.fps_fg": "{0} ({1} shown)",
+    "preset.low-6gb": "Mini 6 GB",
+    "preset.eco-8gb": "Eco 8 GB (#369)",
+    "preset.mid-10gb": "Mid 10-12 GB"
   }
 }

@@ -136,7 +136,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -168,6 +168,28 @@ function Save-State {
 # Named configurations (REGLAGES, -Config): the profile, the packs and the extra switches, saved together so a player
 # can keep several (a stable one, one with hardware ray tracing, one capped at 30 fps for frame generation...) and go
 # from one to another. Applying one is a change made by hand: auto-config steps aside.
+function Get-BuiltinPresets {
+    # Named profiles for low/mid GPUs (6 GB laptop #1, 8 GB / 16 GB RAM #369, 10-12 GB RDNA2/RTX).
+    # Lives inside this function because launcher.Tests.ps1 AST-loads functions without top-level vars.
+    [ordered]@{
+        'low-6gb' = @{
+            profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'performance'; fg = 0; fgType = 'auto'; fps = 30; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
+            extra = 'DARNER_TEXTURE_QUALITY=medium DARNER_TEX_PARK=1 DARNER_TEX_PARK_CARD_MB=2600 DARNER_TEX_PARK_LESS_MB=0 DARNER_TEX_PARK_PHYS_FLOOR_MB=1536 DARNER_TEX_PARK_COMMIT_FLOOR_MB=2560 DARNER_TEXTURE_ROOM_PERCENT=70 DARNER_TEX_COMPACT=1 DARNER_WINDOW_KB=1024 DARNER_WINDOW_TAILS=1 DARNER_KEEP_SHOWN=2 DARNER_PIPELINE_WORKERS=2'
+        }
+        'eco-8gb' = @{
+            profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'performance'; fg = 2; fgType = 'auto'; fps = 60; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
+            extra = 'DARNER_TEXTURE_QUALITY=half DARNER_TEX_PARK=1 DARNER_TEX_PARK_CARD_MB=3400 DARNER_TEX_PARK_LESS_MB=0 DARNER_TEX_PARK_PHYS_FLOOR_MB=1536 DARNER_TEX_PARK_COMMIT_FLOOR_MB=2560 DARNER_TEXTURE_ROOM_PERCENT=70 DARNER_TEX_COMPACT=1 DARNER_WINDOW_KB=1024 DARNER_WINDOW_TAILS=1 DARNER_KEEP_SHOWN=2 DARNER_PIPELINE_WORKERS=2'
+        }
+        'mid-10gb' = @{
+            profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'quality'; fg = 2; fgType = 'auto'; fps = 1000; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
+            extra = 'DARNER_TEXTURE_QUALITY=full DARNER_TEX_PARK=1 DARNER_TEX_COMPACT=1 DARNER_TEXTURE_ROOM_PERCENT=80 DARNER_KEEP_SHOWN=3 DARNER_PIPELINE_WORKERS=6'
+        }
+    }
+}
+
 function Save-NamedConfig([string]$name, $profile, $packs, [string]$extra) {
     $name = ([string]$name).Trim()
     if (-not $name) { return $false }
@@ -180,6 +202,7 @@ function Save-NamedConfig([string]$name, $profile, $packs, [string]$extra) {
 
 function Use-NamedConfig([string]$name) {
     $c = $script:State.configs[$name]
+    if (-not ($c -is [hashtable])) { $c = (Get-BuiltinPresets)[$name] }
     if (-not ($c -is [hashtable])) { return $false }
     $script:State.auto = $false
     $script:State.profile = @{}
@@ -858,6 +881,11 @@ if ($Test) {
         Confirm-That 'cache: the shader parts that are there, and only those' ($parts.Count -eq 2) (($parts | Split-Path -Leaf) -join ',')
         Confirm-That 'cache: another file of the folder is left alone' (-not (@($parts | Split-Path -Leaf) -contains 'saves.db'))
         Confirm-That 'cache: no folder, nothing' (@(Get-ShaderCacheParts '').Count -eq 0)
+
+        $builtins = Get-BuiltinPresets
+        Confirm-That 'presets: three low/mid presets exist' ($builtins.Count -eq 3) ("count=$($builtins.Count)")
+        $script:State = @{ auto = $true; configs = @{}; packs = @{}; extra = '' }
+        Confirm-That 'presets: Use-NamedConfig loads eco-8gb' ((Use-NamedConfig 'eco-8gb') -and (-not $script:State.auto) -and $script:State.config -eq 'eco-8gb')
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host ''
@@ -906,9 +934,7 @@ function Get-PcRows($pc) {
 # ---------------------------------------------------------------------------------------------------------------
 # What auto-config picks
 # ---------------------------------------------------------------------------------------------------------------
-# The Series S scene height of each DLSS mode (play.rs S_SIZES; no DLAA on Series S: 720 at quality).
-$SeriesSSizes = @{ off = '720'; dlaa = '720'; quality = '720'; balanced = '626'; performance = '540'; ultraperformance = '360' }
-
+# The Series S scene height of each DLSS mode (play.rs S_SIZES; see Get-ProfileRows).
 function Test-DlssPossible($pc) { [bool]($pc.Rtx -ge 20 -and $pc.DlssFiles) }
 
 # The ray tracing the settings file holds now (play.rs: the RAY TRACING row, else the lines F1 writes for it:
@@ -942,7 +968,7 @@ function Get-AutoProfile($pc) {
         $p.dlss = if ($dlss) { 'quality' } else { 'off' }
         $p.fg = if ($dlss -and $pc.Rtx -ge 40 -and $pc.Hags) { 2 } else { 0 }
     }
-    if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc)) { $p.dlss = 'off' }
+    if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc) -and -not ($p.fgType -eq 'fsr4' -and $pc.FsrUpscaler)) { $p.dlss = 'off' }
     if ($p.fg -lt 2) { $p.fg = 0 }
     $p
 }
@@ -957,7 +983,7 @@ function Get-Profile($pc) {
     if ($p.rt -notin 'off', 'software', 'hardware') { $p.rt = 'off' }
     # A configuration saved on another PC: what this card cannot run is turned off rather than started.
     if ($p.rt -eq 'hardware' -and -not $pc.HwRt) { $p.rt = 'off' }
-    if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc)) { $p.dlss = 'off' }
+    if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc) -and -not ($p.fgType -eq 'fsr4' -and $pc.FsrUpscaler)) { $p.dlss = 'off' }
     if ($p.fg -ge 3 -and $pc.Rtx -lt 50) { $p.fg = 2 }
     if ($p.fg -ge 2 -and $p.dlss -eq 'off' -and -not $pc.FsrFiles) { $p.fg = 0 }
     $p
@@ -987,15 +1013,26 @@ function Get-Packs($pc, $profile) {
         Why = if ($nv) { T 'pack.measured.why_nvidia' } else { T 'pack.measured.why_other' $pc.Gpu.Vendor }; Recommended = $nv; Set = $measured })
 
     $vram = [ordered]@{}
-    if ($pc.Rig -and $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']) { $vram.DARNER_TEXTURE_ROOM_PERCENT = $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT'] }
-    if ($script:State.adjust.room) { $vram.DARNER_TEXTURE_ROOM_PERCENT = [string]$script:State.adjust.room }
+    if ($pc.Rig -and $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']) {
+        $vram.DARNER_TEXTURE_ROOM_PERCENT = $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']
+        if ($profile.fg -ge 2) { $vram.DARNER_FRAMEGEN_ROOM_RESERVE = '1' }
+    }
+    if ($script:State.adjust.room) {
+        $vram.DARNER_TEXTURE_ROOM_PERCENT = [string]$script:State.adjust.room
+        $vram.Remove('DARNER_FRAMEGEN_ROOM_RESERVE')
+    }
     $gb = $pc.Gpu.BudgetMB / 1024
     $vsub = if ($vram.Count) { T 'pack.vram.sub_set' $vram.DARNER_TEXTURE_ROOM_PERCENT } elseif ($gb -ge 14) { T 'pack.vram.sub_big' } else { T 'pack.vram.sub_small' $gb }
     $packs.Add([pscustomobject]@{ Id = 'vram'; Title = T 'pack.vram.title'; Sub = $vsub; Why = T 'pack.vram.why' $gb $pc.Tier; Recommended = $true; Set = $vram })
 
     $w = Get-Workers $pc
+    $ramSet = [ordered]@{ DARNER_PIPELINE_WORKERS = $w }
+    if ($pc.RamGB -is [ValueType] -and $pc.RamGB -gt 0 -and $pc.RamGB -le 16.5) {
+        $ramSet.DARNER_WINDOW_KB = '1024'
+        $ramSet.DARNER_WINDOW_TAILS = '1'
+    }
     $packs.Add([pscustomobject]@{ Id = 'ramcpu'; Title = T 'pack.ramcpu.title'; Sub = T 'pack.ramcpu.sub' $w $pc.Threads
-        Why = T 'pack.ramcpu.why' $pc.CommitFreeGB $CommitComfortGB; Recommended = $true; Set = [ordered]@{ DARNER_PIPELINE_WORKERS = $w } })
+        Why = T 'pack.ramcpu.why' $pc.CommitFreeGB $CommitComfortGB; Recommended = $true; Set = $ramSet })
 
     $packs.Add([pscustomobject]@{ Id = 'stutter'; Title = T 'pack.stutter.title'; Sub = T 'pack.stutter.sub'; Why = T 'pack.stutter.why'; Recommended = $true
         Set = [ordered]@{ DARNER_FAST_PUBLISH = '1'; DARNER_DUE_INDEX = '1'; DARNER_PLACED_FILLS = '1' } })
@@ -1056,6 +1093,9 @@ function Get-Plan($pc, [string]$game, [string]$darner) {
     foreach ($p in $packs) { if ($p.On) { foreach ($k in $p.Set.Keys) { $set[$k] = $p.Set[$k] } } }
     $extra = Get-ExtraSwitches
     foreach ($k in $extra.Keys) { $set[$k] = $extra[$k] }
+    if ($extra.Contains('DARNER_TEXTURE_ROOM_PERCENT') -and -not $extra.Contains('DARNER_FRAMEGEN_ROOM_RESERVE')) {
+        $set.Remove('DARNER_FRAMEGEN_ROOM_RESERVE')
+    }
     # Extra switches of a configuration made on another PC: the card's ray tracing cores only where it has them.
     if (-not $pc.HwRt -and $set.Contains('DARNER_HW_RT')) { $set.Remove('DARNER_HW_RT') }
     # F1's software ray tracing runs on the card's cores where it has them (play.rs prefer_hardware_rt) unless
@@ -1096,7 +1136,9 @@ function Get-ProfileRows($profile) {
         DARNER_MENU_RT = $(if ($profile.rt) { [string]$profile.rt } else { 'off' })
     }
     # The Series S scene size picks its DLSS mode (S_SIZES); left as it was, it would undo the DLSS row.
-    if ($profile.console -eq 'series-s') { $rows.DARNER_MENU_S_RES = $SeriesSSizes[$profile.dlss] }
+    # Kept inside this function because launcher.Tests.ps1 AST-loads functions without top-level vars.
+    $seriesSSizes = @{ off = '720'; dlaa = '720'; quality = '720'; balanced = '626'; performance = '540'; ultraperformance = '360' }
+    if ($profile.console -eq 'series-s') { $rows.DARNER_MENU_S_RES = $seriesSSizes[$profile.dlss] }
     if (-not $script:State.auto) { $rows.DARNER_MENU_PRESET = 'custom' }
     $rows
 }
@@ -1415,7 +1457,7 @@ $script:DarnerExe = Find-Darner $script:GameExe
 if ($Config) {
     if (-not (Use-NamedConfig $Config)) {
         # (Not $msg: names ignore case, and $script:Msg holds the texts.)
-        $saved = @($script:State.configs.Keys | Sort-Object)
+        $saved = @($script:State.configs.Keys | Sort-Object) + @((Get-BuiltinPresets).Keys) | Select-Object -Unique
         $unknownText = T 'config.unknown' $Config $(if ($saved.Count) { $saved -join ', ' } else { '-' })
         if ($Check) { Write-Host $unknownText -ForegroundColor Yellow } else { $script:ConfigNote = $unknownText }
     } elseif (-not $Check) { Save-State }
@@ -2625,6 +2667,15 @@ function Update-Settings {
         $ui.CsvCheck.IsChecked = [bool]$script:State.csv
 
         $ui.ConfigRow.Children.Clear()
+        $builtins = Get-BuiltinPresets
+        foreach ($name in @($builtins.Keys)) {
+            if ($script:State.configs.ContainsKey($name)) { continue }
+            $label = T "preset.$name"
+            if ($label -eq "preset.$name") { $label = $name }
+            $pill = New-Pill $label 'config' $name ((-not $script:State.auto) -and $script:State.config -eq $name)
+            $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { if (Use-NamedConfig ([string]$s.Tag)) { $ui.ConfigName.Text = [string]$s.Tag; Save-State; Update-Plan } } } })
+            [void]$ui.ConfigRow.Children.Add($pill)
+        }
         foreach ($name in @($script:State.configs.Keys | Sort-Object)) {
             $pill = New-Pill $name 'config' $name ((-not $script:State.auto) -and $script:State.config -eq $name)
             $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { if (Use-NamedConfig ([string]$s.Tag)) { $ui.ConfigName.Text = [string]$s.Tag; Save-State; Update-Plan } } } })

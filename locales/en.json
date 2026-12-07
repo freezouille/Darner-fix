@@ -67,6 +67,7 @@
     "cli.play.fps": "Frames a second at most (30: the title's own rate; 1000: no cap).",
     "cli.play.framegen": "DLSS frame generation on from the start: frames shown for each one rendered, 2 to 6. Without it, it is off (see `--framegen-ready`).",
     "cli.play.framegen_ready": "Frame generation made ready but off at the start, so that the F1 menu switches it while playing. Not by default: ready but off, frames go through Streamline's swap chain, which held an RTX 5070 Ti's first playable part at 14 a second (20 without).",
+    "cli.play.low_vram": "Opt-in low-VRAM preset driven by the card's actual DXGI local memory budget (explicit DARNER_* settings still win).",
     "cli.play.no_framegen_ready": "(The default now; still taken.)",
     "cli.play.preload": "Make every shader before the title starts (`darner preload`, as the F1 menu's \"PRELOAD SHADERS\" does): a while, maybe long.",
     "cli.play.reflex": "NVIDIA Reflex low latency (off, on, boost): cuts render queue delay and bypasses artificial present pacing (needs Streamline files).",

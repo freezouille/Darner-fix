@@ -70,6 +70,7 @@
     "cli.play.fps": "设置每秒最高帧数。30 为游戏默认帧率，1000 表示不限制。",
     "cli.play.framegen": "启动时启用 DLSS 帧生成，每个渲染帧输出 2 到 6 帧。默认关闭，可配合 --framegen-ready 使用。",
     "cli.play.framegen_ready": "启动时准备帧生成，初始关闭，可在 F1 中切换。经过 Streamline 交换链可能降低帧率。",
+    "cli.play.low_vram": "按显卡实际 DXGI 本地显存预算启用低显存预设（手动 DARNER_* 开关仍优先）。",
     "cli.play.no_framegen_ready": "沿用当前默认行为。此选项仍可使用。",
     "cli.play.preload": "进入游戏前预编译着色器，与 F1 中的预编译功能相同。",
     "cli.play.reflex": "NVIDIA Reflex 低延迟（off、on、boost）：减少渲染队列延迟并跳过人为的呈现节奏（需要 Streamline 文件）。",

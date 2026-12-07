@@ -389,8 +389,8 @@ pub fn run(
         );
         asked.mode = mode;
     }
-    // Series S with the larger output (`DARNER_NATIVE_1440P`, and `DARNER_NATIVE_SIZE=3840x2160`)
-    // and DLSS: a scene no larger than the 1280x720 the title has room for.
+    // Series S with a larger output (`DARNER_NATIVE_1440P`, and `DARNER_NATIVE_SIZE=3840x2160`)
+    // and DLSS or PC FidelityFX: a scene no larger than the 1280x720 the title has room for.
     let s_output = [native_1440p::width(), native_1440p::height()];
     let s_larger = asked.series_s && asked.dlss && output_1440p;
     let mode = if s_larger { asked.mode.for_series_s_output(s_output) } else { asked.mode };
@@ -405,16 +405,34 @@ pub fn run(
     }
     let mode_asked = std::mem::replace(&mut asked.mode, mode);
     let available = darner_hle::streamline::init(&asked);
-    if s_larger && !available.dlss {
-        // Without DLSS the title's own FidelityFX sizes the scene (`upscaler_mode`).
-        asked.mode = mode_asked;
+    let pc_fsr = execute
+        && !available.dlss
+        && std::env::var("DARNER_PC_FSR").as_deref() == Ok("1")
+        && darner_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    let pc_upscaler = available.dlss || pc_fsr;
+    if asked.series_s && output_1440p {
+        if pc_fsr && !available.dlss {
+            let fsr_mode = mode_asked.for_series_s_output(s_output);
+            if fsr_mode != mode_asked {
+                println!(
+                    "upscaling      Series S at a {}x{} output: {} instead of {} (a scene of 1280x720 at most)",
+                    s_output[0],
+                    s_output[1],
+                    fsr_mode.name(),
+                    mode_asked.name()
+                );
+            }
+            asked.mode = fsr_mode;
+        } else if s_larger && !pc_upscaler {
+            // Without DLSS or PC FSR the title's own FidelityFX sizes the scene (`upscaler_mode`).
+            asked.mode = mode_asked;
+        }
     }
-    // Series S with a larger output but no DLSS (not asked, off, or not available): the scene
-    // would be 2560x1440 and the title stops at boot with a scene of 1080 lines or more (cafe,
-    // #313). Keep the game's 1920x1080: the output patch is not written. Known here, before
-    // any patch: `available.dlss` is what `streamline::init` made of the files and the request.
-    if series_s_larger_output_left_out(asked.series_s, output_1440p, available.dlss) {
-        println!("display        Series S: DARNER_NATIVE_1440P left out: a larger output needs DLSS (without it the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
+    // Series S with a larger output but no DLSS or PC FidelityFX: the scene would be 2560x1440
+    // and the title stops at boot with a scene of 1080 lines or more (cafe, #313). Keep the
+    // game's 1920x1080: the output patch is not written (#155: PC FSR enables 1440p/4K too).
+    if series_s_larger_output_left_out(asked.series_s, output_1440p, pc_upscaler) {
+        println!("display        Series S: DARNER_NATIVE_1440P left out: a larger output needs DLSS or PC FidelityFX (without them the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
         // SAFETY: nothing else runs yet; the later readers (the patch below, the draw path) see it unset.
         unsafe {
             for v in ["DARNER_NATIVE_1440P", "DARNER_RENDER_1080P", "DARNER_NATIVE_SIZE"] {
@@ -422,10 +440,6 @@ pub fn run(
             }
         }
     }
-    let pc_fsr = execute
-        && !available.dlss
-        && std::env::var("DARNER_PC_FSR").as_deref() == Ok("1")
-        && darner_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
     let pc_fg4 = pc_fsr && asked.fsr_framegen
         && darner_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
     // `DARNER_FSR_PATH=1`: the title's FidelityFX path at DARNER_DLSS_MODE's
@@ -1570,10 +1584,11 @@ mod absent_tests {
 }
 
 /// Whether Series S's larger output (`DARNER_NATIVE_1440P`, `DARNER_RENDER_1080P`) is left out:
-/// it needs DLSS (without it the scene is the output's size, and the title stops at boot with
-/// a scene of 1080 lines or more). Series X is not affected.
-fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
-    series_s && output_1440p && !dlss_available
+/// it needs DLSS or PC FidelityFX (`DARNER_PC_FSR`) to keep the scene within 1280x720 (without
+/// them the scene is the output's size, and the title stops at boot with a scene of 1080 lines or
+/// more). Series X is not affected.
+fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, pc_upscaler_available: bool) -> bool {
+    series_s && output_1440p && !pc_upscaler_available
 }
 
 #[cfg(test)]
@@ -1582,8 +1597,8 @@ mod larger_output_tests {
 
     #[test]
     fn series_s_larger_output_needs_dlss() {
-        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS: left out");
-        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS: applied");
+        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS or PC FSR: left out");
+        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS or PC FSR: applied");
         assert!(!left_out(false, true, false), "Series X, no DLSS: unchanged");
         assert!(!left_out(true, false, false), "Series S, no larger output asked: nothing to leave out");
     }

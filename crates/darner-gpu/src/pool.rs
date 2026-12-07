@@ -529,7 +529,8 @@ enum Fit {
     /// place that fits.
     Fullest,
     /// As [`Fit::Best`] with `DARNER_TEX_COMPACT=1` ([`tex_compact`]), else
-    /// as [`Fit::Fullest`]: the pools of textures.
+    /// as [`Fit::Fullest`]: the pools of textures. The parked texture blocks
+    /// (the PC's memory) are placed the same way.
     Textures,
     /// The free range with the least left over ([`Pool::best_fit`]), while
     /// the blocks that hold something have [`COMPACT_SLACK`] free.
@@ -544,7 +545,8 @@ enum Fit {
 /// blocks that hold something, while textures waited for card room. A hole
 /// filled by the texture that fits it best leaves the wide ranges for the
 /// wide textures, which otherwise opened new blocks; blocks under a quarter
-/// full come last, so they still empty and go ([`Pool::reclaim`]).
+/// full come last, so they still empty and go ([`Pool::reclaim`]). The parked
+/// texture blocks (the PC's memory) are placed the same way.
 fn tex_compact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -571,6 +573,14 @@ impl<B: Clone> Pool<B> {
     /// A pool of textures ([`Fit::Textures`]).
     const fn textures(most: usize) -> Pool<B> {
         let mut pool = Self::new(most);
+        pool.fit = Fit::Textures;
+        pool
+    }
+
+    /// A pool of parked textures, in the PC's memory ([`Fit::Textures`], as
+    /// the card's texture pools: `DARNER_TEX_COMPACT` reaches these too).
+    const fn parked(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
+        let mut pool = Self::with_budget(most, budget);
         pool.fit = Fit::Textures;
         pool
     }
@@ -1453,10 +1463,10 @@ static PARK_SPARES: AtomicUsize = AtomicUsize::new(PARK_SPARE);
 /// Blocks of parked textures made ahead at most ([`Ripe`]).
 const PARK_AHEAD: usize = 1;
 
-static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::parked(PARK_SPARE, &PARK_SPARES));
 /// The parked textures placed at multiples of 4 KiB, apart as on the card
 /// ([`small_apart`]).
-static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(PARK_SPARE, &PARK_SPARES));
+static PARKED_SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::parked(PARK_SPARE, &PARK_SPARES));
 
 /// The parked pool for a texture of `alignment`.
 fn parked_pool_for(alignment: u64, apart: bool) -> &'static Mutex<Pool<ID3D12Heap>> {
@@ -3542,6 +3552,19 @@ mod tests {
         }
         drop(pool.rested(REST));
         pool
+    }
+
+    #[test]
+    fn the_parked_pools_place_as_texture_pools() {
+        assert_eq!(lock(&PARKED).fit, Fit::Textures);
+        assert_eq!(lock(&PARKED_SMALL).fit, Fit::Textures);
+    }
+
+    #[test]
+    fn a_parked_pool_fits_as_a_texture_pool() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(0);
+        let pool: Pool<u32> = Pool::parked(SPARE, &BUDGET);
+        assert!(matches!(pool.fit, Fit::Textures));
     }
 
     #[test]

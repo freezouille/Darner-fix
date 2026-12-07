@@ -493,6 +493,61 @@ fn auto_switches(s: &mut BTreeMap<String, String>, menu: &[(String, String)], o:
     }
 }
 
+/// (`DARNER_AUTO_SWITCHES` / `--low-vram`). For `apply_auto`: each explicit menu or `--set` wins.
+fn low_vram_switches_for_budget(budget_mb: u64, ram_mb: u64) -> Vec<(&'static str, String, String)> {
+    let mut out = vec![
+        ("DARNER_TEX_PARK", "1".to_owned(), "low-vram: park evicted host copies in PC memory".to_owned()),
+        ("DARNER_TEX_COMPACT", "1".to_owned(), "low-vram: pack texture and parked pools tightly".to_owned()),
+        ("DARNER_TEX_PARK_LESS_MB", "0".to_owned(), "low-vram: do not freeze card texture parking early".to_owned()),
+        ("DARNER_TEX_PARK_PHYS_FLOOR_MB", "1536".to_owned(), "low-vram: keep 1.5 GB physical RAM free when parking".to_owned()),
+        ("DARNER_TEX_PARK_COMMIT_FLOOR_MB", "2560".to_owned(), "low-vram: keep 2.5 GB commit free when parking".to_owned()),
+        ("DARNER_KEEP_SHOWN", "2".to_owned(), "low-vram: keep 2 recent frames of shown-texture marks".to_owned()),
+    ];
+    let why_budget = if budget_mb == 0 {
+        "low-vram: unknown DXGI budget (conservative 8 GB target)".to_owned()
+    } else {
+        format!("low-vram: DXGI local budget {budget_mb} MB")
+    };
+    if budget_mb > 0 && budget_mb < 5_500 {
+        out.push(("DARNER_TEXTURE_QUALITY", "medium".to_owned(), why_budget.clone()));
+        out.push(("DARNER_TEXTURE_ROOM_PERCENT", "70".to_owned(), why_budget.clone()));
+        out.push(("DARNER_TEX_PARK_CARD_MB", "2600".to_owned(), why_budget));
+    } else if budget_mb < 9_000 {
+        out.push(("DARNER_TEXTURE_QUALITY", "half".to_owned(), format!("{why_budget} (#369 8 GB target)")));
+        out.push(("DARNER_TEXTURE_ROOM_PERCENT", "70".to_owned(), why_budget.clone()));
+        out.push(("DARNER_TEX_PARK_CARD_MB", "3400".to_owned(), why_budget));
+    } else if budget_mb < 14_000 {
+        out.push(("DARNER_TEXTURE_ROOM_PERCENT", "80".to_owned(), why_budget));
+    }
+    if ram_mb > 0 && ram_mb <= 16 * 1024 + 512 {
+        let why_ram = format!("low-vram: {ram_mb} MB PC RAM (1 MiB window grid)");
+        out.push(("DARNER_WINDOW_KB", "1024".to_owned(), why_ram.clone()));
+        out.push(("DARNER_WINDOW_TAILS", "1".to_owned(), why_ram));
+    }
+    out
+}
+
+fn apply_low_vram(s: &mut BTreeMap<String, String>, menu: &[(String, String)], o: &Play) -> Vec<String> {
+    if !o.low_vram {
+        return Vec::new();
+    }
+    let more: Vec<String> = o.more.iter().map(|m| darner_core::renamed::new_names(m)).collect();
+    #[cfg(windows)]
+    {
+        let hw = darner_hle::rig::detect_in_game();
+        let (budget_mb, known) = hw.gpu.as_ref().map_or((0, false), |g| g.budget_or_estimate());
+        let src = if known { "DXGI local budget" } else { "estimated card budget" };
+        let mut lines = vec![format!("low-vram: active ({src} {budget_mb} MB, RAM {} MB)", hw.ram_mb)];
+        lines.extend(apply_auto(s, menu, &more, low_vram_switches_for_budget(budget_mb, hw.ram_mb)));
+        lines
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (s, menu, more);
+        Vec::new()
+    }
+}
+
 /// [`auto_switches`] for given picks.
 fn apply_auto(
     s: &mut BTreeMap<String, String>,
@@ -572,6 +627,8 @@ pub(crate) struct Play {
     framegen_ready: bool,
     #[arg(help = i18n::text("cli.play.no_framegen_ready"), long)]
     no_framegen_ready: bool,
+    #[arg(help = i18n::text("cli.play.low_vram"), long)]
+    low_vram: bool,
     #[arg(help = i18n::text("cli.play.fg_type"), long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
     #[arg(help = i18n::text("cli.play.reflex"), long, default_value = "off", value_parser = REFLEX_MODES)]
@@ -2460,6 +2517,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(&effective, &menu, streamline.as_deref());
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+    for line in apply_low_vram(&mut s, &menu, o) {
+        println!("{line}");
+    }
     for line in auto_switches(&mut s, &menu, o) {
         println!("{line}");
     }
@@ -2704,6 +2764,9 @@ fn restart_args(o: &Play) -> String {
     }
     if o.framegen_ready && !o.no_framegen_ready {
         args.push("--framegen-ready".to_owned());
+    }
+    if o.low_vram {
+        args.push("--low-vram".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
     if o.reflex != "off" {
@@ -3065,6 +3128,7 @@ mod tests {
             framegen: None,
             framegen_ready: false,
             no_framegen_ready: false,
+            low_vram: false,
             fg_type: "auto".to_owned(),
             reflex: "off".to_owned(),
             fps: 1000,
@@ -3923,5 +3987,43 @@ DARNER_MENU_S_RES=360
         // Restart args omit default "off" and preserve explicit "on"/"boost".
         assert!(!restart_args(&options()).contains("--reflex"));
         assert!(restart_args(&o).contains("--reflex 'boost'"));
+    }
+
+    #[test]
+    fn low_vram_switches_follow_dxgi_budget_and_yield_to_player() {
+        let pick = |budget_mb: u64, ram_mb: u64| -> BTreeMap<&'static str, String> {
+            low_vram_switches_for_budget(budget_mb, ram_mb)
+                .into_iter()
+                .map(|(k, v, _)| (k, v))
+                .collect()
+        };
+        let p4 = pick(4_200, 16 * 1024);
+        assert_eq!(p4.get("DARNER_TEXTURE_QUALITY").map(String::as_str), Some("medium"));
+        assert_eq!(p4.get("DARNER_TEX_PARK_CARD_MB").map(String::as_str), Some("2600"));
+        assert_eq!(p4.get("DARNER_WINDOW_KB").map(String::as_str), Some("1024"));
+
+        let p8 = pick(7_400, 16 * 1024);
+        assert_eq!(p8.get("DARNER_TEXTURE_QUALITY").map(String::as_str), Some("half"));
+        assert_eq!(p8.get("DARNER_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("70"));
+        assert_eq!(p8.get("DARNER_TEX_PARK_CARD_MB").map(String::as_str), Some("3400"));
+        assert!(!p8.contains_key("DARNER_TEX_RESIDENCY"));
+
+        let p10 = pick(9_300, 32 * 1024);
+        assert_eq!(p10.get("DARNER_TEXTURE_QUALITY"), None);
+        assert_eq!(p10.get("DARNER_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
+        assert!(!p10.contains_key("DARNER_WINDOW_KB"));
+
+        // Explicit settings in menu / --set win over --low-vram, and --low-vram stays in restart_args.
+        let mut s = BTreeMap::new();
+        let menu = parse_menu("DARNER_TEXTURE_QUALITY=full\r\n");
+        let more = vec!["DARNER_TEXTURE_ROOM_PERCENT=76".to_owned()];
+        apply_auto(&mut s, &menu, &more, low_vram_switches_for_budget(7_400, 16 * 1024));
+        assert!(!s.contains_key("DARNER_TEXTURE_QUALITY"));
+        assert!(!s.contains_key("DARNER_TEXTURE_ROOM_PERCENT"));
+        assert_eq!(s.get("DARNER_TEX_COMPACT").map(String::as_str), Some("1"));
+
+        let mut o = options();
+        o.low_vram = true;
+        assert!(restart_args(&o).contains("--low-vram"));
     }
 }

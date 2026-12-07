@@ -612,9 +612,9 @@ const FRAMEGEN_VRAM_MB: u64 = 2300;
 /// `scripts\play-rig.ps1`'s two rules, copied with the same thresholds, and nothing else:
 ///
 /// * `DARNER_TEXTURE_ROOM_PERCENT` (play-rig.ps1 lines 450-463): with frame generation at 2x or
-///   more, the card's budget (93.3 % of its own memory) less 2300 MB for frame generation, as a
-///   percent of the budget, rounded down and held to 80..=90; set only when above 80 (a 12 GB card
-///   gets the layer's own 80).
+///   more, the card's DXGI local budget (or 93.3 % of its own memory when unknown) less 2300 MB for
+///   frame generation, as a percent of that budget, rounded down and held to 80..=90; set only when
+///   above 80 (a 12 GB card or one whose budget fell under 13 GB gets the layer's own 80).
 /// * `DARNER_PIPELINE_WORKERS` (lines 473-478): `2` under 26 GB of commit free, `4` under 32 GB
 ///   (the figure rounded to 0.1 GB, as the script does); the layer's own choice above that. A
 ///   commit figure of 0 is "not known" here and sets nothing.
@@ -624,22 +624,25 @@ pub fn per_start(hw: &Hardware, framegen_x: u32) -> Vec<(&'static str, String, S
     let mut out = Vec::new();
     if framegen_x >= 2
         && let Some(gpu) = &hw.gpu
-        && gpu.dedicated_mb > 0
     {
-        let budget = gpu.dedicated_mb as f64 * 0.933;
-        let percent = (100.0 * (budget - FRAMEGEN_VRAM_MB as f64) / budget)
-            .floor()
-            .clamp(80.0, 90.0) as u32;
-        if percent > 80 {
-            out.push((
-                "DARNER_TEXTURE_ROOM_PERCENT",
-                percent.to_string(),
-                format!(
-                    "{:.0} GB card, about {:.1} GB kept for frame generation instead of the 12 GB card's fifth (play-rig)",
-                    gpu.dedicated_mb as f64 / 1024.0,
-                    (100 - percent) as f64 * budget / 100.0 / 1024.0
-                ),
-            ));
+        let (budget_mb, budget_known) = gpu.budget_or_estimate();
+        if budget_mb > 0 {
+            let budget = budget_mb as f64;
+            let percent = (100.0 * (budget - FRAMEGEN_VRAM_MB as f64) / budget)
+                .floor()
+                .clamp(80.0, 90.0) as u32;
+            if percent > 80 {
+                let source = if budget_known { "budget" } else { "card" };
+                out.push((
+                    "DARNER_TEXTURE_ROOM_PERCENT",
+                    percent.to_string(),
+                    format!(
+                        "{:.1} GB {source}, about {:.1} GB kept for frame generation instead of the 12 GB card's fifth (play-rig)",
+                        budget / 1024.0,
+                        (100 - percent) as f64 * budget / 100.0 / 1024.0
+                    ),
+                ));
+            }
         }
     }
     if hw.commit_free_mb > 0 {
@@ -1331,7 +1334,9 @@ mod tests {
     fn per_start_texture_room_by_card_size() {
         let on = |mb: u64, x: u32| {
             let mut hw = pc("NVIDIA GeForce RTX 4080", NVIDIA, 15_000, 1440, 144);
-            hw.gpu.as_mut().unwrap().dedicated_mb = mb;
+            let gpu = hw.gpu.as_mut().unwrap();
+            gpu.dedicated_mb = mb;
+            gpu.budget_mb = None;
             per_start(&hw, x)
                 .into_iter()
                 .find(|(k, _, _)| *k == "DARNER_TEXTURE_ROOM_PERCENT")
@@ -1346,6 +1351,28 @@ mod tests {
         // Frame generation off, or unknown card memory: nothing.
         assert_eq!(on(16_376, 0), None);
         assert_eq!(on(0, 2), None);
+    }
+
+    #[test]
+    fn per_start_texture_room_uses_real_dxgi_budget() {
+        let mut hw = pc("NVIDIA GeForce RTX 4080", NVIDIA, 15_280, 1440, 144);
+        hw.gpu.as_mut().unwrap().dedicated_mb = 16_376;
+        let pick = |hw: &Hardware| {
+            per_start(hw, 2)
+                .into_iter()
+                .find(|(k, _, _)| *k == "DARNER_TEXTURE_ROOM_PERCENT")
+                .map(|(_, v, _)| v)
+        };
+        assert_eq!(pick(&hw).as_deref(), Some("84"));
+        // Background GPU app / stream drops DXGI budget to 12.1 GB on the same 16 GB card: 81 % instead of 84 %.
+        hw.gpu.as_mut().unwrap().budget_mb = Some(12_120);
+        assert_eq!(pick(&hw).as_deref(), Some("81"));
+        // Dropped further to 11.4 GB ((11400 - 2300) / 11400 = 79.8 % -> clamped to 80): leaves default 80 %.
+        hw.gpu.as_mut().unwrap().budget_mb = Some(11_400);
+        assert_eq!(pick(&hw), None);
+        // Mid-spec 10 GB card with 9.2 GB DXGI budget stays on default 80 %.
+        let mid = pc("AMD Radeon RX 6700", AMD, 9_200, 1440, 144);
+        assert_eq!(pick(&mid), None);
     }
 
     #[test]

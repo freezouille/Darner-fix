@@ -31,7 +31,7 @@
 //! key held down repeats.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -644,6 +644,74 @@ fn about_hdr(display: super::hdr::DisplayHdr) -> Option<([&'static str; 3], Rgb)
         ),
         DisplayHdr::Unknown => return None,
     })
+}
+
+/// A string in JSON's quotes.
+fn json_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The menu's settings for a launcher to show and set them as this menu does (`darner
+/// menu-items`, LinkoArts Launcher's Mode tab): each row's variable, its page and the page's
+/// name, its name, its values with their names (`""`: not set, the build's own default),
+/// whether a change applies at once, and the lines that say what it does; in the interface's
+/// language (`DARNER_MENU_LANGUAGE`, `--language`, else Windows'). The page row is left out.
+pub fn items_json() -> String {
+    let mut out = String::from("{\"items\":[");
+    let mut first = true;
+    for item in ITEMS.iter().filter(|item| item.var != PAGE) {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let page = page_of(item.var);
+        out.push_str("{\"var\":");
+        out.push_str(&json_text(item.var));
+        out.push_str(",\"page\":");
+        out.push_str(&json_text(page));
+        out.push_str(",\"page_label\":");
+        out.push_str(&json_text(tr(&format!("menu.page.{page}"))));
+        out.push_str(",\"label\":");
+        out.push_str(&json_text(tr(item.label)));
+        out.push_str(",\"live\":");
+        out.push_str(if item.live { "true" } else { "false" });
+        out.push_str(",\"values\":[");
+        for (i, (value, label)) in item.values().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"value\":");
+            out.push_str(&json_text(value));
+            out.push_str(",\"label\":");
+            out.push_str(&json_text(tr(label)));
+            out.push('}');
+        }
+        out.push_str("],\"help\":[");
+        let help: Vec<&str> = about_item(item.var).into_iter().filter(|key| !key.is_empty()).collect();
+        for (i, key) in help.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_text(tr(key)));
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    out
 }
 
 /// What the highlighted line does, in the three lines under the list (the more particular
@@ -1276,6 +1344,15 @@ enum Then {
 }
 
 impl Then {
+    /// The word a launcher that restarts the game itself reads ([`restart_file`]).
+    fn word(self) -> &'static str {
+        match self {
+            Then::Play => "play",
+            Then::Preload => "preload",
+            Then::ClearShaders => "clear",
+        }
+    }
+
     /// The PowerShell that sets the start's variable, before the launcher's command.
     fn switch(self) -> &'static str {
         match self {
@@ -1288,6 +1365,12 @@ impl Then {
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
+}
+
+/// `DARNER_MENU_RESTART_FILE`: the file a launcher that restarts the game itself reads once the
+/// game has ended (`play`, `preload` or `clear`, [`Then::word`]); set by LinkoArts Launcher.
+fn restart_file() -> Option<PathBuf> {
+    std::env::var_os("DARNER_MENU_RESTART_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Where the menu saves: the file `DARNER_MENU_FILE` names (`darner play` sets it); else,
@@ -3096,6 +3179,29 @@ impl Menu {
     /// hand), with the command this process was started with (a save import, which must not
     /// leave the game running; the settings' restarts keep asking for the launcher).
     fn restart_as(&mut self, then: Then, own_command: bool) {
+        // A launcher that starts the game again itself once this process has ended (LinkoArts
+        // Launcher, with build 0.22): it is told what to do first by a file, and no console is
+        // opened. (The launcher waits on this process; a start of its own from a console beside
+        // it would be a second game.)
+        if let Some(file) = restart_file() {
+            match std::fs::write(&file, then.word()) {
+                Ok(()) => {
+                    tracing::info!(?then, file = %file.display(), "settings menu: restart asked of the launcher");
+                    crate::pipeline::save_library_now();
+                    // SAFETY: this process, with nothing of its own left to save (as below).
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                        TerminateProcess(GetCurrentProcess(), 0);
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, file = %file.display(), "settings menu: the launcher's restart file not written");
+                    self.note = "menu.notice.restart_failed".to_owned();
+                    return;
+                }
+            }
+        }
         let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
         let (play, args) = match std::env::var_os("DARNER_MENU_PLAY") {
             // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
@@ -3883,7 +3989,7 @@ impl Menu {
                     crate::barstat::rb(&list.list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
                 }
             }
-            if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, (w, h), solid) {
+            if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, (w, h), solid, false) {
                 // No pipeline: fall back to solid from the next frame on.
                 // SAFETY: plain variable change, read by this thread.
                 unsafe { std::env::remove_var("DARNER_PANEL_SEE") };

@@ -22,7 +22,8 @@ param(
     [string]$Language,
     [switch]$Check,
     [string]$Snapshot,
-    [string]$Config
+    [string]$Config,
+    [switch]$Test
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -58,7 +59,7 @@ $CommitTightGB = 26
 $WorldDraws = 5000
 
 # WPF needs a single-threaded apartment; Windows PowerShell 5.1 started without -STA is not one.
-if (-not $Check -and [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+if (-not $Check -and -not $Test -and [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $again = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
     if ($Language) { $again += @('-Language', $Language) }
     if ($Snapshot) { $again += @('-Snapshot', "`"$Snapshot`"") }
@@ -693,6 +694,178 @@ function Get-KnownSwitches([string]$darner, [string[]]$names) {
     $r
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# The F1 menu's own rows (`darner menu-items`) and its restarts (DARNER_MENU_RESTART_FILE)
+# ---------------------------------------------------------------------------------------------------------------
+# darner.exe prints every F1 row as JSON: the variable, its page and the page's name, its name, the values it
+# takes with their names, whether a change applies at once, and the lines that say what it does
+# (crates\darner-gpu\src\host\menu.rs items_json). This window writes DARNER_MENU_* rows into
+# darner-settings.txt before each start (Write-SettingsRows); read from the exe, those rows are checked against
+# what this build's menu really takes, instead of against a list held here that drifts at every build. An older
+# darner.exe has no such command: everything below then gives $null and the rows are written as before.
+
+# The JSON as a table, variable -> the row. The values keep their order; '' (not set, the build's own default)
+# is one of them.
+function ConvertFrom-MenuItems([string]$json) {
+    if (-not $json) { return $null }
+    $o = $null
+    try { $o = $json | ConvertFrom-Json } catch { $o = $null }
+    if (-not $o -or -not $o.items) { return $null }
+    $r = @{}
+    foreach ($it in @($o.items)) {
+        if (-not $it.var) { continue }
+        $r[[string]$it.var] = @{
+            Var = [string]$it.var; Page = [string]$it.page; PageLabel = [string]$it.page_label
+            Label = [string]$it.label; Live = [bool]$it.live
+            Values = @(@($it.values) | ForEach-Object { [string]$_.value })
+            ValueLabels = @(@($it.values) | ForEach-Object { [string]$_.label })
+            Help = @(@($it.help) | ForEach-Object { [string]$_ })
+        }
+    }
+    if (-not $r.Count) { return $null }
+    $r
+}
+
+# `darner menu-items`, asked once per darner.exe (its path, size and time, as Get-KnownSwitches does).
+function Get-MenuItems([string]$darner) {
+    if (-not $darner) { return $null }
+    $item = Get-Item -LiteralPath $darner -ErrorAction SilentlyContinue
+    if (-not $item) { return $null }
+    $key = "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+    $c = $script:MenuItemsCache
+    if ($c -and $c.Key -eq $key) { return $c.Items }
+    $out = $null; $code = 1
+    try { $out = & $darner menu-items 2>$null; $code = $LASTEXITCODE } catch { $out = $null; $code = 1 }
+    $items = if ($code -eq 0) { ConvertFrom-MenuItems (($out | Out-String)) } else { $null }
+    $script:MenuItemsCache = @{ Key = $key; Items = $items }
+    $items
+}
+
+# What the rows about to be written look like to this build's menu: a row it does not have, or a value it does
+# not take, is a drift between this window and darner.exe. One note per problem, nothing when every row is
+# known. ($items $null: an older darner.exe, nothing to check against.)
+function Test-MenuRows($rows, $items) {
+    $notes = New-Object Collections.Generic.List[object]
+    if (-not $items -or -not $rows) { return $notes }
+    foreach ($k in $rows.Keys) {
+        $name = [string]$k
+        $it = $items[$name]
+        if (-not $it) { $notes.Add([pscustomobject]@{ Var = $name; Kind = 'unknown'; Value = [string]$rows[$k]; Takes = @() }); continue }
+        $v = [string]$rows[$k]
+        if (@($it.Values).Count -and @($it.Values) -notcontains $v) {
+            $notes.Add([pscustomobject]@{ Var = $name; Kind = 'value'; Value = $v; Takes = @($it.Values) })
+        }
+    }
+    $notes
+}
+
+# With DARNER_MENU_RESTART_FILE set, SAVE AND RESTART, PRELOAD SHADERS, CLEAR SHADER CACHE and the warm-up
+# restart write `play`, `preload` or `clear` to that file and end the game, instead of opening a console that
+# starts a second one (host\menu.rs restart_as). This window waits on the game anyway (Watch-Game), so it does
+# what was asked and starts the game again. A darner.exe without the variable in its bytes never writes the
+# file, and the variable is not set for it: those rows would otherwise end the game without starting it again.
+function Get-RestartFile { Join-Path $vhome 'launcher-restart.txt' }
+
+# The word the game left, or $null for no file, an empty one, or anything else. The file goes with the reading,
+# so a word is acted on once even if the start that follows fails.
+function Read-RestartWord([string]$path) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $word = ''
+    try { $word = ([IO.File]::ReadAllText($path)).Trim().ToLowerInvariant() } catch { $word = '' }
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    # The three words host\menu.rs writes (Then::word); kept here, not in a variable of the script, so
+    # the tests of this function test this list (scripts\tests\launcher.Tests.ps1 loads the functions alone).
+    if (@('play', 'preload', 'clear') -contains $word) { $word } else { $null }
+}
+
+# What CLEAR SHADER CACHE takes out of the cache folder: only what darner.exe puts there for shaders (play.rs:
+# shaders, pipelines; the translator stamp). The folder can be one picked in F1 that held other files before
+# (folders.rs keeps a full folder as it is), so the rest is left alone.
+function Get-ShaderCacheParts([string]$cache) {
+    if (-not $cache) { return @() }
+    @('shaders', 'pipelines', 'translator.txt' | ForEach-Object { Join-Path $cache $_ } | Where-Object { Test-Path -LiteralPath $_ })
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# -Test: the checks that need no PC, no window and no darner.exe
+# ---------------------------------------------------------------------------------------------------------------
+# `.\scripts\launcher.ps1 -Test` reads this file and the Pester file with PowerShell's own parser, then runs the
+# functions above against fixtures written here. It is the one command to run after touching this script;
+# scripts\tests\launcher.Tests.ps1 has the rest (Invoke-Pester).
+if ($Test) {
+    $fails = New-Object Collections.Generic.List[string]
+    function Confirm-That([string]$name, [bool]$ok, [string]$saw = '') {
+        if ($ok) { Write-Host ('  [ ok ] ' + $name) -ForegroundColor Green }
+        else { Write-Host ('  [FAIL] ' + $name + $(if ($saw) { '  -> ' + $saw } else { '' })) -ForegroundColor Red; $fails.Add($name) }
+    }
+    Write-Host 'launcher.ps1 -Test' -ForegroundColor Cyan
+
+    foreach ($f in @($PSCommandPath, (Join-Path $PSScriptRoot 'tests\launcher.Tests.ps1'))) {
+        if (-not (Test-Path -LiteralPath $f)) { Confirm-That ("parses: $(Split-Path $f -Leaf)") $false 'not found'; continue }
+        $errs = $null; $toks = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($f, [ref]$toks, [ref]$errs)
+        Confirm-That ("parses: $(Split-Path $f -Leaf)") (@($errs).Count -eq 0) (@($errs) | Select-Object -First 1 | ForEach-Object { $_.Message })
+    }
+    # Non-ASCII in this file would be read as ANSI by Windows PowerShell 5.1 (no BOM, see the head of the file).
+    $bytes = [IO.File]::ReadAllBytes($PSCommandPath)
+    Confirm-That 'this file is ASCII only' (-not (@($bytes | Where-Object { $_ -gt 127 }).Count))
+
+    $json = '{"items":[' +
+        '{"var":"DARNER_MENU_RT","page":"video","page_label":"VIDEO","label":"RAY TRACING","live":false,' +
+          '"values":[{"value":"off","label":"OFF"},{"value":"software","label":"IN SHADERS"},{"value":"hardware","label":"ON THE CARD"}],' +
+          '"help":["What the rays are traced by.",""]},' +
+        '{"var":"DARNER_MENU_FPS","page":"video","page_label":"VIDEO","label":"FRAMES A SECOND","live":true,' +
+          '"values":[{"value":"","label":"BUILD DEFAULT"},{"value":"30","label":"30"},{"value":"60","label":"60"}],"help":[]}]}'
+    $items = ConvertFrom-MenuItems $json
+    Confirm-That 'menu-items: two rows read' ($items -and $items.Count -eq 2) ("count=$($items.Count)")
+    Confirm-That 'menu-items: values in order' ($items -and (($items['DARNER_MENU_RT'].Values -join ',') -eq 'off,software,hardware')) ($items['DARNER_MENU_RT'].Values -join ',')
+    Confirm-That 'menu-items: live and labels' ($items -and $items['DARNER_MENU_FPS'].Live -and $items['DARNER_MENU_RT'].Label -eq 'RAY TRACING')
+    Confirm-That 'menu-items: the empty value is a value' ($items -and ($items['DARNER_MENU_FPS'].Values -contains ''))
+    Confirm-That 'menu-items: help lines without the empty one' ($items -and $items['DARNER_MENU_RT'].Help.Count -eq 2)
+    Confirm-That 'menu-items: rubbish gives nothing' ($null -eq (ConvertFrom-MenuItems 'not json'))
+    Confirm-That 'menu-items: no items gives nothing' ($null -eq (ConvertFrom-MenuItems '{"items":[]}'))
+
+    $good = [ordered]@{ DARNER_MENU_RT = 'hardware'; DARNER_MENU_FPS = '30' }
+    Confirm-That 'rows: all known, no note' (@(Test-MenuRows $good $items).Count -eq 0)
+    $bad = [ordered]@{ DARNER_MENU_RT = 'dxr2'; DARNER_MENU_NOPE = 'x' }
+    $n = @(Test-MenuRows $bad $items)
+    Confirm-That 'rows: a bad value and an unknown row' ($n.Count -eq 2) ("count=$($n.Count)")
+    Confirm-That 'rows: the bad value says what the menu takes' ((($n | Where-Object Kind -eq 'value').Takes -join ',') -eq 'off,software,hardware')
+    Confirm-That 'rows: the unknown row is named' ((($n | Where-Object Kind -eq 'unknown').Var) -eq 'DARNER_MENU_NOPE')
+    Confirm-That 'rows: an older darner.exe is not checked' (@(Test-MenuRows $good $null).Count -eq 0)
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('launcher-test-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        $f = Join-Path $tmp 'restart.txt'
+        Confirm-That 'restart: no file, no word' ($null -eq (Read-RestartWord $f))
+        foreach ($w in 'play', 'preload', 'clear') {
+            [IO.File]::WriteAllText($f, "  $($w.ToUpperInvariant())`r`n")
+            Confirm-That "restart: $w read whatever the case and the spaces" ((Read-RestartWord $f) -eq $w)
+            Confirm-That "restart: the file goes with the reading ($w)" (-not (Test-Path -LiteralPath $f))
+        }
+        [IO.File]::WriteAllText($f, 'format-c')
+        Confirm-That 'restart: another word is no word' ($null -eq (Read-RestartWord $f))
+        Confirm-That 'restart: and its file goes too' (-not (Test-Path -LiteralPath $f))
+        [IO.File]::WriteAllText($f, '')
+        Confirm-That 'restart: an empty file is no word' ($null -eq (Read-RestartWord $f))
+
+        Confirm-That 'cache: nothing in an empty folder' (@(Get-ShaderCacheParts $tmp).Count -eq 0)
+        New-Item -ItemType Directory -Force (Join-Path $tmp 'shaders') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $tmp 'translator.txt'), 'x')
+        [IO.File]::WriteAllText((Join-Path $tmp 'saves.db'), 'x')
+        $parts = @(Get-ShaderCacheParts $tmp)
+        Confirm-That 'cache: the shader parts that are there, and only those' ($parts.Count -eq 2) (($parts | Split-Path -Leaf) -join ',')
+        Confirm-That 'cache: another file of the folder is left alone' (-not (@($parts | Split-Path -Leaf) -contains 'saves.db'))
+        Confirm-That 'cache: no folder, nothing' (@(Get-ShaderCacheParts '').Count -eq 0)
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+    Write-Host ''
+    if ($fails.Count) { Write-Host ("$($fails.Count) failed: " + ($fails -join '; ')) -ForegroundColor Red; exit 1 }
+    Write-Host 'all green' -ForegroundColor Green
+    exit 0
+}
+
 # The tier rule of crates\darner-gpu\src\rig.rs, for a darner.exe without `rig --keys`.
 function Get-FallbackTier($pc) {
     $gb = $pc.Gpu.BudgetMB / 1024
@@ -893,7 +1066,9 @@ function Get-Plan($pc, [string]$game, [string]$darner) {
     # The switches that are part of the shader cache's key (shader_cache.rs) make other pipelines: a preload again.
     $shaderPart = @($set.Keys | Where-Object { $_ -match $ShaderKeySwitches } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }) -join ','
     $key = if ($script:PreloadKey) { "$($script:PreloadKey)|rt=$($profile.rt)|$shaderPart" } else { '' }
-    $preload = [bool]($script:State.preloadAuto -and $key -and (($script:State.preloaded -ne $key) -or $script:State.adjust.preload))
+    # ForcePreload: PRELOAD SHADERS in the F1 menu, which comes back here through the restart file
+    # (Read-RestartWord); Start-Game clears it once the start that follows has it.
+    $preload = [bool]($script:ForcePreload -or ($script:State.preloadAuto -and $key -and (($script:State.preloaded -ne $key) -or $script:State.adjust.preload)))
     $a = New-Object Collections.Generic.List[string]
     $a.Add('play'); $a.Add($(if ($game) { $game } else { '<game_scarlett_master.exe>' }))
     if ($profile.console -eq 'series-s') { $a.Add('--series-s') }
@@ -1285,7 +1460,17 @@ if ($Check) {
     Write-Host ''
     Write-Host (T 'check.rows') -ForegroundColor Cyan
     $rows = Get-ProfileRows $plan.Profile
-    foreach ($k in $rows.Keys) { Write-Host "  $k=$($rows[$k])" }
+    $items = Get-MenuItems $script:DarnerExe
+    $notes = @(Test-MenuRows $rows $items)
+    foreach ($k in $rows.Keys) {
+        $bad = $notes | Where-Object { $_.Var -eq $k } | Select-Object -First 1
+        $line = "  $k=$($rows[$k])"
+        if (-not $bad) { Write-Host $line }
+        elseif ($bad.Kind -eq 'unknown') { Write-Host ($line + '  <- ' + (T 'check.row_unknown')) -ForegroundColor Yellow }
+        else { Write-Host ($line + '  <- ' + (T 'check.row_value' (($bad.Takes | ForEach-Object { if ($_) { $_ } else { '(none)' } }) -join ' '))) -ForegroundColor Yellow }
+    }
+    if (-not $items) { Write-Host ('  ' + (T 'check.rows_unchecked')) -ForegroundColor DarkGray }
+    else { Write-Host ('  ' + (T 'check.rows_checked' $items.Count)) -ForegroundColor DarkGray }
     $runs = Get-RunLogs
     if ($runs.Count) {
         Write-Host ''
@@ -2683,10 +2868,20 @@ function Start-Game([switch]$NoAsk) {
         Set-Busy (T 'busy.detect')
         $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
         $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
-        Write-SettingsRows (Get-ProfileRows $script:Plan.Profile)
+        $script:ForcePreload = $false
+        $rows = Get-ProfileRows $script:Plan.Profile
+        # A row this build's F1 menu does not have, or a value it does not take: said here rather than written
+        # and silently ignored (Test-MenuRows). The rows are still written: the menu keeps what it knows.
+        $script:RowNotes = @(Test-MenuRows $rows (Get-MenuItems $script:DarnerExe))
+        Write-SettingsRows $rows
         Save-State
         Set-Busy (T 'busy.start')
         Set-StartEnvironment (Get-DataDir) $script:Pc
+        # The F1 menu's restarts come back to this window instead of a console of their own, but only with a
+        # darner.exe that writes the file: without it those rows would end the game and nothing would start.
+        $restartFile = Get-RestartFile
+        Remove-Item -LiteralPath $restartFile -Force -ErrorAction SilentlyContinue
+        Set-EnvValue 'DARNER_MENU_RESTART_FILE' $(if ((Get-KnownSwitches $script:DarnerExe @('DARNER_MENU_RESTART_FILE'))['DARNER_MENU_RESTART_FILE']) { $restartFile } else { '' })
         $startArgs = @($script:Plan.Args)
         # The frame-by-frame CSV of this run (DARNER_BENCH_CSV, bench.rs; it never writes over a file), for A/B
         # comparisons outside the window.
@@ -2712,6 +2907,21 @@ function Watch-Game {
     if ($mine.Count) { $r.Gone = 0; return }
     $r.Gone++
     if ($r.Gone -lt 2) { return }
+    # The F1 menu asked this window for the restart: do what it asked and start again. The run goes on, so no
+    # log is read and nothing is counted (what follows is for a run that ended).
+    $word = Read-RestartWord (Get-RestartFile)
+    if ($word) {
+        $script:Running = $null
+        if ($word -eq 'clear') {
+            foreach ($x in (Get-ShaderCacheParts $cacheDir)) { Remove-Item -LiteralPath $x -Recurse -Force -ErrorAction SilentlyContinue }
+            $script:State.preloaded = $null
+        }
+        $script:ForcePreload = ($word -eq 'preload')
+        $ui.HomeStatus.Text = T "play.restart_$word"
+        $script:StatusHeld = $true
+        Start-Game -NoAsk
+        return
+    }
     $script:Running = $null
     $log = Get-RunLogs | Where-Object { $_.LastWriteTime -ge $r.Started } | Select-Object -First 1
     $a = if ($log) { Get-RunAnalysis $log.FullName } else { $null }
@@ -2866,9 +3076,7 @@ $ui.OpenSettingsFile.Add_Click({ if (Test-Path -LiteralPath $settingsFile) { Sta
 $ui.ClearShaders.Add_Click({
     Invoke-Safe {
         $cache = $cacheDir
-        # Only what darner.exe puts there for shaders (play.rs: shaders, pipelines; the translator stamp): the cache
-        # folder can be one picked in F1 that held other files before (folders.rs keeps a full folder as it is).
-        $parts = @('shaders', 'pipelines', 'translator.txt' | ForEach-Object { Join-Path $cache $_ } | Where-Object { Test-Path -LiteralPath $_ })
+        $parts = @(Get-ShaderCacheParts $cache)
         if ($parts.Count -and [Windows.MessageBox]::Show($win, (T 'sys.clear_confirm' $cache), 'Darner', 'YesNo', 'Warning') -eq 'Yes') {
             Set-Busy (T 'busy.clear')
             try { foreach ($x in $parts) { Remove-Item -LiteralPath $x -Recurse -Force -ErrorAction SilentlyContinue } } finally { Set-Busy '' }

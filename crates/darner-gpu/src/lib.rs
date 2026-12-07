@@ -88,6 +88,9 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
+/// The F1 menu's settings as JSON, for a launcher (`darner menu-items`).
+#[cfg(windows)]
+pub use host::menu_items_json;
 /// Controller access to the in-process settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPadMode {

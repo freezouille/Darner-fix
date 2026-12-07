@@ -12,7 +12,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$token
 $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile', 'Get-Profile', 'Get-CardKind', 'Get-Components', 'Get-MissingComponents',
     'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-Plan',
-    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB'
+    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
+    'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -301,4 +302,149 @@ Describe 'NVIDIA shader heap' {
         ConvertFrom-NvProfileStatus @('error: no NVIDIA driver') | Should BeNullOrEmpty
         ConvertFrom-NvProfileStatus @() | Should BeNullOrEmpty
     }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The F1 menu's own rows (darner menu-items) and its restarts (DARNER_MENU_RESTART_FILE)
+# ---------------------------------------------------------------------------------------------------------------
+Describe 'The F1 menu rows read from darner.exe' {
+    $json = '{"items":[' +
+        '{"var":"DARNER_MENU_CONSOLE","page":"video","page_label":"VIDEO","label":"CONSOLE","live":false,' +
+          '"values":[{"value":"series-x","label":"SERIES X"},{"value":"series-s","label":"SERIES S"}],"help":["Which console."]},' +
+        '{"var":"DARNER_MENU_RT","page":"video","page_label":"VIDEO","label":"RAY TRACING","live":false,' +
+          '"values":[{"value":"off","label":"OFF"},{"value":"software","label":"IN SHADERS"},{"value":"hardware","label":"ON THE CARD"}],' +
+          '"help":["What traces the rays.",""]},' +
+        '{"var":"DARNER_MENU_FPS","page":"video","page_label":"VIDEO","label":"FRAMES A SECOND","live":true,' +
+          '"values":[{"value":"","label":"BUILD DEFAULT"},{"value":"30","label":"30"}],"help":[]}]}'
+
+    It 'reads every row, its values in order, its page and whether it applies at once' {
+        $items = ConvertFrom-MenuItems $json
+        $items.Count | Should Be 3
+        ($items['DARNER_MENU_RT'].Values -join ',') | Should Be 'off,software,hardware'
+        ($items['DARNER_MENU_RT'].ValueLabels -join ',') | Should Be 'OFF,IN SHADERS,ON THE CARD'
+        $items['DARNER_MENU_RT'].Label | Should Be 'RAY TRACING'
+        $items['DARNER_MENU_RT'].PageLabel | Should Be 'VIDEO'
+        $items['DARNER_MENU_RT'].Live | Should Be $false
+        $items['DARNER_MENU_FPS'].Live | Should Be $true
+        # '' is a value of its own: not set, the build's own default.
+        ($items['DARNER_MENU_FPS'].Values -contains '') | Should Be $true
+        $items['DARNER_MENU_RT'].Help.Count | Should Be 2
+    }
+
+    It 'gives nothing for anything that is not the menu' {
+        ConvertFrom-MenuItems '' | Should BeNullOrEmpty
+        ConvertFrom-MenuItems 'MZ...' | Should BeNullOrEmpty
+        ConvertFrom-MenuItems '{"items":[]}' | Should BeNullOrEmpty
+        ConvertFrom-MenuItems '{"other":1}' | Should BeNullOrEmpty
+        # A row with no variable is not a row.
+        ConvertFrom-MenuItems '{"items":[{"page":"video","values":[]}]}' | Should BeNullOrEmpty
+    }
+
+    It 'says nothing when the rows this window writes are the rows the menu has' {
+        $items = ConvertFrom-MenuItems $json
+        $rows = [ordered]@{ DARNER_MENU_CONSOLE = 'series-x'; DARNER_MENU_RT = 'hardware'; DARNER_MENU_FPS = '30' }
+        @(Test-MenuRows $rows $items).Count | Should Be 0
+        # The empty value is written by a profile that leaves the row to the build.
+        @(Test-MenuRows ([ordered]@{ DARNER_MENU_FPS = '' }) $items).Count | Should Be 0
+    }
+
+    It 'names a row the build has not, and a value it does not take, with what it takes instead' {
+        $items = ConvertFrom-MenuItems $json
+        $rows = [ordered]@{ DARNER_MENU_RT = 'dxr2'; DARNER_MENU_S_RES = '540'; DARNER_MENU_CONSOLE = 'series-s' }
+        $notes = @(Test-MenuRows $rows $items)
+        $notes.Count | Should Be 2
+        $value = $notes | Where-Object { $_.Kind -eq 'value' }
+        $value.Var | Should Be 'DARNER_MENU_RT'
+        ($value.Takes -join ',') | Should Be 'off,software,hardware'
+        $unknown = $notes | Where-Object { $_.Kind -eq 'unknown' }
+        $unknown.Var | Should Be 'DARNER_MENU_S_RES'
+    }
+
+    It 'checks nothing against a darner.exe that does not give its rows' {
+        @(Test-MenuRows ([ordered]@{ DARNER_MENU_RT = 'dxr2' }) $null).Count | Should Be 0
+        @(Test-MenuRows $null (ConvertFrom-MenuItems $json)).Count | Should Be 0
+    }
+
+    It 'checks the rows this window really writes against a real menu' {
+        # Get-ProfileRows writes these names: every one of them must be a row of the menu, or the window is
+        # writing into darner-settings.txt what darner.exe will not read.
+        $profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'auto'; fps = 30; rt = 'hardware' }
+        $script:State = @{ auto = $true; installSkip = @{} }
+        $rows = Get-ProfileRows $profile
+        @($rows.Keys) -contains 'DARNER_MENU_RT' | Should Be $true
+        $full = '{"items":[' + (@($rows.Keys | ForEach-Object {
+            '{"var":"' + $_ + '","page":"video","page_label":"VIDEO","label":"' + $_ + '","live":false,"values":[{"value":"' +
+            [string]$rows[$_] + '","label":"X"}],"help":[]}' }) -join ',') + ']}'
+        @(Test-MenuRows $rows (ConvertFrom-MenuItems $full)).Count | Should Be 0
+    }
+}
+
+Describe 'F1 restarts through the launcher' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('launcher-restart-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir 'launcher-restart.txt'
+
+    It 'reads play, preload and clear, whatever the case and the spaces' {
+        foreach ($w in 'play', 'preload', 'clear') {
+            [IO.File]::WriteAllText($file, " $($w.ToUpperInvariant()) `r`n")
+            Read-RestartWord $file | Should Be $w
+        }
+    }
+
+    It 'takes the file away with the reading, so a word is acted on once' {
+        [IO.File]::WriteAllText($file, 'play')
+        Read-RestartWord $file | Should Be 'play'
+        Test-Path -LiteralPath $file | Should Be $false
+        Read-RestartWord $file | Should BeNullOrEmpty
+    }
+
+    It 'acts on no other word, and takes that file away too' {
+        foreach ($w in '', 'restart', 'play preload', 'rm -rf /', 'clearx') {
+            [IO.File]::WriteAllText($file, $w)
+            Read-RestartWord $file | Should BeNullOrEmpty
+            Test-Path -LiteralPath $file | Should Be $false
+        }
+    }
+
+    It 'reads nothing from no file and no path' {
+        Read-RestartWord (Join-Path $dir 'nothing.txt') | Should BeNullOrEmpty
+        Read-RestartWord '' | Should BeNullOrEmpty
+        Read-RestartWord $null | Should BeNullOrEmpty
+    }
+
+    It 'empties the shader parts of the cache folder and nothing else of it' {
+        @(Get-ShaderCacheParts $dir).Count | Should Be 0
+        New-Item -ItemType Directory -Force (Join-Path $dir 'shaders') | Out-Null
+        New-Item -ItemType Directory -Force (Join-Path $dir 'pipelines') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $dir 'translator.txt'), 'x')
+        # A cache folder picked in F1 can hold the player's own files: they stay.
+        [IO.File]::WriteAllText((Join-Path $dir 'my-saves.zip'), 'x')
+        $parts = @(Get-ShaderCacheParts $dir)
+        $parts.Count | Should Be 3
+        (@($parts | Split-Path -Leaf) -contains 'my-saves.zip') | Should Be $false
+        @(Get-ShaderCacheParts '').Count | Should Be 0
+        @(Get-ShaderCacheParts (Join-Path $dir 'nowhere')).Count | Should Be 0
+    }
+
+    It 'preloads at the next start when PRELOAD SHADERS asked for it, and once only' {
+        $exe = Join-Path $dir 'pre.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes('MZ.DARNER_POOL_SMALL.'))
+        $script:DarnerExe = $exe; $script:KnownCache = $null; $script:PreloadKey = 'k'
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; adjust = @{}; preloadAuto = $false; preloaded = 'k' }
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280; $pc.Gpu.Vendor = 'NVIDIA'
+        # preloadAuto off: without the F1 ask, no preload.
+        (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $false
+        $script:ForcePreload = $true
+        (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $true
+        # Start-Game clears it; the start after is a plain one again.
+        $script:ForcePreload = $false
+        (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }

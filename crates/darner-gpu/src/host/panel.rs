@@ -1278,6 +1278,10 @@ pub(super) struct Panel {
     times: Option<[f64; TIMES]>,
     /// [`cpu_times`] at the last text, and when.
     cpu: Option<((u64, u64, u64), Instant)>,
+    /// Where the last draw blended the box (its corner, size and solid
+    /// background), for the copy of the interface plane frame generation lays
+    /// back ([`Panel::draw_into_plane`]); none when this frame drew no box or copied it.
+    boxed: Option<((u32, u32), (u32, u32), f32)>,
 }
 
 impl Panel {
@@ -1305,6 +1309,7 @@ impl Panel {
             shown_below: Vec::new(),
             times: None,
             cpu: None,
+            boxed: None,
         }
     }
 
@@ -1389,6 +1394,7 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        self.boxed = None;
         // A failed making of the buffers gives up on this picture only: a
         // resize (or a format change) tries again.
         let pct = ui_scale(height);
@@ -1403,8 +1409,12 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(any(feature = "diagnostics", feature = "record"))]
         let _ours = crate::replay::record::unrecorded();
-        // See-through (`DARNER_PANEL_SEE`): painted with alpha and blended.
-        let solid = super::overlay::solid().filter(|_| super::overlay::takes(format));
+        // See-through (`DARNER_PANEL_SEE`): painted with alpha and blended. Blended solid too
+        // while it also goes into the interface plane frame generation lays back
+        // (`DARNER_FG_PANEL_UI`, [`Panel::draw_into_plane`]): only the blend writes alpha.
+        let solid = super::overlay::solid()
+            .or_else(|| (crate::streamline::panel_into_ui_plane() && !PLANE_REFUSED.load(Ordering::Relaxed)).then_some(1.0))
+            .filter(|_| super::overlay::takes(format));
         let blend = solid.is_some();
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct, b.blend) != (format, pct, blend)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
@@ -1446,10 +1456,13 @@ impl Panel {
                         crate::barstat::rb(&list.list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
                     }
                 }
-                if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, size, solid) {
+                if super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, size, solid, false) {
+                    self.boxed = Some((at, size, solid));
+                } else {
                     // No pipeline: solid from the next frame on.
                     // SAFETY: plain variable change, read by this thread.
                     unsafe { std::env::remove_var("DARNER_PANEL_SEE") };
+                    PLANE_REFUSED.store(true, Ordering::Relaxed);
                     self.changed = true;
                 }
             }
@@ -1457,7 +1470,54 @@ impl Panel {
         }
         self.cost += began.elapsed();
     }
+
+    /// `DARNER_FG_PANEL_UI` (`crate::streamline::panel_into_ui_plane`): records the copy of the
+    /// title's interface plane `over` (in state `over_state`, and left so) into a texture of
+    /// ours, and this frame's box blended into it where it is in the picture, its alpha written
+    /// (`overlay::draw` with `plane`). That texture, in the copy destination state, is what to
+    /// tag in the plane's place. None when this frame blended no box, or the plane is not of the
+    /// picture's size (`width`, `height`) or not a picture the draw takes: the plane is tagged as
+    /// before.
+    pub(super) fn draw_into_plane(
+        &self,
+        host: &Host,
+        list: &HostList,
+        over: &ID3D12Resource,
+        over_state: u32,
+        (width, height): (u32, u32),
+    ) -> Option<(ID3D12Resource, u32)> {
+        let (at, size, solid) = self.boxed?;
+        let buffers = self.buffers.as_ref()?;
+        // SAFETY: a live texture.
+        let desc = unsafe { over.GetDesc() };
+        if (desc.Width, desc.Height) != (u64::from(width), height) {
+            return None;
+        }
+        let plane = crate::streamline::ui_plane_texture(over, super::overlay::takes(desc.Format))?;
+        let state = D3D12_RESOURCE_STATES(over_state as i32);
+        // SAFETY: an open list; live textures of one size and format (`ui_plane_texture`), ours in
+        // the copy destination state, as it is made and as the draw below leaves it.
+        unsafe {
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                crate::barstat::rb(&list.list, &[transition(over, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            list.list.CopyResource(&plane, over);
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                crate::barstat::rb(&list.list, &[transition(over, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+            }
+        }
+        // (The box's buffer is a pixel shader resource: the draw into the picture left it so.)
+        if !super::overlay::draw(host, list, &plane, desc.Format, (width, height), &buffers.card, buffers.pitch, at, size, solid, true) {
+            // The plane as the title made it: the same as tagging its own.
+            tracing::debug!(format = desc.Format.0, "the stats panel could not be drawn into the interface plane");
+        }
+        Some((plane, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
+    }
 }
+
+/// A see-through draw failed (no pipeline for the picture's format): the panel is not forced
+/// into blending for the interface plane any more ([`Panel::draw_into_plane`]), and is copied solid.
+static PLANE_REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// How long the start's notice stays.
 const NOTICE_FOR: Duration = Duration::from_secs(30);

@@ -34,7 +34,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1471,14 +1471,18 @@ struct Work {
 
 /// Builds and rehydrates given per frame, at most. At least one is always
 /// given, whatever its size, so nothing waits for ever.
-const BUILDS_PER_FRAME: u32 = 256;
+/// Kept at 64 / 16 MiB (was 256 / 64 MiB) so large area-streaming and
+/// rehydrate bursts spread across several frames instead of packing 500+
+/// `BuildRaytracingAccelerationStructure` commands into one submission and
+/// triggering Windows' 2 s TDR (`DXGI_ERROR_DEVICE_HUNG` 0x887A0006).
+const BUILDS_PER_FRAME: u32 = 64;
 /// Bytes of their inputs (indices, vertices, boxes) per frame, at most.
-const BUILD_BYTES_PER_FRAME: u64 = 64 << 20;
+const BUILD_BYTES_PER_FRAME: u64 = 16 << 20;
 /// Refits per frame, at most: cheap each, but thousands still add up.
 const REFITS_PER_FRAME: u32 = 2048;
 /// One chunk of BLAS work (its own DRED marker): builds and input bytes.
-const CHUNK_BUILDS: usize = 64;
-const CHUNK_BYTES: u64 = 16 << 20;
+const CHUNK_BUILDS: usize = 32;
+const CHUNK_BYTES: u64 = 8 << 20;
 
 /// What a BLAS request costs: builds and rehydrates share one budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1600,6 +1604,29 @@ impl<T> Backlog<T> {
         let w = self.items.remove(&key)?;
         self.order.retain(|&k| k != key);
         Some((w.item, w.job, w.bytes))
+    }
+
+    /// Re-key (`move_src = true`, e.g. compaction `mode == 1`) or clone
+    /// (`move_src = false`, e.g. clone `mode == 0`) a waiting recipe from
+    /// `src` to `dest`, updating its destination via `retarget`. Returns
+    /// `(requeued, dropped_dest)`.
+    fn copy_entry(&mut self, dest: u64, src: u64, move_src: bool, retarget: impl FnOnce(&mut T)) -> (bool, bool)
+    where
+        T: Clone,
+    {
+        let dropped = self.remove(dest).is_some();
+        let from = if move_src {
+            self.remove(src)
+        } else {
+            self.items.get(&src).map(|w| (w.item.clone(), w.job, w.bytes))
+        };
+        if let Some((mut item, job, bytes)) = from {
+            retarget(&mut item);
+            self.push(dest, item, job, bytes);
+            (true, dropped)
+        } else {
+            (false, dropped)
+        }
     }
 
     /// Those that `budget` admits, oldest first. Builds (with rehydrates) and
@@ -2005,6 +2032,18 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set by `execute_copy` when this `HostAs` is aliased to a second
+    /// console VA. For `AsKind::Tlas`, `alloc_or_reuse_as` checks this flag
+    /// instead of `Arc::strong_count == 1` so two `DARNER_THIN` worker
+    /// threads overlapping in `execute_tlas` reuse the same TLAS buffer
+    /// instead of allocating an unbuilt TLAS and calling `refresh_tlas_views`
+    /// while earlier frames are tracing it (MMU fault).
+    copied: std::sync::atomic::AtomicBool,
+    /// Set when the list that records a build into it is submitted ([`HostList::at_submit`]);
+    /// until then no refit reads it as its source ([`refit_sources_built`]). An `Arc` of its
+    /// own, so that the submit hook does not count as a holder of the entry
+    /// (`Arc::strong_count` decides reuse).
+    built: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2025,6 +2064,43 @@ impl Drop for HostAs {
             retire(refs);
         }
     }
+}
+
+/// Whether a refit reads only a source whose build has been submitted
+/// (`DARNER_HW_RT_REFIT_BUILT`, on unless `0`; `0`: any source in the map, as before).
+///
+/// An entry is in the map from when its build is recorded, but lists are recorded on several
+/// threads and submitted in the title's order, so a refit could name a source whose build was in
+/// a list submitted after the refit's, or in one never submitted. The refit then read whatever
+/// the source's memory held: zeros in a new committed buffer, or in reused units of a shared
+/// heap the tree of the BLAS placed there before. Such a request is built anew instead, as
+/// one that matches no source. (Dozens a minute on an RX 7900 XTX in play. On their own they were
+/// not the cause of the "device hung" seen there with hardware RT.)
+fn refit_sources_built() -> bool {
+    let on = crate::toggled!("DARNER_HW_RT_REFIT_BUILT");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: refits only from sources already sent (DARNER_HW_RT_REFIT_BUILT)")
+    });
+    on
+}
+
+/// Whether a refit may read `src` ([`refit_sources_built`]). Counts the refits built anew
+/// instead, and logs the first eight and then every power of two.
+fn source_built(src: &HostAs) -> bool {
+    if !refit_sources_built() || src.built.load(Ordering::Acquire) {
+        return true;
+    }
+    static UNBUILT: AtomicU64 = AtomicU64::new(0);
+    let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            refits = n,
+            source = format_args!("{:#x}", src.gpu_va),
+            "hwrt: a refit's source not built yet (its build not sent): built anew instead (DARNER_HW_RT_REFIT_BUILT)"
+        );
+    }
+    false
 }
 
 struct ScratchPool {
@@ -2481,25 +2557,64 @@ fn create_default_buffer(
 // (the [`SlotReturn`] object kept as its private data is released by the
 // runtime then), so every holder a committed buffer had (lists keeping it,
 // retirements past their fences, TLASes naming it) holds the memory just as
-// long. Heaps are kept for the rest of the run. `DARNER_HW_RT_BLAS_HEAPS=0`:
-// committed buffers, as before.
+// long. Heaps are split into four size classes (16 MiB for small/medium,
+// 32 MiB for large) so tiny BLASes do not fragment large heaps, allocated
+// fullest-fit (topping up nearly full heaps while letting LRU-draining heaps
+// empty out instead of refilling them), and released once completely empty
+// beyond one spare per class so long drives do not accumulate abandoned heaps
+// in VRAM. `DARNER_HW_RT_BLAS_HEAPS=0`: committed buffers, as before.
 
-/// One shared heap's size.
-const BLAS_HEAP_BYTES: u64 = 64 << 20;
 /// Its unit: a placed buffer's alignment.
 const BLAS_HEAP_UNIT: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
-/// Units in one heap.
-const BLAS_HEAP_UNITS: usize = (BLAS_HEAP_BYTES / BLAS_HEAP_UNIT) as usize;
+/// Largest heap's size (class 3); smaller classes use 16 MiB heaps.
+const BLAS_HEAP_MAX_BYTES: u64 = 32 << 20;
+/// Units in the largest heap (also the bitmap's fixed backing length).
+const BLAS_HEAP_MAX_UNITS: usize = (BLAS_HEAP_MAX_BYTES / BLAS_HEAP_UNIT) as usize;
 /// A BLAS larger than this keeps a committed buffer.
 const BLAS_HEAP_LARGEST: u64 = 16 << 20;
+/// Size classes for placed BLAS buffers:
+/// 0 = 1 unit (<= 64 KiB, 16 MiB heaps, zero external fragmentation),
+/// 1 = 2..=8 units (128..=512 KiB, 16 MiB heaps),
+/// 2 = 9..=32 units (576 KiB..=2 MiB, 16 MiB heaps),
+/// 3 = 33..=256 units (> 2..=16 MiB, 32 MiB heaps).
+const BLAS_HEAP_CLASSES: usize = 4;
+/// Size in bytes of one heap in each class.
+const BLAS_HEAP_CLASS_BYTES: [u64; BLAS_HEAP_CLASSES] = [16 << 20, 16 << 20, 16 << 20, 32 << 20];
+/// Empty heaps kept per class before releasing extras back to D3D12.
+const BLAS_HEAP_SPARE: usize = 1;
+
+fn blas_heap_class(units: usize) -> usize {
+    if units <= 1 {
+        0
+    } else if units <= 8 {
+        1
+    } else if units <= 32 {
+        2
+    } else {
+        3
+    }
+}
+
+fn blas_heap_class_units(class: usize) -> usize {
+    (BLAS_HEAP_CLASS_BYTES[class] / BLAS_HEAP_UNIT) as usize
+}
 
 /// Placed BLAS buffers since the start: 0 placed, 1 committed (too large, or
-/// the switch off, or a heap could not be made), 2 heaps made, 3 microseconds
-/// spent making BLAS buffers (both kinds), 4 units in use now.
-static BLAS_HEAP_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// the switch off, or a heap could not be made), 2 heaps live now,
+/// 3 microseconds spent making BLAS buffers (both kinds), 4 units in use now,
+/// 5 heaps released, 6 bytes held by live heaps now.
+static BLAS_HEAP_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The first free run of `units` in a heap's bitmap (bit set: in use).
 fn first_free_run(used: &[u64], units: usize) -> Option<usize> {
+    if units == 1 {
+        for (w, &word) in used.iter().enumerate() {
+            if word != u64::MAX {
+                return Some(w * 64 + (!word).trailing_zeros() as usize);
+            }
+        }
+        return None;
+    }
     let total = used.len() * 64;
     let mut run = 0usize;
     let mut i = 0usize;
@@ -2544,36 +2659,215 @@ fn mark_units(used: &mut [u64], start: usize, units: usize, on: bool) {
     }
 }
 
-struct BlasHeap {
-    heap: ID3D12Heap,
-    /// Bit set: the unit is in use. With the free units' count.
-    used: Mutex<([u64; BLAS_HEAP_UNITS / 64], usize)>,
+struct HeapHandle(ID3D12Heap);
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for HeapHandle {}
+// SAFETY: as above.
+unsafe impl Sync for HeapHandle {}
+
+struct BlasHeap<H> {
+    heap: H,
+    class: usize,
+    cap_units: usize,
+    /// Mirrors `used.1` (updated under `used`) so candidate selection skips
+    /// full and draining heaps without taking each heap's lock.
+    free_units: AtomicUsize,
+    /// Bit set: the unit is in use (active prefix `..cap_units / 64`).
+    /// With the free units' count.
+    used: Mutex<([u64; BLAS_HEAP_MAX_UNITS / 64], usize)>,
 }
 
-// SAFETY: D3D12 heaps are free-threaded; the bitmap is under its mutex.
-unsafe impl Send for BlasHeap {}
-// SAFETY: as above.
-unsafe impl Sync for BlasHeap {}
+impl<H> BlasHeap<H> {
+    fn try_take(&self, units: usize, allow_empty: bool) -> Option<usize> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if used.1 < units || (!allow_empty && used.1 == self.cap_units) {
+            return None;
+        }
+        let words = self.cap_units / 64;
+        let start = first_free_run(&used.0[..words], units)?;
+        mark_units(&mut used.0, start, units, true);
+        used.1 -= units;
+        self.free_units.store(used.1, Ordering::Release);
+        Some(start)
+    }
 
-fn blas_heaps() -> &'static Mutex<Vec<Arc<BlasHeap>>> {
-    static HEAPS: OnceLock<Mutex<Vec<Arc<BlasHeap>>>> = OnceLock::new();
-    HEAPS.get_or_init(|| Mutex::new(Vec::new()))
+    /// Returns `units` starting at `start`; true when the heap is now empty.
+    fn return_units(&self, start: usize, units: usize) -> bool {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        mark_units(&mut used.0, start, units, false);
+        used.1 += units;
+        let free = used.1;
+        self.free_units.store(free, Ordering::Release);
+        free == self.cap_units
+    }
+}
+
+struct BlasHeapPool<H> {
+    classes: [Vec<Arc<BlasHeap<H>>>; BLAS_HEAP_CLASSES],
+}
+
+impl<H> BlasHeapPool<H> {
+    fn new() -> Self {
+        Self { classes: std::array::from_fn(|_| Vec::new()) }
+    }
+
+    /// Takes a contiguous run of `units` from an existing heap in its class:
+    /// fullest partially used heap first (smallest `free >= units`) so nearly
+    /// full heaps pack to 100% while LRU-draining heaps finish emptying and
+    /// can be released, falling back to an empty spare only when none fits.
+    fn take_existing(&self, units: usize) -> Option<(Arc<BlasHeap<H>>, usize)> {
+        let class = blas_heap_class(units);
+        let heaps = &self.classes[class];
+        let mut best: Option<(usize, usize)> = None;
+        let mut spare: Option<usize> = None;
+        for (idx, heap) in heaps.iter().enumerate() {
+            let free = heap.free_units.load(Ordering::Acquire);
+            if free == heap.cap_units {
+                if spare.is_none() {
+                    spare = Some(idx);
+                }
+                continue;
+            }
+            if free < units {
+                continue;
+            }
+            if best.is_none_or(|(best_free, _)| free < best_free) {
+                best = Some((free, idx));
+            }
+        }
+        if let Some((_, best_idx)) = best {
+            let heap = &heaps[best_idx];
+            if let Some(start) = heap.try_take(units, false) {
+                return Some((heap.clone(), start));
+            }
+            // The fullest heap was fragmented for a multi-unit run: try the
+            // remaining partially used heaps in ascending order of free units.
+            let mut rest: Vec<(usize, usize)> = heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, h)| {
+                    if idx == best_idx {
+                        return None;
+                    }
+                    let free = h.free_units.load(Ordering::Acquire);
+                    (free >= units && free < h.cap_units).then_some((free, idx))
+                })
+                .collect();
+            rest.sort_unstable_by_key(|&(free, _)| free);
+            for (_, idx) in rest {
+                let heap = &heaps[idx];
+                if let Some(start) = heap.try_take(units, false) {
+                    return Some((heap.clone(), start));
+                }
+            }
+        }
+        if let Some(idx) = spare {
+            let heap = &heaps[idx];
+            if let Some(start) = heap.try_take(units, true) {
+                return Some((heap.clone(), start));
+            }
+        }
+        None
+    }
+
+    fn push_new(&mut self, heap: H, units: usize) -> (Arc<BlasHeap<H>>, usize) {
+        let class = blas_heap_class(units);
+        let cap_units = blas_heap_class_units(class);
+        let free = cap_units - units;
+        let mut used = ([0u64; BLAS_HEAP_MAX_UNITS / 64], free);
+        mark_units(&mut used.0, 0, units, true);
+        let heap = Arc::new(BlasHeap {
+            heap,
+            class,
+            cap_units,
+            free_units: AtomicUsize::new(free),
+            used: Mutex::new(used),
+        });
+        self.classes[class].push(heap.clone());
+        (heap, 0)
+    }
+
+    /// Removes empty heaps past [`BLAS_HEAP_SPARE`] in `class` and returns
+    /// them so the caller can drop them outside the pool lock.
+    fn release_empty(&mut self, class: usize) -> Vec<Arc<BlasHeap<H>>> {
+        let mut kept_empty = 0usize;
+        let mut released = Vec::new();
+        self.classes[class].retain(|heap| {
+            let is_empty = heap.used.lock().unwrap_or_else(|e| e.into_inner()).1 == heap.cap_units;
+            if !is_empty {
+                return true;
+            }
+            if kept_empty < BLAS_HEAP_SPARE {
+                kept_empty += 1;
+                true
+            } else {
+                released.push(heap.clone());
+                false
+            }
+        });
+        released
+    }
+
+    #[cfg(test)]
+    fn heap_count(&self) -> usize {
+        self.classes.iter().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
+    fn class_heap_count(&self, class: usize) -> usize {
+        self.classes[class].len()
+    }
+
+    #[cfg(test)]
+    fn allocated_units(&self) -> usize {
+        self.classes
+            .iter()
+            .enumerate()
+            .map(|(c, v)| v.len() * blas_heap_class_units(c))
+            .sum()
+    }
+}
+
+fn blas_heaps() -> &'static Mutex<BlasHeapPool<HeapHandle>> {
+    static HEAPS: OnceLock<Mutex<BlasHeapPool<HeapHandle>>> = OnceLock::new();
+    HEAPS.get_or_init(|| Mutex::new(BlasHeapPool::new()))
+}
+
+fn release_empty_blas_heaps(class: usize) {
+    let released = {
+        let mut pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+        pool.release_empty(class)
+    };
+    if !released.is_empty() {
+        let count = released.len() as u64;
+        let bytes = count * BLAS_HEAP_CLASS_BYTES[class];
+        BLAS_HEAP_STATS[2].fetch_sub(count, Ordering::Relaxed);
+        BLAS_HEAP_STATS[5].fetch_add(count, Ordering::Relaxed);
+        BLAS_HEAP_STATS[6].fetch_sub(bytes, Ordering::Relaxed);
+        // Drop outside `blas_heaps()` so `ID3D12Heap::Release` does not stall
+        // other threads placing BLAS buffers.
+        drop(released);
+    }
 }
 
 /// Gives a placed BLAS buffer's units back when the runtime releases it
 /// (kept as the buffer's private data: released when the object goes).
 struct SlotReturn {
-    heap: Arc<BlasHeap>,
+    heap: Arc<BlasHeap<HeapHandle>>,
     start: usize,
     units: usize,
 }
 
 impl Drop for SlotReturn {
     fn drop(&mut self) {
-        let mut used = self.heap.used.lock().unwrap_or_else(|e| e.into_inner());
-        mark_units(&mut used.0, self.start, self.units, false);
-        used.1 += self.units;
+        // Release `heap.used` before taking `blas_heaps()` so lock order stays
+        // `blas_heaps -> heap.used`, matching `take_units`.
+        let empty = self.heap.return_units(self.start, self.units);
         BLAS_HEAP_STATS[4].fetch_sub(self.units as u64, Ordering::Relaxed);
+        if empty {
+            release_empty_blas_heaps(self.heap.class);
+        }
     }
 }
 
@@ -2646,26 +2940,18 @@ fn slot_return(slot: SlotReturn) -> windows::core::IUnknown {
 const SLOT_RETURN_GUID: windows::core::GUID = windows::core::GUID::from_u128(0x6d61_7262_4c41_5348_6561_7053_6c6f_7431);
 
 /// A run of `units` in one of the heaps, a new heap made if none has one.
-fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usize)> {
-    let mut heaps = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
-    // The newest first: the older ones are the more crowded.
-    for heap in heaps.iter().rev() {
-        let mut used = heap.used.lock().unwrap_or_else(|e| e.into_inner());
-        if used.1 < units {
-            continue;
-        }
-        if let Some(start) = first_free_run(&used.0, units) {
-            mark_units(&mut used.0, start, units, true);
-            used.1 -= units;
-            return Some((heap.clone(), start));
-        }
+fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap<HeapHandle>>, usize)> {
+    let mut pool = blas_heaps().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = pool.take_existing(units) {
+        return Some(slot);
     }
+    let bytes = BLAS_HEAP_CLASS_BYTES[blas_heap_class(units)];
     let mut made: Option<ID3D12Heap> = None;
     // SAFETY: plain heap creation.
     unsafe {
         device.CreateHeap(
             &D3D12_HEAP_DESC {
-                SizeInBytes: BLAS_HEAP_BYTES,
+                SizeInBytes: bytes,
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -2677,19 +2963,44 @@ fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usi
     let heap = made?;
     crate::cardledger::retag(&heap, crate::cardledger::Kind::AccelStructure);
     BLAS_HEAP_STATS[2].fetch_add(1, Ordering::Relaxed);
-    let mut used = ([0u64; BLAS_HEAP_UNITS / 64], BLAS_HEAP_UNITS - units);
-    mark_units(&mut used.0, 0, units, true);
-    let heap = Arc::new(BlasHeap { heap, used: Mutex::new(used) });
-    heaps.push(heap.clone());
-    Some((heap, 0))
+    BLAS_HEAP_STATS[6].fetch_add(bytes, Ordering::Relaxed);
+    Some(pool.push_new(HeapHandle(heap), units))
+}
+
+/// Whether BLASes that may be refitted (built with ALLOW_UPDATE) take committed buffers rather
+/// than units in the shared heaps (`DARNER_HW_RT_REFIT_COMMITTED`, on unless `0`; `0`: placed
+/// like the rest).
+///
+/// On an RX 7900 XTX with hardware RT, refitted BLASes placed in reused heap units page-faulted
+/// ("device hung", 0x887A0006) during waves of in-place refits. BLASes in committed buffers, or
+/// in heap units never reused, did not. Runs with refits off were clean, and so were runs with this
+/// switch on.
+fn refit_committed() -> bool {
+    let on = crate::toggled!("DARNER_HW_RT_REFIT_COMMITTED");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            on,
+            "hwrt: refittable BLASes in committed buffers (DARNER_HW_RT_REFIT_COMMITTED)"
+        )
+    });
+    on
 }
 
 /// A BLAS buffer of `bytes`: placed in a shared heap when it fits one and
-/// the switch is on, else committed ([`create_default_buffer`]).
-fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+/// the switch is on, unless it is `refittable` and [`refit_committed`] is on;
+/// else committed ([`create_default_buffer`]).
+fn create_blas_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    refittable: bool,
+) -> windows::core::Result<ID3D12Resource> {
     let started = std::time::Instant::now();
     let width = bytes.max(256).next_multiple_of(256);
-    let placed = if width <= BLAS_HEAP_LARGEST && crate::toggled!("DARNER_HW_RT_BLAS_HEAPS") {
+    let placed = if width <= BLAS_HEAP_LARGEST
+        && crate::toggled!("DARNER_HW_RT_BLAS_HEAPS")
+        && !(refittable && refit_committed())
+    {
         place_blas_buffer(device, width)
     } else {
         None
@@ -2721,10 +3032,10 @@ fn place_blas_buffer(device: &ID3D12Device, width: u64) -> Option<ID3D12Resource
     let ret = slot_return(SlotReturn { heap: heap.clone(), start, units });
     let mut res: Option<ID3D12Resource> = None;
     // SAFETY: a buffer placed at a 64 KiB-aligned offset inside the heap
-    // (`start + units <= BLAS_HEAP_UNITS`), in units no other live buffer has.
+    // (`start + units <= heap.cap_units`), in units no other live buffer has.
     unsafe {
         device.CreatePlacedResource(
-            &heap.heap,
+            &heap.heap.0,
             start as u64 * BLAS_HEAP_UNIT,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2896,13 +3207,14 @@ fn blas_heap_line() {
     let s = |i: usize| BLAS_HEAP_STATS[i].load(Ordering::Relaxed);
     let made = s(0) + s(1);
     tracing::info!(
-        "hardware RT BLAS buffers: {} placed in shared heaps, {} committed; {} heaps of {} MB ({} MB in use); \
+        "hardware RT BLAS buffers: {} placed in shared heaps, {} committed; {} heaps ({} MB allocated, {} MB in use, {} released); \
          making them {} ms in all ({:.1} us each)",
         s(0),
         s(1),
         s(2),
-        BLAS_HEAP_BYTES >> 20,
+        s(6) >> 20,
         (s(4) * BLAS_HEAP_UNIT) >> 20,
+        s(5),
         s(3) / 1000,
         if made == 0 { 0.0 } else { s(3) as f64 / made as f64 },
     );
@@ -3153,6 +3465,9 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            copied: std::sync::atomic::AtomicBool::new(false),
+            // Built above, and waited for.
+            built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }))
     }
 
@@ -3410,7 +3725,11 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && if kind == AsKind::Tlas {
+                    !existing.copied.load(Ordering::Acquire)
+                } else {
+                    Arc::strong_count(existing) == 1
+                }
             {
                 return Some(existing.clone());
             }
@@ -3425,7 +3744,7 @@ impl HwRtManager {
             need
         };
         let buffer = if kind == AsKind::Blas {
-            create_blas_buffer(&self.device, alloc_size)
+            create_blas_buffer(&self.device, alloc_size, allow_update)
         } else {
             create_default_buffer(
                 &self.device,
@@ -3452,9 +3771,21 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            copied: std::sync::atomic::AtomicBool::new(false),
+            built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            if kind == AsKind::Tlas
+                && !force_new
+                && !tlas_fresh()
+                && let Some(existing) = map.get(&console_va)
+                && existing.kind == AsKind::Tlas
+                && existing.size >= need
+                && !existing.copied.load(Ordering::Acquire)
+            {
+                return Some(existing.clone());
+            }
             map.insert(console_va, entry.clone());
         }
         if kind == AsKind::Blas {
@@ -3598,6 +3929,10 @@ impl HwRtManager {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get(&key, frame) {
                 list.keep(&entry.buffer);
+                // Hold `Arc<DecodedIb>` until `list` completes on the GPU so
+                // an eviction while this thin list is still open cannot retire
+                // and overwrite its `ArenaSlot` before the list executes.
+                list.hold(Box::new(entry.clone()));
                 return Some((entry.gpu_va, entry.icount));
             }
             cache.generation
@@ -3670,6 +4005,7 @@ impl HwRtManager {
             }
         };
         list.keep(&entry.buffer);
+        list.hold(Box::new(entry.clone()));
         drop(retired);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         MESHLET_MISSES[0].fetch_add(1, Ordering::Relaxed);
@@ -3710,8 +4046,14 @@ impl HwRtManager {
 
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
+            // Hold `Arc<HostAs>` until `list` completes on the GPU so
+            // `alloc_or_reuse_as` / `flush_blas_waves` (`Arc::strong_count == 1`)
+            // never overwrite an in-flight BLAS buffer in place from a
+            // concurrent thin worker thread or the next frame's submission.
+            list.hold(Box::new(r.dest_as.clone()));
             if let Some(ref src) = r.src_as {
                 list.keep(&src.buffer);
+                list.hold(Box::new(src.clone()));
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -3743,6 +4085,13 @@ impl HwRtManager {
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
+            wave.iter().map(|r| r.dest_as.built.clone()).collect();
+        list.at_submit(move || {
+            for b in &built {
+                b.store(true, Ordering::Release);
+            }
+        });
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -3903,6 +4252,7 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && source_built(src_entry)
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
@@ -4191,28 +4541,28 @@ impl HwRtManager {
         }
     }
 
-    /// A copy (or compaction) from `src` to `dest`: a build of `src` that
-    /// waits is given now, before it; one of `dest` is dropped (the copy
-    /// replaces it).
-    fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) {
-        let (from, dropped) = {
+    /// A copy (or compaction) from `src` to `dest`: if `src` is still waiting
+    /// in the backlog, move (for `mode == 1` compaction) or clone (for other
+    /// modes) its waiting recipe to `dest` so it builds under the normal
+    /// per-frame budget instead of forcing unbounded synchronous BLAS builds
+    /// into one command list. Returns `true` when `src` was waiting (nothing
+    /// in `as_map` yet for `execute_copy` to alias).
+    fn copy_waiting(&self, dest: u64, src: u64, mode: u32) -> bool {
+        if dest == 0 || src == 0 || dest == src {
+            return false;
+        }
+        let (requeued, dropped) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let from = q.waiting.remove(src);
-            if let Some((_, job, bytes)) = &from {
-                q.budget.force(*job, *bytes);
-                BUDGET[5].fetch_add(1, Ordering::Relaxed);
-            }
-            (from, q.waiting.remove(dest).is_some())
+            q.waiting.copy_entry(dest, src, mode == 1, |b| b.dest_va = dest)
         };
-        if from.is_some() || dropped {
+        if requeued || dropped {
             self.as_map_version.fetch_add(1, Ordering::Release);
+            if requeued {
+                self.hide(|k| k == dest);
+                self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
+            }
         }
-        if let Some((b, _, _)) = from {
-            BUDGET[4].fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("hardware RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
-            self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
-        }
+        requeued
     }
 
     /// `bound`: set when it bound a pipeline of its own (the sanitising
@@ -5113,9 +5463,10 @@ impl HwRtManager {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
                 is_blas = existing.kind == AsKind::Blas;
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
+                existing.copied.store(true, Ordering::Release);
+                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `copied`
+                // (TLAS) or `Arc::strong_count` (BLAS) so a future build/update
+                // at `src` allocates a fresh buffer without mutating `dest`!
                 if is_blas {
                     self.show_copy(list, dest, src);
                 }
@@ -5507,8 +5858,9 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
             }
         }
         HwRtOp::Copy { dest, src, mode } => {
-            mgr.copy_waiting(list, &mut bound, dest, src);
-            mgr.execute_copy(list, dest, src, mode);
+            if !mgr.copy_waiting(dest, src, mode) {
+                mgr.execute_copy(list, dest, src, mode);
+            }
         }
     }
     bound
@@ -5889,7 +6241,11 @@ mod tests {
 
     // --- BLAS budget, least recently used out (#3706) ---
 
-    use super::{BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, BLAS_HEAP_UNITS, blas_budget_for, first_free_run, mark_units, marked};
+    use super::{
+        BLAS_HEAP_CLASSES, BLAS_HEAP_MAX_UNITS, BLAS_HEAP_SPARE, BlasHeapPool, BlasLru, BlasMemory, Ledger, LiveBlas,
+        OwnedBuild, OwnedGeometry, blas_budget_for, blas_heap_class, blas_heap_class_units, first_free_run,
+        mark_units, marked,
+    };
 
     fn blas(dest: u64, flags: u32) -> OwnedBuild {
         OwnedBuild {
@@ -6003,16 +6359,16 @@ mod tests {
 
     #[test]
     fn free_runs_are_found_across_words_and_given_back() {
-        let mut used = [0u64; BLAS_HEAP_UNITS / 64];
+        let mut used = [0u64; BLAS_HEAP_MAX_UNITS / 64];
         assert_eq!(first_free_run(&used, 1), Some(0));
-        assert_eq!(first_free_run(&used, BLAS_HEAP_UNITS), Some(0));
+        assert_eq!(first_free_run(&used, BLAS_HEAP_MAX_UNITS), Some(0));
         mark_units(&mut used, 0, 3, true);
         assert_eq!(first_free_run(&used, 2), Some(3));
         // A run crossing from a partly used word into free ones.
         mark_units(&mut used, 3, 60, true);
         assert_eq!(first_free_run(&used, 70), Some(63));
         // Whole words used, then a hole of exactly 64 at an aligned word.
-        mark_units(&mut used, 0, BLAS_HEAP_UNITS, true);
+        mark_units(&mut used, 0, BLAS_HEAP_MAX_UNITS, true);
         mark_units(&mut used, 128, 64, false);
         assert_eq!(first_free_run(&used, 65), None);
         assert_eq!(first_free_run(&used, 64), Some(128));
@@ -6021,8 +6377,200 @@ mod tests {
         mark_units(&mut used, 300, 100, false);
         assert_eq!(first_free_run(&used, 100), Some(300));
         assert_eq!(first_free_run(&used, 101), None);
-        mark_units(&mut used, 0, BLAS_HEAP_UNITS, false);
-        assert_eq!(first_free_run(&used, BLAS_HEAP_UNITS + 1), None);
+        // Single-unit fast path across full words.
+        mark_units(&mut used, 0, BLAS_HEAP_MAX_UNITS, true);
+        assert_eq!(first_free_run(&used, 1), None);
+        mark_units(&mut used, 67, 1, false);
+        assert_eq!(first_free_run(&used, 1), Some(67));
+        mark_units(&mut used, 0, BLAS_HEAP_MAX_UNITS, false);
+        assert_eq!(first_free_run(&used, BLAS_HEAP_MAX_UNITS + 1), None);
+    }
+
+    #[test]
+    fn blas_heaps_separate_small_and_large_size_classes() {
+        assert_eq!(blas_heap_class(1), 0);
+        assert_eq!(blas_heap_class(2), 1);
+        assert_eq!(blas_heap_class(8), 1);
+        assert_eq!(blas_heap_class(9), 2);
+        assert_eq!(blas_heap_class(32), 2);
+        assert_eq!(blas_heap_class(33), 3);
+        assert_eq!(blas_heap_class(256), 3);
+
+        let mut pool = BlasHeapPool::<usize>::new();
+        let (h0, s0) = pool.push_new(0, 1);
+        let (h1, s1) = pool.push_new(1, 4);
+        let (h2, s2) = pool.push_new(2, 16);
+        let (h3, s3) = pool.push_new(3, 64);
+        assert_eq!((h0.heap, s0, h0.cap_units), (0, 0, 256));
+        assert_eq!((h1.heap, s1, h1.cap_units), (1, 0, 256));
+        assert_eq!((h2.heap, s2, h2.cap_units), (2, 0, 256));
+        assert_eq!((h3.heap, s3, h3.cap_units), (3, 0, 512));
+        for c in 0..BLAS_HEAP_CLASSES {
+            assert_eq!(pool.class_heap_count(c), 1);
+        }
+
+        // Another 1-unit allocation shares class 0, never touching class 3.
+        let (h0_b, s0_b) = pool.take_existing(1).expect("fits in class 0");
+        assert_eq!((h0_b.heap, s0_b), (0, 1));
+        assert_eq!(pool.heap_count(), 4);
+    }
+
+    #[test]
+    fn blas_heaps_prefer_fullest_heap_so_draining_heaps_can_empty() {
+        let mut pool = BlasHeapPool::<usize>::new();
+        let alloc = |pool: &mut BlasHeapPool<usize>, next_id: &mut usize, units: usize| {
+            if let Some(hit) = pool.take_existing(units) {
+                hit
+            } else {
+                let id = *next_id;
+                *next_id += 1;
+                pool.push_new(id, units)
+            }
+        };
+        let cap = blas_heap_class_units(1);
+        let mut next_id = 0usize;
+        // Fill heap 0 and heap 1 completely with 4-unit slots, then put one
+        // slot in heap 2 as an empty-spare test below.
+        let mut heap0_slots = Vec::new();
+        for _ in 0..(cap / 4) {
+            heap0_slots.push(alloc(&mut pool, &mut next_id, 4));
+        }
+        let mut heap1_slots = Vec::new();
+        for _ in 0..(cap / 4) {
+            heap1_slots.push(alloc(&mut pool, &mut next_id, 4));
+        }
+        let (h2, s2) = alloc(&mut pool, &mut next_id, 4);
+        assert_eq!((h2.heap, s2), (2, 0));
+
+        // Drain heap 2 completely: it stays as the single empty spare.
+        assert!(h2.return_units(s2, 4));
+        assert!(pool.release_empty(1).is_empty());
+
+        // Drain most of heap 0 (simulating LRU eviction of an old area), while
+        // freeing just one slot in heap 1 (so heap 1 is nearly full).
+        for (h, s) in heap0_slots.drain(1..) {
+            assert!(!h.return_units(s, 4));
+        }
+        let (h1, hole) = heap1_slots.pop().unwrap();
+        assert!(!h1.return_units(hole, 4));
+
+        // Fullest-fit must pick nearly-full heap 1 instead of refilling the
+        // almost-empty heap 0 or dirtying the empty spare heap 2.
+        let (packed, at) = alloc(&mut pool, &mut next_id, 4);
+        assert_eq!((packed.heap, at), (1, hole));
+        assert_eq!(h2.used.lock().unwrap().1, cap, "empty spare stayed clean");
+
+        // Evicting the last entry in heap 0 empties it and releases one heap.
+        let (h0, last) = heap0_slots.pop().unwrap();
+        assert!(h0.return_units(last, 4));
+        assert_eq!(pool.release_empty(1).len(), 1);
+        assert_eq!(pool.class_heap_count(1), 2, "full heap 1 + one spare remain");
+    }
+
+    #[test]
+    fn empty_blas_heaps_past_the_spare_are_released() {
+        let mut pool = BlasHeapPool::<usize>::new();
+        let mut next_id = 0usize;
+        let mut live = Vec::new();
+        // 6 blocks of 256 units = 3 full 32 MiB heaps in class 3.
+        for _ in 0..6 {
+            let slot = if let Some(hit) = pool.take_existing(256) {
+                hit
+            } else {
+                let id = next_id;
+                next_id += 1;
+                pool.push_new(id, 256)
+            };
+            live.push(slot);
+        }
+        assert_eq!(pool.class_heap_count(3), 3);
+
+        let mut released_total = 0usize;
+        for (heap, start) in live {
+            if heap.return_units(start, 256) {
+                released_total += pool.release_empty(heap.class).len();
+            }
+        }
+        assert_eq!(released_total, 3 - BLAS_HEAP_SPARE);
+        assert_eq!(pool.class_heap_count(3), BLAS_HEAP_SPARE);
+    }
+
+    #[test]
+    fn blas_heaps_bound_overhead_under_lru_driving_churn() {
+        use std::collections::VecDeque;
+        let mut pool = BlasHeapPool::<usize>::new();
+        let mut next_id = 0usize;
+        let mut released = 0usize;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Mix FIFO-evicted transient BLASes (cars/areas left behind) with
+        // long-lived static BLASes, matching `BlasLru` during a long drive.
+        let mut transient = VecDeque::new();
+        let mut static_live = Vec::new();
+        let mut live_units = 0usize;
+        let cap_units = 24 * 1024; // 1.5 GiB of live 64 KiB units
+        let mut peak_alloc_units = 0usize;
+
+        for step in 0..16_000usize {
+            let r = next_u64() % 100;
+            let units = if r < 55 {
+                1
+            } else if r < 85 {
+                2 + (next_u64() as usize % 7)
+            } else if r < 97 {
+                9 + (next_u64() as usize % 24)
+            } else {
+                33 + (next_u64() as usize % 96)
+            };
+            let (heap, start) = if let Some(hit) = pool.take_existing(units) {
+                hit
+            } else {
+                let id = next_id;
+                next_id += 1;
+                pool.push_new(id, units)
+            };
+            live_units += units;
+            if step < 400 {
+                static_live.push((heap, start, units));
+            } else {
+                transient.push_back((heap, start, units));
+            }
+            peak_alloc_units = peak_alloc_units.max(pool.allocated_units());
+
+            while live_units > cap_units
+                && let Some((h, s, u)) = transient.pop_front()
+            {
+                live_units -= u;
+                if h.return_units(s, u) {
+                    released += pool.release_empty(h.class).len();
+                }
+            }
+        }
+        let overhead_pct = ((peak_alloc_units - cap_units) as f64 / peak_alloc_units as f64) * 100.0;
+        assert!(
+            overhead_pct < 20.0,
+            "peak heap overhead stayed well under main's ~35-40% (got {overhead_pct:.1}%: {peak_alloc_units} vs {cap_units} units, {released} released)"
+        );
+        assert!(released > 0, "empty heaps were actively released during LRU churn");
+
+        let mut drained = 0usize;
+        for (h, s, u) in transient.into_iter().chain(static_live) {
+            if h.return_units(s, u) {
+                drained += pool.release_empty(h.class).len();
+            }
+        }
+        assert!(drained > 0, "remaining heaps were released on final drain");
+        assert!(
+            pool.heap_count() <= BLAS_HEAP_CLASSES * BLAS_HEAP_SPARE,
+            "at most one spare heap per class remains (got {})",
+            pool.heap_count()
+        );
     }
 
     /// Nothing is judged on a frame whose TLASes have not come back: a BLAS
@@ -6154,5 +6702,38 @@ mod tests {
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    #[test]
+    fn backlog_copy_entry_moves_compact_and_clones_other_without_forcing_build() {
+        let mut backlog = Backlog::new();
+        backlog.push(0x100, blas(0x100, 0), BlasJob::Rehydrate, 4096);
+        // Compaction (mode 1): moves 0x100 -> 0x200 so uncompacted src is not built twice.
+        let (requeued, dropped) = backlog.copy_entry(0x200, 0x100, true, |b| b.dest_va = 0x200);
+        assert!(requeued);
+        assert!(!dropped);
+        assert!(!backlog.contains(0x100));
+        assert!(backlog.contains(0x200));
+
+        // Clone (mode 0): keeps 0x200 waiting and queues a copy at 0x300.
+        let (requeued, dropped) = backlog.copy_entry(0x300, 0x200, false, |b| b.dest_va = 0x300);
+        assert!(requeued);
+        assert!(!dropped);
+        assert!(backlog.contains(0x200));
+        assert!(backlog.contains(0x300));
+
+        let mut budget = Budget::new(Caps { builds: 1, bytes: 1 << 20, refits: 1 });
+        budget.roll(1);
+        let taken = backlog.take(&mut budget);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, 0x200);
+        assert_eq!(taken[0].1.dest_va, 0x200);
+        // Second item waits cleanly for the next frame's budget.
+        assert_eq!(backlog.len(), 1);
+        budget.roll(2);
+        let taken2 = backlog.take(&mut budget);
+        assert_eq!(taken2.len(), 1);
+        assert_eq!(taken2[0].0, 0x300);
+        assert_eq!(taken2[0].1.dest_va, 0x300);
     }
 }

@@ -114,6 +114,8 @@ mod own_bits;
 mod permlane_tests;
 mod rect;
 #[cfg(all(test, windows))]
+mod sample_grad_tests;
+#[cfg(all(test, windows))]
 mod sample_offsets_tests;
 mod sampler;
 mod shader;
@@ -149,7 +151,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -191,6 +193,14 @@ pub fn particle_knee() -> Option<f32> {
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program's guarded quad read (`quad_read_guarded`) takes a helper lane of
+/// the quad as present, as the console's whole-quad mode has it in EXEC
+/// (`DARNER_QUAD_HELPERS=0`: only the lanes `waveActiveBallot` names, which leaves helpers out).
+pub fn quad_helpers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_QUAD_HELPERS").is_none_or(|v| v != "0"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -567,6 +577,45 @@ fn parse_host_float(value: Option<&str>) -> u32 {
         Some("1") => HOST_FLOAT_ALL,
         other => parse_set(other, 0, HOST_FLOAT_ALL),
     }
+}
+
+/// `DARNER_SAMPLE_GRAD=1`: a `sample` with an implicit level in a compute
+/// program takes its derivatives from the neighbouring lanes of its quad and
+/// samples with `sampleGrad` (`lower`'s `sample_gradients`), where it read
+/// level 0. The host has no screen derivatives outside a pixel shader, and the
+/// validator refuses `sample` there; the console takes them from the lanes of
+/// the quad, which in a compute program are neighbouring threads of the group.
+/// About 730 of the title's compute programs sample this way (the sky, the
+/// screen-space reflections, the occlusion resolves): read at level 0, their
+/// footprints of several texels shimmer at the horizon, leave the reflections
+/// on water dirty, and fetch far more texels than the level the console picks.
+/// Ported from readmet3xt-lab/foxhound PR #591 (1596f522e5, GPL-3.0).
+///
+/// Off unless the value is exactly `1` (upstream has it on unless `0`): it
+/// changes the picture of every such program, and this fork keeps every
+/// change of the picture asked for.
+///
+/// Measured upstream (RTX 5070, Windows 11, Series S profile, DLSS Quality,
+/// frame generation on, one route, both states fully warmed; median frame per
+/// slice of draws a frame): 4-6k 39.6 -> 35.4 ms (the card's share 7.4 ->
+/// 5.5), 6-8k 46.2 -> 41.9 (16.7 -> 9.6), 8-10k 53.6 -> 46.3 (11.2 -> 6.9),
+/// 10-12k 57.4 -> 49.3 (16.1 -> 6.2): the gain is bandwidth, level 0 having
+/// fetched unfiltered texels. The sky and the water were checked by eye there
+/// in both states (no grid pattern, which a wrong quad pairing would give, no
+/// over-blur, no popping). Not measured on this fork.
+///
+/// Part of the translation: the shader cache keys on it while it is on
+/// (`darner-gpu`'s `shader_cache`), so translations made with it are never
+/// served to a run without it, nor the other way round.
+pub fn sample_grad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_sample_grad(std::env::var("DARNER_SAMPLE_GRAD").ok().as_deref()))
+}
+
+/// `DARNER_SAMPLE_GRAD`'s value ([`sample_grad`]): on only when it is exactly
+/// `1`. Pure, for testing.
+fn parse_sample_grad(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// The bits of [`rdna_float`].
@@ -2668,6 +2717,32 @@ mod tests {
         assert_ne!(key(Some(super::rdna::LEGACY)), key(Some(super::rdna::LEGACY | super::rdna::ZERO_SIGN)));
     }
 
+    /// `DARNER_SAMPLE_GRAD` is off unless its value is exactly `1` (upstream
+    /// has it on unless `0`; this fork keeps a change of the picture asked for).
+    #[test]
+    fn the_sample_grad_switch_is_off_unless_asked() {
+        let parse = super::parse_sample_grad;
+        for off in [None, Some(""), Some("0"), Some("off"), Some("on"), Some("true"), Some(" 1"), Some("1 "), Some("01")] {
+            assert!(!parse(off), "{off:?}");
+        }
+        assert!(parse(Some("1")));
+    }
+
+    /// The switch is in the translation's key: `build.rs` lists it among the
+    /// translator's switches, so `translation_fingerprint` holds its name and
+    /// value, and the shader cache (`darner-gpu`'s, which keys on it while it is
+    /// on) is checked against that list. Translations with the lanes'
+    /// gradients and with level 0 are keyed apart.
+    #[test]
+    fn the_sample_grad_switch_is_in_the_key() {
+        assert!(super::switches().any(|n| n == "DARNER_SAMPLE_GRAD"), "{}", super::SWITCHES);
+        let key = super::translation_fingerprint();
+        assert!(
+            key.windows(b"DARNER_SAMPLE_GRAD=".len()).any(|w| w == b"DARNER_SAMPLE_GRAD="),
+            "the fingerprint names the switch"
+        );
+    }
+
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
@@ -4729,12 +4804,22 @@ mod tests {
             } else {
                 vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)]
             };
+            let mut roots = vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))];
+            // (A constant buffer is read only where the slot's word says one is
+            // there, [`super::shader::VIEW_CONSTANT`].)
+            if cs.root_srvs.contains(&super::SLOT_TABLE_STRIDES) {
+                let mut words = vec![super::shader::VIEW_CONSTANT, 1];
+                if raw {
+                    words.extend([1, 1]); // the twins: raw views
+                }
+                roots.push((1, super::host::Root::View { srv: true, data: words }));
+            }
             let out = host
                 .dispatch(
                     &root,
                     &pso,
                     &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        roots,
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],

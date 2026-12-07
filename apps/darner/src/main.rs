@@ -452,6 +452,11 @@ enum Command {
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.get_mfg"))]
     GetMfg,
+    /// The F1 menu's settings as JSON (each row's variable, page, name, values, whether it
+    /// applies at once, and what it does), in the interface's language: for a launcher that
+    /// shows and sets them as the menu does (LinkoArts Launcher). Nothing is started.
+    #[cfg(windows)]
+    MenuItems,
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.nv_profile"))]
     NvProfile {
@@ -832,6 +837,11 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::MenuItems => {
+            println!("{}", darner_hle::menu_items_json());
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, status, exes } => {
             let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));

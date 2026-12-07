@@ -1671,14 +1671,16 @@ pub(crate) fn simulation_end(frame: u32) {
 
 /// Called right before the first host `ExecuteCommandLists` of a frame to
 /// mark the start of GPU command-list submission (`RENDER_SUBMIT_START`).
-pub(crate) fn render_submit_begin() {
+/// `frame`: the title's frame the lists were submitted in, counted as
+/// `simulation_begin` counts it (`queue::presented() + 1` on the title's
+/// thread), so a frame id's markers are one title frame's. Not read here:
+/// the line (`queue::behind`) runs a frame's submissions after the title has
+/// presented it, and they then took the next frame's id.
+pub(crate) fn render_submit_begin(frame: u64) {
     if !pcl_active() {
         return;
     }
-    // The title's frame being made, counted as `simulation_begin` counts it
-    // (`queue::presented`), so a frame id's markers are one title frame's:
-    // the host's presents run behind the title's with the relay.
-    let frame = (crate::queue::presented().wrapping_add(1) as u32).max(1);
+    let frame = (frame as u32).max(1);
     if !advance_frame(&RENDER_SUBMIT_FRAME, frame) {
         return;
     }
@@ -3337,6 +3339,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 // What was asked (the driver may give fewer): not set again until that changes.
                 calls.framegen_times = times;
                 FG_PER.store(if on { FG_AWAITING_SAMPLE } else { FG_DISABLED }, Relaxed);
+                UI_RECOMPOSING.store(on && recompose, Relaxed);
             }
         }
         if calls.framegen_on {
@@ -3458,6 +3461,99 @@ static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 /// option off (RTX 4080, 1440p DLSS Quality, FG 2X, 2026-12-03).
 fn ui_recomposition_wanted(interface_plane: bool, hdr: bool) -> bool {
     interface_plane && !hdr && crate::asked_for!("DARNER_FG_UI_RECOMP")
+}
+
+/// Whether frame generation runs with the interface laid back over its
+/// generated frames ([`ui_recomposition_wanted`]), as last set.
+static UI_RECOMPOSING: AtomicBool = AtomicBool::new(false);
+
+/// `DARNER_FG_PANEL_UI=1` (off): with the interface laid back over generated
+/// frames ([`ui_recomposition_wanted`]), our stats panel goes into that
+/// interface too. It is drawn into the picture after the planes are composed
+/// (`host::present_placed`), so frame generation interpolated it with the
+/// scene: in a 44 s clip of RB11 (RTX 4080, 1440p DLSS Quality, FG 2X,
+/// 2026-12-04 11:39 UTC) 289 generated frames showed it garbled, its labels
+/// wiped and lampposts of the scene through it, 128 of the 231 frames of fast
+/// camera motion. With this, a copy of the title's interface plane with the
+/// panel drawn into it (premultiplied, as the plane is: [`ui_plane_texture`])
+/// is tagged in the plane's place. Nothing changes in the title's picture or
+/// in its own interface plane.
+pub(crate) fn panel_into_ui_plane() -> bool {
+    panel_plane_wanted(crate::asked_for!("DARNER_FG_PANEL_UI"), UI_RECOMPOSING.load(Relaxed))
+}
+
+/// [`panel_into_ui_plane`] from the switch and whether the interface is laid
+/// back now. Pure, for testing.
+fn panel_plane_wanted(asked: bool, recomposing: bool) -> bool {
+    asked && recomposing
+}
+
+/// The three textures the interface plane with our panel goes to in turn
+/// (a present may still read one while the next frames are recorded: the
+/// colour without the interface takes two, [`HudlessTextures`]), with their
+/// size and format.
+struct UiPlaneTextures {
+    size: [u32; 2],
+    format: i32,
+    textures: [ID3D12Resource; 3],
+    next: usize,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the rest is plain data.
+unsafe impl Send for UiPlaneTextures {}
+
+static UI_PLANE_TEXTURES: Mutex<Option<UiPlaneTextures>> = Mutex::new(None);
+
+/// Whether a texture of this description can be the copy of the interface
+/// plane our panel is drawn into: one plain 2-D picture of a format the
+/// overlay draw takes. Pure, for testing.
+fn ui_plane_fits(desc: &D3D12_RESOURCE_DESC, drawable: bool) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
+        && drawable
+}
+
+/// The next of three textures of ours of `plane`'s size and format, a render
+/// target in the copy destination state, for the interface plane with our
+/// panel drawn into it ([`panel_into_ui_plane`]); none for a plane that is not
+/// one plain picture of a format our overlay draw takes, or without memory.
+pub(crate) fn ui_plane_texture(plane: &ID3D12Resource, drawable: bool) -> Option<ID3D12Resource> {
+    // SAFETY: a live texture.
+    let desc = unsafe { plane.GetDesc() };
+    if !ui_plane_fits(&desc, drawable) {
+        once!(
+            info,
+            format = desc.Format.0,
+            levels = desc.MipLevels,
+            samples = desc.SampleDesc.Count,
+            "DLSS Frame Generation: the interface plane cannot take our stats panel (DARNER_FG_PANEL_UI); the panel stays in the picture"
+        );
+        return None;
+    }
+    let size = [desc.Width as u32, desc.Height];
+    let mut textures = lock(&UI_PLANE_TEXTURES);
+    if textures.as_ref().is_none_or(|t| t.size != size || t.format != desc.Format.0) {
+        let device = &crate::host::host()?.device;
+        let make = || texture(device, size, desc.Format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, COPY_DEST);
+        match (make(), make(), make()) {
+            (Ok(a), Ok(b), Ok(c)) => {
+                // (Ones a present may still read stay alive: a plane's size changes once or twice in a run.)
+                std::mem::forget(textures.take());
+                *textures = Some(UiPlaneTextures { size, format: desc.Format.0, textures: [a, b, c], next: 0 });
+            }
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
+                once!(warn, error = %e, "DLSS Frame Generation: no texture for the interface plane with our stats panel; the panel stays in the picture");
+                return None;
+            }
+        }
+    }
+    textures.as_mut().map(|t| {
+        let at = t.next;
+        t.next = (at + 1) % t.textures.len();
+        t.textures[at].clone()
+    })
 }
 
 fn framegen_wanted() -> u32 {
@@ -4582,6 +4678,38 @@ mod framegen_tests {
         assert!(!super::ui_recomposition_wanted(false, false));
         assert!(!super::ui_recomposition_wanted(false, true));
         assert!(!super::ui_recomposition_wanted(true, true));
+    }
+
+    #[test]
+    fn the_panel_goes_into_the_interface_plane_only_when_asked_and_laid_back() {
+        assert!(super::panel_plane_wanted(true, true));
+        // Not asked (off by default), or the interface not laid back over
+        // generated frames: the panel stays in the picture, as before.
+        assert!(!super::panel_plane_wanted(false, true));
+        assert!(!super::panel_plane_wanted(true, false));
+        assert!(!super::panel_plane_wanted(false, false));
+    }
+
+    #[test]
+    fn only_a_plain_drawable_picture_takes_the_panel() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let plain = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2560,
+            Height: 1440,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(super::ui_plane_fits(&plain, true));
+        // A format the overlay draw does not take.
+        assert!(!super::ui_plane_fits(&plain, false));
+        assert!(!super::ui_plane_fits(&D3D12_RESOURCE_DESC { MipLevels: 2, ..plain }, true));
+        assert!(!super::ui_plane_fits(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..plain }, true));
+        assert!(!super::ui_plane_fits(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..plain }, true));
+        assert!(!super::ui_plane_fits(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..plain }, true));
     }
 
     #[test]

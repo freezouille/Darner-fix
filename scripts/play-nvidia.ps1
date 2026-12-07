@@ -73,6 +73,9 @@ param(
     # What the F1 menu saved (darner-settings.txt) is left out: this call's options stand. For runs
     # that are compared with each other: a saved DLSS mode went over "-Dlss off" otherwise.
     [switch]$NoMenu,
+    # The -More pairs do not replace what the F1 menu saved. The menu's restarts (RAY TRACING, PRELOAD SHADERS...)
+    # give this start's -More back with it (DARNER_MENU_MORE), and a choice just made in the menu must win.
+    [switch]$MoreUnderMenu,
     # Switches to add or override: a hashtable (`-More @{DARNER_X='1'}`), or, where a hashtable
     # cannot be written — Steam's launch options hand every argument over as it was typed, and
     # anything else starting this with -File does too, and no parameter can be given twice —
@@ -304,10 +307,19 @@ foreach ($item in $More) {
         }
     }
 }
+# A restart from the F1 menu (-MoreUnderMenu): a switch the menu saved, or one a row of the menu stands for
+# (RAY TRACING, frame rate, frame generation, DLSS), stays as the menu has it; the per-frame CSV goes to a
+# new file (DARNER_BENCH_CSV does not write over one).
+$menuOwns = @{ DARNER_MENU_RT = 'DARNER_HW_RT', 'DARNER_BVH_BUILDER'; DARNER_MENU_FPS = 'DARNER_FRAME_INTERVAL_MS', 'DARNER_FRAME_INTERVAL_US', 'DARNER_TITLE_FPS'
+               DARNER_MENU_FRAMEGEN = 'DARNER_FRAMEGEN', 'DARNER_FRAMEGEN_X', 'DARNER_FSR_FRAMEGEN'; DARNER_MENU_DLSS = 'DARNER_DLSS', 'DARNER_DLSS_MODE' }
+$menuHas = @(); if ($MoreUnderMenu) { foreach ($m in $menuOwns.Keys) { if ($menu.Contains($m)) { $menuHas += $menuOwns[$m] } } }
 foreach ($k in $moreSettings.Keys) {
+    if ($MoreUnderMenu -and ($menu.Contains($k) -or $k -in $menuHas)) { continue }
+    $v = $moreSettings[$k]
+    if ($MoreUnderMenu -and $k -eq 'DARNER_BENCH_CSV' -and $v -and (Test-Path -LiteralPath $v)) { $v = ($v -replace '\.csv$', '') + ('-f1-{0:HHmmss}.csv' -f (Get-Date)) }
     $asked[$k] = $true
     if ($k -eq 'DARNER_TEXTURE_ROOM_PERCENT') { $settings.Remove('DARNER_FRAMEGEN_ROOM_RESERVE') }
-    if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
+    if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
 }
 if ($env:DARNER_MENU_LANGUAGE) { $settings.DARNER_MENU_LANGUAGE = $env:DARNER_MENU_LANGUAGE }
 if ($PSBoundParameters.ContainsKey('PrecompileJobs')) { $settings.DARNER_PRELOAD_JOBS = [string]$PrecompileJobs }
@@ -373,6 +385,13 @@ $settings.DARNER_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.DARNER_MENU_CWD = $PWD.ProviderPath
 $settings.DARNER_MENU_ARGS = "-Exe `$env:DARNER_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
+# This start's options and -More go with the menu's restarts, under what the menu saved. Before, a restart (F1 >
+# RAY TRACING or PRELOAD SHADERS) came up without them: no frame generation, play mode's defaults in place of
+# the launcher's switches (KEEP_SHOWN=2, POOL_SMALL=auto, no SAMPLE_GRAD / HOST_FLOAT...) and no CSV.
+$settings.DARNER_MENU_MORE = (@($moreSettings.Keys | ForEach-Object { "$_=$($moreSettings[$_])" }) -join ',')
+foreach ($p in 'Res', 'Dlss', 'FgType', 'Fps', 'FrameGenX') { if ($PSBoundParameters.ContainsKey($p)) { $settings.DARNER_MENU_ARGS += " -$p $($PSBoundParameters[$p])" } }
+foreach ($p in 'SeriesS', 'FrameGen', 'ForceMfg') { if ($PSBoundParameters.ContainsKey($p) -and $PSBoundParameters[$p]) { $settings.DARNER_MENU_ARGS += " -$p" } }
+if ($settings.DARNER_MENU_MORE) { $settings.DARNER_MENU_ARGS += ' -More $env:DARNER_MENU_MORE -MoreUnderMenu' } else { $settings.Remove('DARNER_MENU_MORE') }
 
 $darner = Join-Path $repo "target\$Build\darner.exe"
 if (-not (Test-Path $darner)) {

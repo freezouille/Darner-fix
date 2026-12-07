@@ -2696,6 +2696,26 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end, not
+    // once a page: in a load the title's streaming thread spent a third of
+    // its time walking them (xperf, RTX 4080, 4 Dec 2026), as `map_aliases`.
+    // Opt-in on this fork (`DARNER_HW_RT_FREED_SCATTER=1`; off: one walk a page, as before).
+    if freed_scatter() {
+        darner_gpu::title_memory_freed_gathered(|| scatter_pages(addresses, n, pages))
+    } else {
+        scatter_pages(addresses, n, pages)
+    }
+}
+
+/// Whether a scatter mapping's unmapped pages leave the ray tracing's tables
+/// once, at its end (`DARNER_HW_RT_FREED_SCATTER=1`, upstream PR #334; off).
+fn freed_scatter() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_HW_RT_FREED_SCATTER").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// [`XMemMapPhysicalPagesScatter`], within `darner_gpu::title_memory_freed_gathered`.
+fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)

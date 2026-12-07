@@ -83,6 +83,10 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Filters the light transparent surfaces and particles get, a volume
+    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
+    /// it; `DARNER_AMBIENT_ALPHA`).
+    Alpha,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
@@ -90,6 +94,12 @@ pub(crate) enum Role {
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
+    role_named(container, alpha() > 0.0)
+}
+
+/// [`role`] with `DARNER_AMBIENT_ALPHA`'s state given: the alpha volume's
+/// program has a part only when it is on (off unless set, in this fork).
+fn role_named(container: &[u8], alpha_on: bool) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
@@ -97,6 +107,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if alpha_on && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -120,6 +132,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (a volume of R11G11B10).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -315,6 +330,29 @@ fn air() -> f32 {
         let set = std::env::var("DARNER_AMBIENT_AIR").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
+}
+
+/// The most light transparent surfaces and particles get from their volume,
+/// as a multiple of the light around (`DARNER_AMBIENT_ALPHA=<multiple>`;
+/// unset or 0: what the title has; [`Role::Alpha`]). Upstream (PR #94) has it
+/// on at 1 when unset; this fork keeps it opt-in like every change to the
+/// picture, until an A/B on the same scenes says it brings the picture closer
+/// to the console's (2026-12-04).
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("DARNER_AMBIENT_ALPHA").unwrap_or_default();
+        alpha_from(&set)
+    })
+}
+
+/// [`alpha`] from its setting: a finite multiple over 0, else 0 (off).
+fn alpha_from(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// Opt-in chromatic probe-garbage scrub (`DARNER_AMBIENT_CHROMA_SCRUB=1`; off
@@ -1142,6 +1180,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1163,7 +1204,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -1189,7 +1230,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1443,14 +1486,35 @@ mod tests {
     }
 
     #[test]
+    fn alpha_setting() {
+        assert_eq!(alpha_from(""), 0.0);
+        assert_eq!(alpha_from("0"), 0.0);
+        assert_eq!(alpha_from("-1"), 0.0);
+        assert_eq!(alpha_from("nan"), 0.0);
+        assert_eq!(alpha_from("inf"), 0.0);
+        assert_eq!(alpha_from("off"), 0.0);
+        assert_eq!(alpha_from(" 1 "), 1.0);
+        assert_eq!(alpha_from("0.75"), 0.75);
+    }
+
+    #[test]
     fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
-        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
-        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"CS_TemporalResolve"), None);
-        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
-        assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
-        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        for alpha_on in [true, false] {
+            let role = |c: &[u8]| role_named(c, alpha_on);
+            assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
+            assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
+            assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+            // DARNER_AMBIENT_ALPHA off (this fork's default): the program keeps the title's light.
+            assert_eq!(
+                role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."),
+                alpha_on.then_some(Role::Alpha)
+            );
+            assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
+            assert_eq!(role(b"CS_TemporalResolve"), None);
+            assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
+            assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
+            assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        }
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

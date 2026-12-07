@@ -400,6 +400,16 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
+    /// The widest usable range, or the conservative width when only its length is used.
+    fn widest_free(&self, align: u64, align_ranges: bool) -> u64 {
+        if !align_ranges {
+            return self.0.values().copied().max().unwrap_or(0).saturating_sub(align - 1);
+        }
+        self.0.iter().map(|(&start, &len)| {
+            start.checked_next_multiple_of(align).map_or(0, |at| len.saturating_sub(at - start))
+        }).max().unwrap_or(0)
+    }
+
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
@@ -563,6 +573,10 @@ impl<B: Clone> Pool<B> {
         let mut pool = Self::new(most);
         pool.fit = Fit::Textures;
         pool
+    }
+
+    fn widest_free(&self, align: u64, align_ranges: bool) -> u64 {
+        self.blocks.iter().flatten().map(|b| b.free.widest_free(align, align_ranges)).max().unwrap_or(0)
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
@@ -1412,9 +1426,7 @@ pub(crate) fn parked_room() -> u64 {
 
 /// Widest free range a parked texture of `bytes` can take without a new block.
 fn parked_widest_free(bytes: u64) -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    let small = (small_apart() && small_placement()).then(|| widest(&lock(&PARKED_SMALL)));
-    widest_for(bytes, widest(&lock(&PARKED)), small)
+    widest_texture_fit(bytes, &PARKED, &PARKED_SMALL, true)
 }
 
 /// Whether a texture of `bytes` can be placed with `DARNER_TEX_PARK=1`
@@ -1783,31 +1795,40 @@ pub(crate) fn texture_room() -> u64 {
 /// the line in 20 minutes with none refused at the whole card, and the card at
 /// 13.7 GB of a 10.6 GB budget.
 pub(crate) fn texture_widest_free(bytes: u64) -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
-    widest_for(bytes, widest(&lock(&TEXTURES)), small)
+    // Keep the conservative padding in the whole-card check without parking:
+    // there the later placement can still grow a block if its native size misses the hole.
+    widest_texture_fit(bytes, &TEXTURES, &SMALL, park_on())
+}
+
+fn widest_texture_fit(
+    bytes: u64,
+    large: &'static Mutex<Pool<ID3D12Heap>>,
+    small: &'static Mutex<Pool<ID3D12Heap>>,
+    align_ranges: bool,
+) -> u64 {
+    let large = || lock(large).widest_free(64 << 10, align_ranges);
+    let small = (small_apart() && small_placement())
+        .then_some(|| lock(small).widest_free(u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT), align_ranges));
+    widest_for(bytes, large, small)
 }
 
 /// The bytes a texture of `bytes` that would get no new block can take: its
-/// pool's widest range after the start is aligned (`large`, `small`: each
-/// pool's widest range; `small` is `None` when small textures share the large
+/// pool's widest usable range (`large`, `small`: each pool's width after
+/// alignment; `small` is `None` when small textures share the large
 /// pool). The host places a texture at 4 KiB, in the small pool, only when
 /// its most detailed level is 64 KiB or less: a texture of 64 KiB or less in
 /// all goes there, one over 256 KiB cannot (its first level is over 64 KiB
 /// whatever its levels and layers), and between the two, where the size alone
 /// does not tell, it must fit in either. Before, a large texture was refused
 /// on the small pool's room (#4199 review).
-fn widest_for(bytes: u64, large: u64, small: Option<u64>) -> u64 {
-    const LARGE_ALIGN: u64 = 64 << 10;
-    const SMALL_ALIGN: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
-    let large = large.saturating_sub(LARGE_ALIGN - 1);
-    let Some(small) = small.map(|s| s.saturating_sub(SMALL_ALIGN - 1)) else {
-        return large;
+fn widest_for(bytes: u64, large: impl FnOnce() -> u64, small: Option<impl FnOnce() -> u64>) -> u64 {
+    let Some(small) = small else {
+        return large();
     };
     match bytes {
-        0..=0x1_0000 => small,
-        0x1_0001..=0x4_0000 => large.min(small),
-        _ => large,
+        0..=0x1_0000 => small(),
+        0x1_0001..=0x4_0000 => large().min(small()),
+        _ => large(),
     }
 }
 
@@ -3304,16 +3325,98 @@ mod tests {
     fn widest_free_is_its_own_pools() {
         const MIB: u64 = 1 << 20;
         const KIB: u64 = 1 << 10;
+        let fit = |bytes, large, small: Option<u64>| widest_for(bytes, || large, small.map(|width| move || width));
         // A 12 KiB face: the small pool full is no room, the large one's aside.
-        assert_eq!(super::widest_for(12 * KIB, 300 * MIB, Some(0)), 0);
-        assert_eq!(super::widest_for(12 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        assert_eq!(fit(12 * KIB, 300 * MIB, Some(0)), 0);
+        assert_eq!(fit(12 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB);
         // A 1 MiB texture: the small pool's room does not refuse it.
-        assert_eq!(super::widest_for(MIB, 300 * MIB, Some(0)), 300 * MIB - 64 * KIB + 1);
+        assert_eq!(fit(MIB, 300 * MIB, Some(0)), 300 * MIB);
         // 128 KiB: the size alone does not tell its pool, so it must fit in both.
-        assert_eq!(super::widest_for(128 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        assert_eq!(fit(128 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB);
+        assert_eq!(fit(128 * KIB, 0, Some(8 * MIB)), 0);
         // Small textures sharing the large pool.
-        assert_eq!(super::widest_for(12 * KIB, MIB, None), MIB - 64 * KIB + 1);
-        assert_eq!(super::widest_for(12 * KIB, 1000, None), 0);
+        assert_eq!(fit(12 * KIB, MIB, None), MIB);
+        assert_eq!(fit(12 * KIB, 0, None), 0);
+        // A known size need not take the other bank's lock at all.
+        assert_eq!(widest_for(12 * KIB, || panic!("large pool"), Some(|| 8 * MIB)), 8 * MIB);
+        assert_eq!(widest_for(MIB, || 300 * MIB, Some(|| panic!("small pool"))), 300 * MIB);
+    }
+
+    #[test]
+    fn an_aligned_small_hole_predicts_an_exact_fit() {
+        let align = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        let size = 64 << 10;
+        let mut holes = Ranges(BTreeMap::from([(align, size)]));
+        let width = holes.widest_free(align, true);
+        assert_eq!(holes.widest_free(align, false), size - (align - 1));
+        assert_eq!(holes.take(size, align), Some(align));
+        assert_eq!(widest_for(size, || 0, Some(|| width)), size);
+    }
+
+    #[test]
+    fn the_widest_usable_hole_can_be_shorter_before_alignment() {
+        let size = 64 << 10;
+        for align in [4096, 64 << 10] {
+            let aligned = 32 * align;
+            let mut holes = Ranges(BTreeMap::from([(1, size + 1), (aligned, size)]));
+            assert_eq!(holes.widest_free(align, true), size);
+            assert_eq!(holes.take(size, align), Some(aligned));
+            assert_eq!(holes.widest_free(align, true), size + 2 - align);
+        }
+        assert_eq!(Ranges(BTreeMap::from([(1, 1000)])).widest_free(4096, true), 0);
+    }
+
+    #[test]
+    fn the_host_can_place_a_small_texture_in_an_exact_fit() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some(host) = crate::host::host() else { return };
+        let align = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: align,
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: the device and texture description are live.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        if info.Alignment != align || info.SizeInBytes != 64 << 10 {
+            return; // the device does not offer this exact-fit small placement
+        }
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 128 << 10,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            ..Default::default()
+        };
+        let mut holes = Ranges(BTreeMap::from([(align, info.SizeInBytes)]));
+        let width = holes.widest_free(align, true);
+        let offset = holes.take(info.SizeInBytes, align).unwrap();
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: the heap description and out-parameter are live.
+        unsafe { host.device.CreateHeap(&heap_desc, &mut heap).unwrap() };
+        let heap = heap.unwrap();
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: the resource fits in the heap at an offset the driver accepts
+        // for its advertised alignment, and the out-parameters are live.
+        unsafe {
+            host.device.CreatePlacedResource(
+                &heap,
+                offset,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            ).unwrap();
+        }
+        assert!(texture.is_some());
+        eprintln!("placed {} D3D12 bytes at offset {offset}, alignment {align}", info.SizeInBytes);
+        assert_eq!(widest_for(info.SizeInBytes, || 0, Some(|| width)), info.SizeInBytes);
     }
 
     #[test]

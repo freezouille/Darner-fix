@@ -71,7 +71,10 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 59] = [
+const KEYED: [&str; 62] = [
+    "DARNER_QUAD_HELPERS",
+    "DARNER_CB_ROWS",
+    "DARNER_CBV_SLOT_GUARD",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
     "DARNER_VIEW_START_REMAINDER",
@@ -195,6 +198,12 @@ fn build() -> [u8; 32] {
         if darner_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"DARNER_SAMPLED_MARKS=1");
             bytes.push(0);
+        }
+        // And compute samples taking their gradients from the lanes
+        // (`DARNER_SAMPLE_GRAD=1`, foxhound PR #591), only while it is on, as
+        // above: the level-0 translations keep their key.
+        if darner_shader::emit::sample_grad() {
+            bytes.extend_from_slice(b"DARNER_SAMPLE_GRAD=1\0");
         }
         // (Programs with loop limits of their own are keyed apart, `host_shader`.)
         let named = darner_shader::emit::program_loop_limits();
@@ -1097,6 +1106,8 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
+            // Keyed only when on (`sample_grad`: exactly 1), as DARNER_SAMPLED_MARKS.
+            "DARNER_SAMPLE_GRAD",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -1197,5 +1208,24 @@ mod tests {
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    /// `DARNER_SAMPLE_GRAD=1` (compute samples with the lanes' gradients,
+    /// `darner_shader::emit::sample_grad`) and level 0 are two translations,
+    /// keyed apart; any other value is off and keyed as unset.
+    #[test]
+    fn sample_grad_changes_the_shader_cache_key() {
+        const ME: &str = "sample_grad_changes_the_shader_cache_key";
+        const SWITCH: &str = "DARNER_SAMPLE_GRAD";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let unset = key_with(ME, &[SWITCH], &[]);
+        let on = key_with(ME, &[SWITCH], &[(SWITCH, "1")]);
+        assert_ne!(unset, on, "the lanes' gradients and level 0 are two translations");
+        for off in ["0", "true", " 1"] {
+            assert_eq!(unset, key_with(ME, &[SWITCH], &[(SWITCH, off)]), "{off:?} is off");
+        }
     }
 }

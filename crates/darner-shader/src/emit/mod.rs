@@ -122,6 +122,8 @@ mod page_cross_tests;
 mod permlane_tests;
 mod rect;
 #[cfg(all(test, windows))]
+mod sample_grad_tests;
+#[cfg(all(test, windows))]
 mod sample_offsets_tests;
 mod sampler;
 mod shader;
@@ -875,6 +877,45 @@ pub fn rdna_float() -> u32 {
 fn configured_rdna_float() -> Option<u32> {
     static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| std::env::var("DARNER_RDNA_FLOAT").ok().as_deref().and_then(parse_mask))
+}
+
+/// `DARNER_SAMPLE_GRAD=1`: a `sample` with an implicit level in a compute
+/// program takes its derivatives from the neighbouring lanes of its quad and
+/// samples with `sampleGrad` (`lower`'s `sample_gradients`), where it read
+/// level 0. The host has no screen derivatives outside a pixel shader, and the
+/// validator refuses `sample` there; the console takes them from the lanes of
+/// the quad, which in a compute program are neighbouring threads of the group.
+/// About 730 of the title's compute programs sample this way (the sky, the
+/// screen-space reflections, the occlusion resolves): read at level 0, their
+/// footprints of several texels shimmer at the horizon, leave the reflections
+/// on water dirty, and fetch far more texels than the level the console picks.
+/// Ported from readmet3xt-lab/foxhound PR #591 (1596f522e5, GPL-3.0).
+///
+/// Off unless the value is exactly `1` (upstream has it on unless `0`): it
+/// changes the picture of every such program, and this fork keeps every
+/// change of the picture asked for.
+///
+/// Measured upstream (RTX 5070, Windows 11, Series S profile, DLSS Quality,
+/// frame generation on, one route, both states fully warmed; median frame per
+/// slice of draws a frame): 4-6k 39.6 -> 35.4 ms (the card's share 7.4 ->
+/// 5.5), 6-8k 46.2 -> 41.9 (16.7 -> 9.6), 8-10k 53.6 -> 46.3 (11.2 -> 6.9),
+/// 10-12k 57.4 -> 49.3 (16.1 -> 6.2): the gain is bandwidth, level 0 having
+/// fetched unfiltered texels. The sky and the water were checked by eye there
+/// in both states (no grid pattern, which a wrong quad pairing would give, no
+/// over-blur, no popping). Not measured on this fork.
+///
+/// Part of the translation: the shader cache keys on it while it is on
+/// (`darner-gpu`'s `shader_cache`), so translations made with it are never
+/// served to a run without it, nor the other way round.
+pub fn sample_grad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_sample_grad(std::env::var("DARNER_SAMPLE_GRAD").ok().as_deref()))
+}
+
+/// `DARNER_SAMPLE_GRAD`'s value ([`sample_grad`]): on only when it is exactly
+/// `1`. Pure, for testing.
+fn parse_sample_grad(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// The bits of [`rdna_float`].
@@ -3063,6 +3104,26 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("511")), usual);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    /// `DARNER_SAMPLE_GRAD` is off unless its value is exactly `1` (upstream
+    /// has it on unless `0`; this fork keeps a change of the picture asked for).
+    #[test]
+    fn the_sample_grad_switch_is_off_unless_asked() {
+        let parse = super::parse_sample_grad;
+        for off in [None, Some(""), Some("0"), Some("off"), Some("on"), Some("true"), Some(" 1"), Some("1 "), Some("01")] {
+            assert!(!parse(off), "{off:?}");
+        }
+        assert!(parse(Some("1")));
+    }
+
+    /// The switch is in the translator's switch list (`build.rs` finds every
+    /// `"DARNER_*"` it reads): the shader cache's test that each listed switch
+    /// is keyed or named as not changing a translation then covers it, and
+    /// `darner-gpu`'s `sample_grad_changes_the_shader_cache_key` checks the key.
+    #[test]
+    fn the_sample_grad_switch_is_listed() {
+        assert!(super::SWITCHES.split(',').any(|n| n == "DARNER_SAMPLE_GRAD"), "{}", super::SWITCHES);
     }
 
     #[test]

@@ -121,6 +121,13 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    /// The module's functions, declarations included: the `dx.op` intrinsics
+    /// the program calls (tests).
+    #[cfg(test)]
+    pub functions: Vec<String>,
+    /// The `kind` of each quad read a sample's gradients took (tests).
+    #[cfg(test)]
+    pub quad_reads: Vec<u8>,
     /// Comparisons and selects in the emitted module, for tests of guarded
     /// accesses.
     #[cfg(test)]
@@ -770,6 +777,14 @@ struct Lower<'a> {
     wave_all: Vec<bool>,
     /// IR blocks every thread of the group runs ([`every_thread_blocks`]).
     group_all: Vec<bool>,
+    /// IR blocks every lane of the wave runs ([`all_lane_blocks`]), for the
+    /// compute samples that take their derivatives from the neighbouring lanes
+    /// ([`Lower::sample_gradients`]); empty where none does (the switch off,
+    /// not compute, no such sample) or the exits are not followed.
+    lane_blocks: Vec<bool>,
+    /// The `kind` of each quad read a sample's gradients took (tests).
+    #[cfg(test)]
+    quad_reads: Vec<u8>,
     /// The open block after the last half meet, when one split the current block.
     sync_block: usize,
     /// Whether this lane is within the `USER_DISPATCH_THREADS_X` count when
@@ -1155,6 +1170,9 @@ thread_local! {
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`uav_order_on`], for its thread only (negative control).
     pub(super) static TEST_UAV_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`sample_grad_on`], for its thread only (the switch is read once a
+    /// process).
+    pub(super) static TEST_SAMPLE_GRAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn uav_order_on() -> bool {
@@ -1184,6 +1202,17 @@ fn filter_3d_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_FILTER_3D").is_some_and(|v| v == "1"))
+}
+
+/// Whether a compute program's samples with an implicit level take their
+/// derivatives from the neighbouring lanes ([`super::sample_grad`],
+/// `DARNER_SAMPLE_GRAD=1`; [`Lower::sample_gradients`]), or a test's choice.
+fn sample_grad_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SAMPLE_GRAD.get() {
+        return on;
+    }
+    super::sample_grad()
 }
 
 /// Whether immediate sampler words filter linearly in both directions
@@ -2075,6 +2104,17 @@ impl<'a> Lower<'a> {
                 alloc_region.clear();
             }
         }
+        // The blocks where a compute sample with an implicit level may read
+        // its neighbours' coordinates (`DARNER_SAMPLE_GRAD`): only looked for
+        // where there is such a sample.
+        let lane_blocks = if sample_grad_on()
+            && x.native.stage == HwStage::Cs
+            && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o" | "image_sample_cl"))
+        {
+            all_lane_blocks(x.st).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Lower {
             s,
             x,
@@ -2250,6 +2290,9 @@ impl<'a> Lower<'a> {
             meet_refuse: None,
             wave_all,
             group_all,
+            lane_blocks,
+            #[cfg(test)]
+            quad_reads: Vec::new(),
             sync_block: 0,
             #[cfg(test)]
             group_barriers: 0,
@@ -3140,6 +3183,10 @@ impl<'a> Lower<'a> {
             half_meets: self.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.group_sync_blocks,
+            #[cfg(test)]
+            functions: self.s.m.function_names().map(str::to_owned).collect(),
+            #[cfg(test)]
+            quad_reads: self.quad_reads,
             #[cfg(test)]
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
@@ -6515,6 +6562,92 @@ impl<'a> Lower<'a> {
         let yes = self.s.m.bool(true);
         let ok = self.s.m.select(c, ok, yes, src_helper);
         self.s.m.select(c, ok, r, x)
+    }
+
+    /// `x` of the lane across this one in the quad, in x (`kind` 0) or in y
+    /// (`kind` 1): the neighbour a compute sample takes its derivative from,
+    /// as the console's quad does ([`Self::sample_gradients`]).
+    fn quad_across(&mut self, x: V, kind: u8) -> V {
+        self.s.flags |= flags::WAVE_OPS;
+        #[cfg(test)]
+        self.quad_reads.push(kind);
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let kind = self.s.m.i8(kind);
+        self.s.op(c, "quadOp.f32", Attr::NoUnwind, f32t, 123, &[x, kind])
+    }
+
+    /// The derivatives of the first `n` of the sampled coordinates `cs`, along
+    /// x then along y, three slots each as `sampleGrad` takes them (the unused
+    /// ones undefined), from the neighbouring lanes of this lane's quad: what a
+    /// `sample` with an implicit level in a compute program has none of on the
+    /// host (`DARNER_SAMPLE_GRAD=1`, [`super::sample_grad`]; ported from
+    /// readmet3xt-lab/foxhound PR #591, 1596f522e5, GPL-3.0). A compute
+    /// program's lanes are its threads in group order, so the lanes of a quad
+    /// are neighbouring threads and the reads are the console's: lanes 0-3,
+    /// 4-7 and so on. Every base a host wave of this emitter starts at is a
+    /// multiple of 4 (a console wave64 split into two host waves of 32
+    /// included, [`Self::thread_id`]), so a quad never straddles host waves.
+    ///
+    /// None where the lanes cannot be read, and the caller keeps level 0:
+    /// - the switch off, or not a compute program: a pixel shader has the
+    ///   host's own derivatives, the stages without lanes (vertex, geometry,
+    ///   hull, domain) have none, and a mesh program's host lanes need not be
+    ///   the console's ([`Self::cross_lane`]);
+    /// - a group without whole quads: fewer than four threads, or a size that
+    ///   is not a multiple of four (a group of six leaves a half-filled tail
+    ///   quad, whose lanes 6 and 7 are no threads of the group: the reads of
+    ///   lanes 4 and 5 there are undefined);
+    /// - a block a per-lane branch reaches ([`all_lane_blocks`]): the lanes
+    ///   across need not run this code at all.
+    ///
+    /// The difference is taken toward the lane the quad read returns, so the
+    /// two lanes of a pair get opposite signs: the sampler takes the lengths of
+    /// the gradients, which are the same.
+    ///
+    /// shortcut: each pair of lanes takes its own differences (fine
+    /// derivatives), where the console's texture unit may take one pair for
+    /// the whole quad (coarse); they differ only where the coordinates do not
+    /// change linearly across the quad.
+    /// shortcut: a cube's gradients are the differences of the cube direction,
+    /// not of the face coordinates, and can raise the level a little at a
+    /// face seam; a NaN or infinite coordinate now reaches the gradients,
+    /// where level 0 was immune to it.
+    /// shortcut: a program that does not need the console's lane order
+    /// (not relabelled, [`Self::thread_id`]) runs with the host's: linear
+    /// for a group in one dimension, but NVIDIA fills 2-D groups from 16 x 2
+    /// tiles (fxceless issue #1243), so a quad of a 2-D group is four threads
+    /// of one row there only while the host keeps a row's threads together.
+    /// Neighbouring threads either way: the level is close to the console's,
+    /// not checked to be its own.
+    fn sample_gradients(&mut self, cs: &[V], n: usize) -> Option<Vec<V>> {
+        if !sample_grad_on() || self.s.pixel || self.s.mesh.is_some() {
+            return None;
+        }
+        let threads = self.s.threads?;
+        let group = threads.iter().product::<u32>();
+        if group < 4 || !group.is_multiple_of(4) {
+            return None;
+        }
+        if !self.lane_blocks.get(self.cur_ir).copied().unwrap_or(false) {
+            return None;
+        }
+        // `cross_lane` is not called: a compute program's quad operation needs
+        // the console's lanes there (`console_lanes`), and an unrelabelled
+        // program's quad is a quad of its own threads too. The gates it would
+        // apply for the stage are met above (not mesh, a known group of whole
+        // quads, and a block every lane of the wave runs).
+        debug_assert!(n <= 3 && n <= cs.len(), "three gradients per axis at most");
+        let c = self.cur;
+        let u = self.s.m.undef(self.s.t.f32);
+        let mut g = vec![u; 6];
+        for (axis, kind) in [(0, 0), (3, 1)] {
+            for (k, &x) in cs.iter().enumerate().take(n) {
+                let across = self.quad_across(x, kind);
+                g[axis + k] = self.s.m.bin(c, Bin::Sub, across, x);
+            }
+        }
+        Some(g)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
@@ -13962,20 +14095,31 @@ impl<'a> Lower<'a> {
                 last_r
             };
             match op {
-                // Outside a pixel shader there are no screen derivatives:
-                // the validator refuses `sample` there ("features
+                // Outside a pixel shader the host has no screen derivatives,
+                // and the validator refuses `sample` there ("features
                 // incompatible with the shader stage": 730 compute programs,
-                // among them the G-buffer resolves and the sky), and what a
-                // driver does with it is its own affair.
-                // shortcut: such a sample reads level 0 (a bias: that
-                // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
-                60 if !self.s.pixel => {
-                    args.extend(&os);
-                    args.push(self.s.m.f32(0));
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
-                }
+                // among them the G-buffer resolves and the sky). The console
+                // takes the derivatives from the neighbouring lanes of the
+                // quad. With `DARNER_SAMPLE_GRAD=1` a compute sample takes
+                // them from its lanes too and samples with `sampleGrad`,
+                // offsets and clamp kept ([`Self::sample_gradients`]).
+                // shortcut: without the switch (the default), and where the
+                // lanes cannot be read (no compute, no whole quads, a
+                // per-lane branch), such a sample reads level 0 (a bias:
+                // that level).
+                60 if !self.s.pixel => match self.sample_gradients(&cs, spatial) {
+                    Some(g) => {
+                        args.extend(&os);
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                    }
+                    None => {
+                        args.extend(&os);
+                        args.push(self.s.m.f32(0));
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    }
+                },
                 60 => {
                     if offset_word {
                         // DXIL wants immediate offsets in -8..=7 here; the

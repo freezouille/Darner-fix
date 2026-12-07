@@ -481,6 +481,12 @@ pub(crate) struct HostHeap {
     /// them are not null.
     raw: u32,
     twins: Vec<std::sync::atomic::AtomicBool>,
+    /// View heaps: a CPU-only heap of [`NULL_CLEAR_BLOCK`] null views followed
+    /// by [`NULL_CLEAR_BLOCK`] null buffer views, and their starting CPU
+    /// handles, copied over dynamic slots (and their raw twins) when
+    /// [`HostHeap::release`] or [`HostHeap::release_batch`] retires what they
+    /// keep.
+    nulls: Option<(ID3D12DescriptorHeap, usize, usize)>,
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
     written: Vec<std::sync::atomic::AtomicU32>,
@@ -4001,6 +4007,50 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+/// Descriptors per kind in [`HostHeap::nulls`]: one block of null views and one
+/// block of null raw-buffer views for clearing retired dynamic slots in bulk.
+const NULL_CLEAR_BLOCK: u32 = 1024;
+
+fn make_null_clear_heap(
+    host: &crate::host::Host,
+    step: u32,
+) -> Option<(ID3D12DescriptorHeap, usize, usize)> {
+    // SAFETY: plain CPU-only descriptor heap creation and copies inside it.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2 * NULL_CLEAR_BLOCK,
+                ..Default::default()
+            })
+            .ok()?;
+        let views = heap.GetCPUDescriptorHandleForHeapStart();
+        let twins = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: views.ptr + (NULL_CLEAR_BLOCK as usize) * (step as usize),
+        };
+        null_view(views);
+        null_buffer_view(twins);
+        for base in [views, twins] {
+            let mut filled = 1;
+            while filled < NULL_CLEAR_BLOCK {
+                let n = filled.min(NULL_CLEAR_BLOCK - filled);
+                let dst = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: base.ptr + (filled as usize) * (step as usize),
+                };
+                host.device.CopyDescriptorsSimple(
+                    n,
+                    dst,
+                    base,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+                filled += n;
+            }
+        }
+        Some((heap, views.ptr, twins.ptr))
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -4153,6 +4203,7 @@ impl HostHeap {
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            nulls: if sampler || extra == 0 { None } else { make_null_clear_heap(host, step) },
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -6771,7 +6822,8 @@ impl HostHeap {
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned), only if `id` matches this host heap. Retires the resources
-    /// the slots were keeping when their recorded commands cannot run again.
+    /// the slots were keeping and nulls their descriptors when their recorded
+    /// commands cannot run again.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, id: u64, first: u32, n: u32, retire_resources: bool) {
@@ -6781,13 +6833,51 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut retired = Vec::new();
-        {
+        if !retire_resources {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            if retire_resources {
-                self.take_kept(&slots, at, n, &mut retired);
-            }
             slots.release(at, n);
+            self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let mut retired = Vec::new();
+        if kept_apart() {
+            let mut first_run: Option<(u32, u32)> = None;
+            let mut more_runs: Vec<(u32, u32)> = Vec::new();
+            {
+                let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                for slot in at..at.saturating_add(n).min(self.dynamic) {
+                    if slots.is_taken(slot) == Some(true) {
+                        if let Some((start, count)) = &mut first_run {
+                            if more_runs.is_empty() && *start + *count == slot {
+                                *count += 1;
+                            } else {
+                                match more_runs.last_mut() {
+                                    Some((s, c)) if *s + *c == slot => *c += 1,
+                                    _ => more_runs.push((slot, 1)),
+                                }
+                            }
+                        } else {
+                            first_run = Some((slot, 1));
+                        }
+                    }
+                }
+            }
+            let Some(run) = first_run else {
+                return;
+            };
+            self.retire_dynamic_runs(
+                std::iter::once(run).chain(more_runs.iter().copied()),
+                &mut retired,
+            );
+            let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            slots.release_batch(std::iter::once(run).chain(more_runs));
+            self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut taken = Vec::new();
+            self.push_taken_runs(&slots, at, n, &mut taken);
+            self.retire_dynamic_runs(taken.iter().copied(), &mut retired);
+            slots.release_batch(taken);
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
         // Use the normal submission retirement path with the slot locks
@@ -6795,13 +6885,88 @@ impl HostHeap {
         crate::host::retire_resources(retired);
     }
 
-    /// Takes the resources the taken dynamic slots `at..at + n` keep into
-    /// `retired`, before another allocation can publish a new one in them.
-    fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
+    /// Appends contiguous runs `(first, count)` of taken dynamic slots in
+    /// `at..at + n` to `taken`.
+    fn push_taken_runs(
+        &self,
+        slots: &DynamicSlots,
+        at: u32,
+        n: u32,
+        taken: &mut Vec<(u32, u32)>,
+    ) {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true) {
+                match taken.last_mut() {
+                    Some((first, count)) if *first + *count == slot => *count += 1,
+                    _ => taken.push((slot, 1)),
+                }
+            }
+        }
+    }
+
+    /// Nulls the shader-visible descriptors (plus any raw twins and strides)
+    /// of taken dynamic-slot `runs` `(at, count)` and moves their kept
+    /// resources into `retired`, before the slots are marked free or the
+    /// resources are retired.
+    ///
+    /// Uses [`HostHeap::cpu_unsettled`] directly so clearing freed dynamic
+    /// slots on the landing thread never blocks in `crate::host::settle()`.
+    fn retire_dynamic_runs(
+        &self,
+        runs: impl IntoIterator<Item = (u32, u32)>,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        let clear_on = !self.sampler && clear_freed_dynamic();
+        let mut clear = clear_on
+            .then_some(self.nulls.as_ref())
+            .flatten()
+            .map(|&(_, views, twins)| NullClearBatch::new(self, views, twins));
+        let has_twins = self.raw != 0 && !self.twins.is_empty();
+        for (first, count) in runs {
+            if count == 0 {
+                continue;
+            }
+            let base_index = self.count + first;
+            if let Some(batch) = clear.as_mut() {
+                batch.push_views(base_index, count);
+                if has_twins {
+                    let mut twin_run: Option<(u32, u32)> = None;
+                    for offset in 0..count {
+                        let index = base_index + offset;
+                        let had_twin = self
+                            .twins
+                            .get(index as usize)
+                            .is_some_and(|t| t.swap(false, std::sync::atomic::Ordering::Relaxed));
+                        if had_twin {
+                            match &mut twin_run {
+                                Some((start, len)) if *start + *len == index => *len += 1,
+                                Some((start, len)) => {
+                                    batch.push_twins(self.raw + *start, *len);
+                                    *start = index;
+                                    *len = 1;
+                                }
+                                None => twin_run = Some((index, 1)),
+                            }
+                        } else if let Some((start, len)) = twin_run.take() {
+                            batch.push_twins(self.raw + start, len);
+                        }
+                    }
+                    if let Some((start, len)) = twin_run {
+                        batch.push_twins(self.raw + start, len);
+                    }
+                }
+            }
+            if clear_on {
+                for offset in 0..count {
+                    self.write_stride(base_index + offset, 0);
+                }
+            }
+            for slot in first..first + count {
                 self.take_kept_of(slot, retired);
             }
+        }
+        if let Some(mut batch) = clear {
+            batch.flush();
         }
     }
 
@@ -6816,14 +6981,15 @@ impl HostHeap {
     }
 
     /// Gives back a batch of `(first, n)` dynamic slot ranges belonging to
-    /// `id` under a single lock acquisition, retiring what they keep as
-    /// [`HostHeap::release`] does.
+    /// `id` under a single lock acquisition, retiring what they keep and
+    /// nulling their descriptors as [`HostHeap::release`] does.
     ///
-    /// What the slots keep is taken out of them between two short holds of
-    /// the lock, not under it ([`kept_apart`]): the first notes which of the
-    /// slots are taken, the second gives them back. In between they are
-    /// still taken, so no list can be handed one and keep something new in
-    /// it, which is all the lock was held for.
+    /// What the slots keep is taken out of them and their descriptors are
+    /// nulled between two short holds of the lock, not under it
+    /// ([`kept_apart`]): the first notes which of the slots are taken, the
+    /// second gives them back. In between they are still taken, so no list
+    /// can be handed one and keep something new in it, which is all the lock
+    /// was held for.
     pub(crate) fn release_batch(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>, retire_resources: bool) {
         if id != self.id {
             return;
@@ -6833,37 +6999,35 @@ impl HostHeap {
         let mut retired = Vec::new();
         if retire_resources && kept_apart() {
             let ranges: Vec<(u32, u32)> = ranges.collect();
-            // Runs of taken slots (first, count), in the ranges' order.
+            // Runs of taken slots (first, count), sorted and coalesced so duplicate
+            // input ranges never produce overlapping `CopyDescriptors` destinations
+            // and already-free slots cannot be freed if reallocated before lock #2.
             let mut taken: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
             {
                 let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
                 for &(at, n) in &ranges {
-                    for slot in at..at.saturating_add(n).min(self.dynamic) {
-                        if slots.is_taken(slot) == Some(true) {
-                            match taken.last_mut() {
-                                Some((first, count)) if *first + *count == slot => *count += 1,
-                                _ => taken.push((slot, 1)),
-                            }
-                        }
-                    }
+                    self.push_taken_runs(&slots, at, n, &mut taken);
                 }
             }
-            for (first, count) in taken {
-                for slot in first..first + count {
-                    self.take_kept_of(slot, &mut retired);
-                }
+            if taken.is_empty() {
+                return;
             }
+            coalesce_runs(&mut taken);
+            self.retire_dynamic_runs(taken.iter().copied(), &mut retired);
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            slots.release_batch(ranges);
+            slots.release_batch(taken);
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         } else {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             if retire_resources {
                 let ranges: Vec<(u32, u32)> = ranges.collect();
+                let mut taken: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
                 for &(at, n) in &ranges {
-                    self.take_kept(&slots, at, n, &mut retired);
+                    self.push_taken_runs(&slots, at, n, &mut taken);
                 }
-                slots.release_batch(ranges);
+                coalesce_runs(&mut taken);
+                self.retire_dynamic_runs(taken.iter().copied(), &mut retired);
+                slots.release_batch(taken);
             } else {
                 slots.release_batch(ranges);
             }
@@ -6995,6 +7159,134 @@ impl CopyBatch {
 }
 
 impl Drop for CopyBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+const NULL_CLEAR_BATCH: usize = 64;
+
+/// Sorts and merges overlapping or adjacent `(first, count)` runs in place so
+/// duplicate ranges in a release batch are cleared and freed at most once.
+fn coalesce_runs(runs: &mut Vec<(u32, u32)>) {
+    if runs.len() <= 1 {
+        return;
+    }
+    runs.sort_unstable_by_key(|&(first, _)| first);
+    let mut out = 0usize;
+    for i in 1..runs.len() {
+        let (first, count) = runs[i];
+        let end = first + count;
+        let prev_end = runs[out].0 + runs[out].1;
+        if first <= prev_end {
+            runs[out].1 = prev_end.max(end) - runs[out].0;
+        } else {
+            out += 1;
+            runs[out] = (first, count);
+        }
+    }
+    runs.truncate(out + 1);
+}
+
+/// Batched null-descriptor copies over freed dynamic-slot runs (and any raw
+/// twins), reading from [`HostHeap::nulls`] and writing via
+/// [`HostHeap::cpu_unsettled`] without calling `crate::host::settle()`.
+struct NullClearBatch<'a> {
+    heap: &'a HostHeap,
+    null_views: usize,
+    null_twins: usize,
+    dst: [D3D12_CPU_DESCRIPTOR_HANDLE; NULL_CLEAR_BATCH],
+    src: [D3D12_CPU_DESCRIPTOR_HANDLE; NULL_CLEAR_BATCH],
+    sizes: [u32; NULL_CLEAR_BATCH],
+    len: usize,
+    #[cfg(feature = "diagnostics")]
+    stamp: u32,
+}
+
+impl<'a> NullClearBatch<'a> {
+    fn new(heap: &'a HostHeap, null_views: usize, null_twins: usize) -> Self {
+        const ZERO: D3D12_CPU_DESCRIPTOR_HANDLE = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
+        Self {
+            heap,
+            null_views,
+            null_twins,
+            dst: [ZERO; NULL_CLEAR_BATCH],
+            src: [ZERO; NULL_CLEAR_BATCH],
+            sizes: [0; NULL_CLEAR_BATCH],
+            len: 0,
+            #[cfg(feature = "diagnostics")]
+            stamp: crate::host::coarse_ms() as u32,
+        }
+    }
+
+    #[inline]
+    fn push_views(&mut self, first: u32, count: u32) {
+        self.push_from(first, count, self.null_views);
+    }
+
+    #[inline]
+    fn push_twins(&mut self, first: u32, count: u32) {
+        self.push_from(first, count, self.null_twins);
+    }
+
+    fn push_from(&mut self, mut at: u32, mut left: u32, src_base: usize) {
+        while left > 0 {
+            let chunk = left.min(NULL_CLEAR_BLOCK);
+            if self.len == NULL_CLEAR_BATCH {
+                self.flush();
+            }
+            self.dst[self.len] = self.heap.cpu_unsettled(at);
+            self.src[self.len] = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src_base };
+            self.sizes[self.len] = chunk;
+            self.len += 1;
+            #[cfg(feature = "diagnostics")]
+            if !self.heap.written.is_empty() {
+                let end = (at + chunk) as usize;
+                if let Some(slice) = self.heap.written.get(at as usize..end) {
+                    for w in slice {
+                        w.store(self.stamp, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            at += chunk;
+            left -= chunk;
+        }
+    }
+
+    fn flush(&mut self) {
+        let n = self.len;
+        if n == 0 {
+            return;
+        }
+        self.len = 0;
+        let Some(host) = host() else { return };
+        // SAFETY: all `dst` ranges lie inside `self.heap` and all `src` ranges
+        // lie inside `self.heap.nulls` (a separate CPU-only heap of
+        // `NULL_CLEAR_BLOCK` descriptors per kind), with matching `sizes`.
+        unsafe {
+            if n == 1 {
+                host.device.CopyDescriptorsSimple(
+                    self.sizes[0],
+                    self.dst[0],
+                    self.src[0],
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            } else {
+                host.device.CopyDescriptors(
+                    n as u32,
+                    self.dst.as_ptr(),
+                    Some(self.sizes.as_ptr()),
+                    n as u32,
+                    self.src.as_ptr(),
+                    Some(self.sizes.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for NullClearBatch<'_> {
     fn drop(&mut self) {
         self.flush();
     }
@@ -8551,6 +8843,25 @@ fn view_extent() -> bool {
 /// nine tenths of their time in [`HostHeap::dynamic`] spent on the lock.
 fn kept_apart() -> bool {
     crate::toggled!("DARNER_KEPT_APART")
+}
+
+/// Whether dynamic view-heap slots whose kept resources are retired also have
+/// their shader-visible descriptors, raw twins and `SLOT_STRIDES` entries
+/// reset to null (`DARNER_CLEAR_FREED_DYNAMIC=1`; off by default: stale
+/// descriptors stay in place until the slot is overwritten, as before). Only
+/// slots noted as taken are given back either way.
+fn clear_freed_dynamic() -> bool {
+    #[cfg(test)]
+    if CLEAR_FREED_FOR_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    crate::asked_for!("DARNER_CLEAR_FREED_DYNAMIC")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Turns [`clear_freed_dynamic`] on for the calling test's thread only.
+    static CLEAR_FREED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
@@ -14017,6 +14328,145 @@ void main() {
         heap.release_batch(heap.id().wrapping_add(1), [(b, 1)], true);
         assert!(heap.kept_in(b).is_some());
         assert_eq!(heap.free.load(Relaxed), free + 3);
+    }
+
+    #[test]
+    fn releasing_dynamic_slots_with_retirement_nulls_descriptors_twins_and_strides() {
+        CLEAR_FREED_FOR_TEST.with(|c| c.set(true));
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let (buffer, _) = host.upload_buffer(4096).expect("upload buffer");
+        // SAFETY: a live buffer.
+        let buf_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let stride_at = |slot: u32| -> u32 {
+            let (_, _, data) = heap.strides.as_ref().expect("mapped view metadata");
+            // SAFETY: slot < SLOT_STRIDES_COUNT inside mapped stride buffer.
+            unsafe { (*data as *const u32).add(slot as usize).read_volatile() }
+        };
+        let step = heap.step as usize;
+        let read_desc = |slot: u32| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; step];
+            crate::host::read_into(heap.cpu_unsettled(slot).ptr as *const u8, &mut bytes)
+                .then_some(bytes)
+        };
+        let null_view_bytes = read_desc(0);
+        let null_twin_bytes = (heap.raw != 0).then(|| read_desc(heap.raw)).flatten();
+
+        let s_raw = heap.dynamic(1).expect("dynamic slot for raw SRV");
+        let s_cbv = heap.dynamic(1).expect("dynamic slot for CBV");
+        let s_keep = heap.dynamic(1).expect("dynamic slot released without retirement");
+        let s_stay = heap.dynamic(1).expect("dynamic slot kept taken");
+
+        heap.raw_at(s_raw, &buffer, 0, 256);
+        heap.constant_at(s_cbv, &buffer, buf_gpu, 256);
+        heap.raw_at(s_keep, &buffer, 0, 256);
+        heap.raw_at(s_stay, &buffer, 0, 256);
+
+        assert_eq!(stride_at(s_raw), 1);
+        assert_eq!(stride_at(s_keep), 1);
+        assert_eq!(stride_at(s_stay), 1);
+        let live_raw_bytes = read_desc(s_raw);
+        let live_cbv_bytes = read_desc(s_cbv);
+        if let (Some(null_b), Some(raw_b), Some(cbv_b)) =
+            (&null_view_bytes, &live_raw_bytes, &live_cbv_bytes)
+        {
+            assert_ne!(raw_b, null_b, "populated raw SRV must differ from null view");
+            assert_ne!(cbv_b, null_b, "populated CBV must differ from null view");
+        }
+        if heap.raw != 0 {
+            assert!(heap.twins[s_cbv as usize].load(Relaxed));
+            if let (Some(null_t), Some(live_t)) = (&null_twin_bytes, read_desc(heap.raw + s_cbv)) {
+                assert_ne!(&live_t, null_t, "populated CBV twin must differ from null buffer view");
+            }
+        }
+
+        // Releasing with `retire_resources == false` keeps the resource owner and descriptor intact.
+        heap.release(heap.id(), s_keep, 1, false);
+        assert!(heap.kept_in(s_keep).is_some());
+        assert_eq!(stride_at(s_keep), 1);
+        if let Some(raw_b) = &live_raw_bytes {
+            assert_eq!(read_desc(s_keep).as_ref(), Some(raw_b));
+        }
+
+        // Batch retirement clears taken slots (`s_raw`), leaves already-free slots (`s_keep`)
+        // and unmentioned taken slots (`s_stay`) untouched.
+        heap.release_batch(heap.id(), [(s_raw, 1), (s_keep, 1)], true);
+        assert!(heap.kept_in(s_raw).is_none());
+        assert_eq!(stride_at(s_raw), 0);
+        if let Some(null_b) = &null_view_bytes {
+            assert_eq!(read_desc(s_raw).as_ref(), Some(null_b));
+        }
+        assert!(heap.kept_in(s_keep).is_some());
+        assert_eq!(stride_at(s_keep), 1);
+        assert!(heap.kept_in(s_stay).is_some());
+        assert_eq!(stride_at(s_stay), 1);
+
+        // Single-range retirement clears both main CBV descriptor and its raw twin.
+        heap.release(heap.id(), s_cbv, 1, true);
+        assert!(heap.kept_in(s_cbv).is_none());
+        if let Some(null_b) = &null_view_bytes {
+            assert_eq!(read_desc(s_cbv).as_ref(), Some(null_b));
+        }
+        if heap.raw != 0 {
+            assert!(!heap.twins[s_cbv as usize].load(Relaxed));
+            if let Some(null_t) = &null_twin_bytes {
+                assert_eq!(read_desc(heap.raw + s_cbv).as_ref(), Some(null_t));
+            }
+        }
+    }
+
+    #[test]
+    fn releasing_a_dynamic_run_past_the_null_clear_block_clears_every_chunk() {
+        CLEAR_FREED_FOR_TEST.with(|c| c.set(true));
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let (buffer, _) = host.upload_buffer(4096).expect("upload buffer");
+        // SAFETY: a live buffer.
+        let buf_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let len = NULL_CLEAR_BLOCK + 37;
+        let first = heap.dynamic(len).expect("multi-chunk dynamic run");
+        let probed = [
+            first,
+            first + NULL_CLEAR_BLOCK - 1,
+            first + NULL_CLEAR_BLOCK,
+            first + len - 1,
+        ];
+        for &slot in &probed {
+            heap.constant_at(slot, &buffer, buf_gpu, 256);
+            heap.write_stride(slot, 16);
+        }
+        let step = heap.step as usize;
+        let read_desc = |slot: u32| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; step];
+            crate::host::read_into(heap.cpu_unsettled(slot).ptr as *const u8, &mut bytes)
+                .then_some(bytes)
+        };
+        let null_view_bytes = read_desc(0);
+        let null_twin_bytes = (heap.raw != 0).then(|| read_desc(heap.raw)).flatten();
+        let (_, _, stride_data) = heap.strides.as_ref().expect("mapped view metadata");
+
+        heap.release(heap.id(), first, len, true);
+        for &slot in &probed {
+            assert!(heap.kept_in(slot).is_none());
+            // SAFETY: slot < SLOT_STRIDES_COUNT inside mapped stride buffer.
+            let stride = unsafe { (*stride_data as *const u32).add(slot as usize).read_volatile() };
+            assert_eq!(stride, 0);
+            if let Some(null_b) = &null_view_bytes {
+                assert_eq!(read_desc(slot).as_ref(), Some(null_b));
+            }
+            if heap.raw != 0 {
+                assert!(!heap.twins[slot as usize].load(Relaxed));
+                if let Some(null_t) = &null_twin_bytes {
+                    assert_eq!(read_desc(heap.raw + slot).as_ref(), Some(null_t));
+                }
+            }
+        }
     }
 
     #[test]

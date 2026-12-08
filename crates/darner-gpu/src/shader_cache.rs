@@ -313,6 +313,11 @@ fn build() -> [u8; 32] {
             if darner_shader::emit::hw_rt_cap() {
                 bytes.extend_from_slice(b"DARNER_HW_RT_CAP=1\0");
             }
+            // `DARNER_HW_RT_RAY_GUARD=1`: lifted queries trace only rays DXR
+            // defines. Only when on, as above.
+            if darner_shader::emit::hw_rt_ray_guard() {
+                bytes.extend_from_slice(b"DARNER_HW_RT_RAY_GUARD=1\0");
+            }
         }
         bytes
     });
@@ -1455,6 +1460,8 @@ mod tests {
             "DARNER_HW_RT_LIFT",
             // Keyed only when 1 and hardware ray tracing is on (the pass cap).
             "DARNER_HW_RT_CAP",
+            // Keyed only when 1 and hardware ray tracing is on (the ray guard).
+            "DARNER_HW_RT_RAY_GUARD",
             // In `host_settings` (triangles only, with DARNER_HW_RT=1).
             "DARNER_HW_RT_HOST",
             // Keyed only when on (`sample_grad`: exactly 1), as DARNER_SAMPLED_MARKS.
@@ -1596,6 +1603,25 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
         assert_ne!(rt, capped);
         assert_eq!(rt, key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_CAP", "0")]));
         assert_eq!(key_with(ME, &clear, &[]), key_with(ME, &clear, &[("DARNER_HW_RT_CAP", "1")]));
+    }
+
+    /// `DARNER_HW_RT_RAY_GUARD=1` changes the lifted queries: keyed with
+    /// hardware ray tracing on, only when 1, and apart from the pass cap.
+    #[test]
+    fn the_ray_guard_changes_the_shader_cache_key_with_hardware_ray_tracing() {
+        const ME: &str = "the_ray_guard_changes_the_shader_cache_key_with_hardware_ray_tracing";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["DARNER_HW_RT", "DARNER_HW_RT_CAP", "DARNER_HW_RT_LIFT", "DARNER_HW_RT_RAY_GUARD"];
+        let rt = key_with(ME, &clear, &[("DARNER_HW_RT", "1")]);
+        let guarded = key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_RAY_GUARD", "1")]);
+        let capped = key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_CAP", "1")]);
+        assert_ne!(rt, guarded);
+        assert_ne!(guarded, capped);
+        assert_eq!(rt, key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_RAY_GUARD", "0")]));
+        assert_eq!(key_with(ME, &clear, &[]), key_with(ME, &clear, &[("DARNER_HW_RT_RAY_GUARD", "1")]));
     }
 
     /// `DARNER_SAMPLE_GRAD=1` (compute samples with the lanes' gradients,

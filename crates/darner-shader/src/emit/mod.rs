@@ -437,6 +437,20 @@ pub fn hw_rt_cap() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
 }
 
+/// `DARNER_HW_RT_RAY_GUARD=1` (off unless 1): with [`hw_rt`], a lifted query
+/// traces only a ray DXR defines. The title's origin, direction and t min go
+/// to `TraceRayInline` as its walk had them, and DXR leaves a ray undefined
+/// when one of them is not finite, t min is negative or t max is below t min
+/// (NaN included). With the switch, t min is raised to 0 and a lane whose ray
+/// is still not defined skips the trace and `Proceed`, keeping the values the
+/// program had before the loop, a miss: its committed t is t max (`ray_valid`
+/// in `emit/rayquery.rs`). From larpcity PRs #1482 and #3586. Part of the
+/// translation: the shader cache keys on it when on.
+pub fn hw_rt_ray_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_RAY_GUARD").is_some_and(|v| v == "1"))
+}
+
 /// `DARNER_HW_RT_FORM` (`auto`, the default; `folded`: as before): with
 /// [`hw_rt`], a console wave64 compute program that the ladder folds for a
 /// 32-lane host ([`crate::fold`]) and one of whose structure walks the

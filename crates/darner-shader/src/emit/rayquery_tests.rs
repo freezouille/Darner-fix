@@ -265,9 +265,15 @@ fn ray_query_program_with(cap: Option<(u32, u32)>) -> HostShader {
     s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at0, undef, status, t, u, front, mask4, align]);
     s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at16, undef, instance, row, count, flag, mask4, align]);
     s.m.terminate(done, Term::Ret);
+    ray_query_host_shader(s.finish())
+}
+
+/// A compute program of `dxil` with the ray query test programs' bindings:
+/// the structure as root SRV t230, the root UAV `u0`.
+fn ray_query_host_shader(dxil: Vec<u8>) -> HostShader {
     HostShader {
         stage: HwStage::Cs,
-        dxil: s.finish(),
+        dxil,
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -337,6 +343,101 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
     }
     for cs in &programs {
         host.compute_pipeline(cs).expect("a compute pipeline with the structure as root SRV t230");
+    }
+}
+
+/// A program that runs [`rayquery::ray_valid`] (`DARNER_HW_RT_RAY_GUARD=1`) on
+/// the ray in dwords 0-7 of the root UAV `u0` (t min, t max, origin,
+/// direction) and stores at dword 8 whether the ray is valid (1 or 0), at
+/// dword 9 the raised t min.
+fn ray_valid_program() -> HostShader {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let entry = s.entry;
+    let io = s.root_uav_handle(0);
+    let (i32t, res, void) = (s.t.i32, s.t.res_ret, s.t.void);
+    let (undef, mask4, align) = (s.m.undef(i32t), s.m.i8(15), s.m.i32(4));
+    let mut w = Vec::new();
+    for at in [0, 16] {
+        let at = s.m.i32(at);
+        let r = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[io, at, undef, mask4, align]);
+        w.extend((0..4).map(|k| s.m.extract(entry, r, k)));
+    }
+    let (ok, raised) = rayquery::ray_valid(&mut s, entry, w[0], w[1], [w[2], w[3], w[4]], [w[5], w[6], w[7]]);
+    let ok = s.m.cast(entry, Cast::ZExt, ok, i32t);
+    let raised = s.m.cast(entry, Cast::Bitcast, raised, i32t);
+    let (mask2, at32) = (s.m.i8(3), s.m.i32(32));
+    s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[io, at32, undef, ok, raised, undef, undef, mask2, align]);
+    s.m.terminate(entry, Term::Ret);
+    HostShader {
+        stage: HwStage::Cs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: vec![0],
+        root_indexed_views: Vec::new(),
+        ray_queries: super::RayQueries::default(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
+    }
+}
+
+/// `DARNER_HW_RT_RAY_GUARD=1`: a ray DXR leaves undefined (a NaN or infinite
+/// origin or direction component, a NaN t min or t max, t min past t max, an
+/// infinite t min) is refused; a negative t min, `-inf` included, is raised
+/// to 0 and the ray kept; an infinite t max is kept. Validated by `dxil.dll`
+/// and run on WARP.
+#[test]
+fn the_ray_guard_refuses_the_rays_dxr_leaves_undefined() {
+    use super::host::{Dispatch, Host, Root};
+    let mut cs = ray_valid_program();
+    let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) else {
+        eprintln!("no dxil.dll: not validated, not run");
+        return;
+    };
+    v.validate(&mut cs.dxil).expect("dxil.dll accepts the ray guard");
+    if super::host::on_wine() {
+        eprintln!("skipping: Wine has no WARP adapter");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP");
+    let (root, pso) = host.compute_pipeline(&cs).expect("a compute pipeline");
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let (o, d) = ([0.25, 0.25, -2.0], [0.0, 0.0, 1.0]);
+    // (t min, t max, origin, direction) -> the raised t min if valid
+    let cases: &[(f32, f32, [f32; 3], [f32; 3], Option<f32>)] = &[
+        (0.001, 100.0, o, d, Some(0.001)),
+        (2.0, 2.0, o, d, Some(2.0)),
+        (-1.0, 100.0, o, d, Some(0.0)),
+        (-inf, 100.0, o, d, Some(0.0)),
+        (0.001, inf, o, d, Some(0.001)),
+        (nan, 100.0, o, d, None),
+        (0.001, nan, o, d, None),
+        (0.001, -inf, o, d, None),
+        (0.001, -1.0, o, d, None),
+        // (Past t max once raised: refused.)
+        (-1.0, -0.5, o, d, None),
+        (5.0, 1.0, o, d, None),
+        (inf, inf, o, d, None),
+        (0.001, 100.0, [nan, 0.25, -2.0], d, None),
+        (0.001, 100.0, [0.25, inf, -2.0], d, None),
+        (0.001, 100.0, o, [0.0, 0.0, -inf], None),
+        (0.001, 100.0, o, [0.0, nan, 1.0], None),
+    ];
+    for &(tmin, tmax, origin, dir, want) in cases {
+        let mut io: Vec<u32> = [tmin, tmax].into_iter().chain(origin).chain(dir).map(f32::to_bits).collect();
+        io.extend([u32::MAX; 4]);
+        let roots = vec![(0, Root::Constants(vec![0])), (1, Root::Uav(io))];
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots, views: &[], samplers: &[], groups: [1, 1, 1] })
+            .expect("dispatched");
+        let got = (out[0][8] == 1).then_some(f32::from_bits(out[0][9]));
+        assert!(out[0][8] <= 1, "the flag is 0 or 1: {:#x}", out[0][8]);
+        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "t {tmin}..{tmax}, origin {origin:?}, direction {dir:?}");
     }
 }
 

@@ -7582,7 +7582,7 @@ impl<'a> Lower<'a> {
         }
         let tmax_i32 = self.i32_of(q.tmax_val).map_err(fail)?;
         let tmax = self.as_float(tmax_i32);
-        let tmin = match q.tmin {
+        let mut tmin = match q.tmin {
             TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
             TMin::Value(v) => {
                 let tv = self.i32_of(v).map_err(fail)?;
@@ -7590,6 +7590,15 @@ impl<'a> Lower<'a> {
             }
         };
         let entry_blk = self.cur;
+        // `DARNER_HW_RT_RAY_GUARD=1`: t min raised to 0, and a lane whose ray
+        // DXR leaves undefined skips the trace below, as a miss ([`ray_valid`]).
+        let ray_ok = if super::super::hw_rt_ray_guard() {
+            let (ok, raised) = ray_valid(&mut self.s, entry_blk, tmin, tmax, origin, dir);
+            tmin = raised;
+            Some(ok)
+        } else {
+            None
+        };
         let instance_mask = match q.instance_mask {
             InstanceMask::Const(m) => self.s.m.i32(u32::from(m)),
             InstanceMask::Value(v) => {
@@ -7655,13 +7664,16 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let guard = match (active, structure) {
-            (Some(a), Some(s)) => {
-                let no = self.s.m.bool(false);
-                Some(self.s.m.select(entry_blk, a, s, no))
+        let both = |l: &mut Self, a: Option<V>, b: Option<V>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let no = l.s.m.bool(false);
+                Some(l.s.m.select(entry_blk, a, b, no))
             }
-            (a, s) => a.or(s),
+            (a, b) => a.or(b),
         };
+        let guard = both(self, active, structure);
+        // (A ray DXR leaves undefined skips them too, `DARNER_HW_RT_RAY_GUARD=1`.)
+        let guard = both(self, guard, ray_ok);
         let active_guard = if let Some(active_cond) = guard {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
@@ -8531,6 +8543,31 @@ pub(in crate::emit) fn pass_flag(s: &mut Shader, block: usize, count: V, test: P
     let holds = s.m.cmp(block, if test.less { pred::IULT } else { pred::IUGT }, a, b);
     let (all, none) = (s.m.i32(u32::MAX), s.m.i32(0));
     s.m.select(block, holds, all, none)
+}
+
+/// `DARNER_HW_RT_RAY_GUARD=1`: whether the ray of `tmin`, `tmax`, `origin` and
+/// `dir` (floats, in block `c`) is one DXR defines once t min is raised to 0,
+/// and that t min. Defined: t min not NaN, the raised t min, the origin and the
+/// direction finite, and `max(t min, 0) <= t max`, an ordered compare, so t
+/// max may be +inf but not NaN or -inf (larpcity PRs #1482 and #3586; a t min
+/// of -inf is raised to 0 here, where larp refuses it).
+pub(in crate::emit) fn ray_valid(s: &mut Shader, c: usize, tmin: V, tmax: V, origin: [V; 3], dir: [V; 3]) -> (V, V) {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let (magnitude, inf) = (s.m.i32(0x7FFF_FFFF), s.m.i32(0x7F80_0000));
+    let zero = s.m.f32(0.0f32.to_bits());
+    // `FMax` (DXIL op 35) is maxnum: a NaN t min gives 0 here, so it is
+    // refused on its own.
+    let raised = s.op(c, "binary.f32", Attr::ReadNone, f32t, 35, &[tmin, zero]);
+    let in_order = s.m.cmp(c, pred::OLE, raised, tmax);
+    let tmin_number = s.m.cmp(c, pred::ORD, tmin, tmin);
+    let mut ok = s.m.bin(c, Bin::And, in_order, tmin_number);
+    for f in [raised].into_iter().chain(origin).chain(dir) {
+        let bits = s.m.cast(c, Cast::Bitcast, f, i32t);
+        let bits = s.m.bin(c, Bin::And, bits, magnitude);
+        let finite = s.m.cmp(c, pred::IULT, bits, inf);
+        ok = s.m.bin(c, Bin::And, ok, finite);
+    }
+    (ok, raised)
 }
 
 /// `DARNER_HW_RT_POSITIONS=1`: vertex `role` (0 to 2) of a hit triangle as

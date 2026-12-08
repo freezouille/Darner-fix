@@ -2518,6 +2518,12 @@ fn create() -> anyhow::Result<Host> {
             let forced = std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1");
             darner_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`darner_shader::emit::USER_ZERO`); part of `host_settings`, so of the cache's key.
+        // Upstream PR #861 turns it on for every NVIDIA card; here only with
+        // `DARNER_USER_ZERO=1` (an add and a host dword in every graphics program's
+        // user-data reads, not measured on this card yet).
+        darner_shader::emit::set_host_nvidia(crate::indirect::nvidia(&device) && crate::asked_for!("DARNER_USER_ZERO"));
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

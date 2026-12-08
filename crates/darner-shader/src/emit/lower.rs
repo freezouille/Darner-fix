@@ -542,6 +542,10 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded ([`Self::user_at`]).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -1299,8 +1303,9 @@ pub fn sampled_marks_on() -> bool {
 /// ([`super::hw_rt_triangles_only`], from `DARNER_HW_RT` and `DARNER_HW_RT_HOST`), and the
 /// AMD lowering switches as this host takes them ([`super::loop_exit`] bit 0,
 /// [`super::join_edges`] bit 1: their default follows the host's vendor, which the switches'
-/// names in the key do not see).
-pub fn host_settings() -> [u32; 7] {
+/// names in the key do not see), and whether user-data rows add the host's zero
+/// ([`host_nvidia`], `super::shader::USER_ZERO`).
+pub fn host_settings() -> [u32; 8] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -1309,7 +1314,45 @@ pub fn host_settings() -> [u32; 7] {
         u32::from(super::shader::table_buffers()),
         u32::from(super::hw_rt_triangles_only()),
         u32::from(super::loop_exit()) | u32::from(super::join_edges()) << 1,
+        u32::from(host_nvidia()),
     ]
+}
+
+/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether user-data rows add the host's zero
+    /// ([`user_zero_wanted`]), whatever the host and the stage.
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host GPU is NVIDIA's: its graphics stages add the host's
+/// zero to their user-data rows (`super::shader::USER_ZERO` says why).
+pub fn set_host_nvidia(nvidia: bool) {
+    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
+/// GPUs read their rows as before.
+fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_USER_ZERO.get() {
+        return wanted;
+    }
+    user_zero_for(host_nvidia(), stage)
+}
+
+/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+pub(super) fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+    nvidia && stage != HwStage::Cs
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2144,6 +2187,8 @@ impl<'a> Lower<'a> {
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            user_zero: None,
+            user_zero_loading: false,
             user_reads: BTreeMap::new(),
             samplers: Vec::new(),
             descriptors: x
@@ -3714,6 +3759,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",

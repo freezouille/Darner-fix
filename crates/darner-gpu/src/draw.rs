@@ -3744,6 +3744,10 @@ impl State {
         if kind == darner_shader::emit::USER_PIXEL_MASK {
             return self.pixel_mask().unwrap_or(0xf);
         }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == darner_shader::emit::USER_ZERO {
+            return 0;
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == darner_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;

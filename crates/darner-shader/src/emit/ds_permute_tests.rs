@@ -407,6 +407,7 @@ fn run_permute_cases(wave64: bool, offset: u16, cases: &[PermuteCase<'_>]) {
                     RootType::Constants if u.index == 0 => *mask as u32,
                     RootType::Constants => (*mask >> 32) as u32,
                     RootType::Table => 0,
+                    RootType::Other(crate::emit::USER_ZERO) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }

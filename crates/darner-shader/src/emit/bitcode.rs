@@ -578,6 +578,8 @@ impl Module {
     }
 
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
+    /// User-data dwords past `user` read 0: the host's own dwords after the layout's, such as
+    /// the zero every user-data row adds (`shader.rs` `USER_ZERO`).
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {
         if let Some(n) = self.int_value(v) {
@@ -604,8 +606,8 @@ impl Module {
                 if self.funcs[*f as usize].name != "dx.op.cbufferLoadLegacy.i32" {
                     return None;
                 }
-                let row = self.int_value(args[2])? as usize;
-                user.get(4 * row + *dword as usize).copied()
+                let row = eval(args[2])? as usize;
+                Some(user.get(4 * row + *dword as usize).copied().unwrap_or(0))
             }
             Op::Call(f, args)
                 if self.funcs[*f as usize].name == "dx.op.binary.i32"

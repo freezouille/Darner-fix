@@ -287,6 +287,7 @@ fn run_buffer_cases_on(
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => inputs[u.dword as usize],
                     (RootType::Table, 1) => 0,
+                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -2519,6 +2520,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => inputs[u.dword as usize],
                     (RootType::Table, 1) => 0,
+                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -2828,6 +2830,45 @@ fn cbv_writes_report_the_instruction_offset() {
             build_table_typed_cs(&body, used),
             Err(crate::ShaderError::Unsupported { offset: 12, what: "a write through a constant buffer view" })
         ), "opcode {op:#x}");
+    }
+}
+
+/// Every user-data read adds the host's zero dword to its row
+/// (`USER_ZERO`): the program reads several user-data dwords (four root
+/// constants and a table) and asks for the zero once.
+#[test]
+fn user_data_rows_add_the_host_zero() {
+    // When wanted, every user-data read adds the host's zero dword to its row (`USER_ZERO`): the
+    // program reads several user-data dwords and asks for the zero once.
+    let zero = RootType::Other(super::USER_ZERO);
+    super::lower::TEST_USER_ZERO.set(Some(true));
+    let shader = build_valu_cs(&[]);
+    super::lower::TEST_USER_ZERO.set(Some(false));
+    let without = build_valu_cs(&[]);
+    super::lower::TEST_USER_ZERO.set(None);
+    let zeros = shader.user_data.iter().filter(|u| u.root == zero).count();
+    assert_eq!(zeros, 1, "{:?}", shader.user_data);
+    let others = shader.user_data.iter().filter(|u| u.root != zero).count();
+    assert!(others >= 2, "{:?}", shader.user_data);
+    // Otherwise the translation is the one without it: no zero dword, the same DXIL as the
+    // host's own choice for a compute program (never wanted).
+    assert!(without.user_data.iter().all(|u| u.root != zero), "{:?}", without.user_data);
+    assert_eq!(without.dxil, build_valu_cs(&[]).dxil);
+}
+
+#[test]
+fn user_zero_is_for_nvidia_graphics_stages_only() {
+    use crate::native::HwStage;
+    for (nvidia, stage, wanted) in [
+        (true, HwStage::Ps, true),
+        (true, HwStage::Ms, true),
+        (true, HwStage::Vs, true),
+        (true, HwStage::Cs, false),
+        (false, HwStage::Ps, false),
+        (false, HwStage::Ms, false),
+        (false, HwStage::Cs, false),
+    ] {
+        assert_eq!(super::lower::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
     }
 }
 
@@ -3879,6 +3920,7 @@ fn run_cube_cases(
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => inputs[u.dword as usize],
                     (RootType::Table, 1 | 2) => 0,
+                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }

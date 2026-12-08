@@ -143,6 +143,22 @@ fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
 /// Extract symbol and named-struct strings from a DXIL bitcode stream
 /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
 fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    dxil_records(dxil, |blk, code, ops| {
+        if blk == Some(14) && code == 1 && ops.len() > 1 {
+            // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+            names.push(ops[1..].iter().map(|&c| c as u8 as char).collect());
+        } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+            // TYPE_BLOCK STRUCT_NAME: [chars...]
+            names.push(ops.iter().map(|&c| c as u8 as char).collect());
+        }
+    });
+    names
+}
+
+/// Every unabbreviated record of a DXIL bitcode stream produced by
+/// `emit::bitcode::Module`, as `f(block id, code, operands)`.
+fn dxil_records(dxil: &[u8], mut f: impl FnMut(Option<u64>, u64, &[u64])) {
     // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
     let start = dxil.windows(4).position(|w| w == b"BC\xc0\xde").expect("BC magic in DXIL");
     let bc = &dxil[start + 4..];
@@ -183,7 +199,6 @@ fn dxil_names(dxil: &[u8]) -> Vec<String> {
     }
     let mut b = Bits { data: bc, pos: 0 };
     let mut stack: Vec<(u64, usize)> = Vec::new();
-    let mut names = Vec::new();
     while b.pos + 2 <= bc.len() * 8 {
         let width = stack.last().map_or(2, |s| s.1);
         let abbrev = b.read(width);
@@ -208,21 +223,11 @@ fn dxil_names(dxil: &[u8]) -> Vec<String> {
                 for _ in 0..n {
                     ops.push(b.vbr(6));
                 }
-                let blk = stack.last().map(|s| s.0);
-                if blk == Some(14) && code == 1 && ops.len() > 1 {
-                    // VALUE_SYMTAB_BLOCK: [val_id, chars...]
-                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                    names.push(s);
-                } else if blk == Some(17) && code == 19 && !ops.is_empty() {
-                    // TYPE_BLOCK STRUCT_NAME: [chars...]
-                    let s: String = ops.iter().map(|&c| c as u8 as char).collect();
-                    names.push(s);
-                }
+                f(stack.last().map(|s| s.0), code, &ops);
             }
             _ => break,
         }
     }
-    names
 }
 
 #[test]
@@ -343,3 +348,65 @@ fn float_bfi_and_or_sign_ops_stay_texture_load_f32() {
     assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
     assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
 }
+
+/// Binary operations in the emitted function (FUNCTION_BLOCK `INST_BINOP`
+/// records): the reciprocal correction (`lower/rcp.rs`,
+/// `DARNER_RCP_ROUNDED=1`) adds 21 (its compares, casts and selects are other
+/// records).
+fn binops(dxil: &[u8]) -> usize {
+    let mut n = 0;
+    dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
+    n
+}
+
+/// `DARNER_RCP_ROUNDED=1` (larp PR #3251): a `v_rcp_f32` is corrected where a
+/// rounding reads it after at most one multiply or add (moves and selects
+/// count none), not where nothing rounds it, not two multiplies away, not a
+/// `v_rcp_iflag_f32`; off, nothing is.
+#[test]
+fn a_reciprocal_is_corrected_only_where_a_rounding_reads_it_soon() {
+    const V: u16 = 256;
+    let rcp = |op| vop1(op, 6, V + 1); // v6 = rcp(v1)
+    let mul = vop2(0x08, 6, 2, V + 6); // v6 = v6 * v2
+    let ceil = vop1(0x22, 0, V + 6); // v0 = ceil(v6)
+    let mov = vop1(0x01, 0, V + 6); // v0 = v6
+    let off = binops(&emit_image_load_cs(&[rcp(0x2A), mul, ceil]));
+    lower::rcp::TEST_ON.set(true);
+    let mut corrected = emit_image_load_cs(&[rcp(0x2A), mul, ceil]);
+    let ceiled = binops(&corrected);
+    let plain = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mov]));
+    let far = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mul, ceil]));
+    let iflag = binops(&emit_image_load_cs(&[rcp(0x2B), mul, ceil]));
+    // v6 = v6 * v2 + 0.5 (the literal follows the instruction)
+    let mk = vop2(0x21, 6, 2, V + 6);
+    let madak = binops(&emit_image_load_cs(&[rcp(0x2A), mk, 0x3F00_0000, ceil]));
+    let madak_plain = binops(&emit_image_load_cs(&[rcp(0x2A), mk, 0x3F00_0000, mov]));
+    // vcc = v1 > v2; v6 = vcc ? v7 : v6 around the multiply: the shape at the
+    // bug site
+    let cmp = 0x7C00_0000 | 0x04 << 17 | 2 << 9 | u32::from(V + 1);
+    let sel = vop2(0x01, 6, 7, V + 6);
+    let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
+    let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
+    lower::rcp::TEST_ON.set(false);
+    // The correction's own binary operations: the estimate and the check.
+    const CORRECTION: usize = 21;
+    assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
+    assert_eq!(off, plain, "switch off: ceil(x * rcp(y)) is not corrected: {off} vs {plain}");
+    assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
+    assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
+    assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
+    assert_eq!(madak - madak_plain, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
+    validated(&mut corrected);
+}
+
+/// `dxil.dll` accepts `dxil` (where there is one: Windows).
+#[cfg(windows)]
+fn validated(dxil: &mut [u8]) {
+    match super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(dxil).expect("dxil.dll accepts the corrected reciprocal"),
+        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
+    }
+}
+
+#[cfg(not(windows))]
+fn validated(_: &mut [u8]) {}

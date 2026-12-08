@@ -34,7 +34,7 @@ thread_local! {
 
 impl<'a> Lower<'a> {
     /// The phis each value is an argument of.
-    fn phi_users(&self) -> &HashMap<Value, Vec<Value>> {
+    pub(super) fn phi_users(&self) -> &HashMap<Value, Vec<Value>> {
         self.phi_users.get_or_init(|| {
             let mut users: HashMap<Value, Vec<Value>> = HashMap::new();
             for phi in self.x.p.blocks.iter().flat_map(|b| &b.phis) {
@@ -129,7 +129,7 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
 /// ops to `regs` without implying either float or integer interpretation on its
 /// own. (Permlanes, the scalar bitwise ops, `v_xor3_b32`, `v_and_or_b32`,
 /// `v_bfi_b32` and the LDS swizzles: larp (larpcity), commit 8f45a5c.)
-fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
+pub(super) fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
     let name = u.name();
     match &u.fields {
         Fields::Valu(v) => {

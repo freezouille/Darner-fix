@@ -50,6 +50,7 @@ use cube_array::cube_arrays;
 mod trips;
 pub(super) mod int_image;
 pub(super) mod uint_view;
+pub(super) mod rcp;
 pub(crate) mod keep_old;
 pub(crate) mod lds_batch;
 
@@ -11032,9 +11033,23 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact either (D3D allows 2.5 ULP;
+                // NVIDIA's `1/x` is one ULP off for some x). With
+                // `DARNER_RCP_ROUNDED=1`, where a rounding to a whole number reads
+                // the reciprocal soon after ([`Self::rcp_quantized`]), that ULP can
+                // be a whole step (the title's `ceil(w * rcp(w / 2))`), so the
+                // quotient is corrected to the rounded reciprocal
+                // ([`Self::rcp_rounded`], `lower/rcp.rs`). `v_rcp_iflag_f32` is left
+                // as it is: its common use is the unsigned divide's estimate, which
+                // the divide corrects itself.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if name == "v_rcp_f32" && rcp::rcp_rounded_on() && self.rcp_quantized(inst) {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"

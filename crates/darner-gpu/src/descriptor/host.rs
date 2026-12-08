@@ -5053,7 +5053,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = make_in(self.sampler, &view, self.at(slot), None, None) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -5491,7 +5491,7 @@ impl HostHeap {
         }
         let kept = if read && matches!(class, Class::Texture | Class::Target) {
             let began = std::time::Instant::now();
-            let kept = make_twinned(view, self.at(index), self.twin(index), None);
+            let kept = make_in(self.sampler, view, self.at(index), self.twin(index), None);
             noneutral::COUNTS.upload_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             kept
         } else {
@@ -5694,7 +5694,7 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            if let Some(kept) = make_in(self.sampler, &view, self.at(index), None, None) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -5786,7 +5786,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            let kept = make(&view, self.at(f.index));
+            let kept = make_in(self.sampler, &view, self.at(f.index), None, None);
             if kept.is_none() {
                 crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
                 if requeue {
@@ -6890,7 +6890,7 @@ impl HostHeap {
     /// neutral texture: [`HostHeap::table_slot_unmade`]).
     pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
         let mut bias = 0;
-        let kept = make_twinned(view, self.at(index), self.twin(index), Some(&mut bias));
+        let kept = make_in(self.sampler, view, self.at(index), self.twin(index), Some(&mut bias));
         let made = kept.is_some();
         let stand_in = if kept.is_none() {
             if is_texture_view(view) && noneutral::zero_for(noneutral::class(view)) {
@@ -7226,7 +7226,7 @@ impl HostHeap {
                                 ptr: views_start + (at + 1) as usize * views_step,
                             });
                             let mut bias = 0;
-                            let Some(kept) = make_twinned(&made.view, slot_main, slot_twin, Some(&mut bias)) else {
+                            let Some(kept) = make_in(self.sampler, &made.view, slot_main, slot_twin, Some(&mut bias)) else {
                                 views.made.remove(&words);
                                 return None;
                             };
@@ -7256,7 +7256,7 @@ impl HostHeap {
             let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
             let twin = twin_slot.is_some() && twinned(&view);
             let mut bias = 0;
-            let kept = make_twinned(&view, views.slot(at), twin_slot, Some(&mut bias))?;
+            let kept = make_in(self.sampler, &view, views.slot(at), twin_slot, Some(&mut bias))?;
             let stride_word = view_stride_word(&view) | (bias << darner_shader::emit::VIEW_START_SHIFT);
             let texture = is_texture_view(&view);
             let buf_copy = if fast && !texture && matches!(view, View::Placed(..)) && placed_texture(&view).is_none() {
@@ -8028,7 +8028,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index), Some(&mut bias))
+                make_in(self.sampler, &view, self.at(index), self.twin(index), Some(&mut bias))
             };
             // A texture's view not made (yet): what it shows meanwhile
             // ([`noneutral`]; off: the neutral texture, as below).
@@ -9317,6 +9317,38 @@ fn note_highest_slot(index: u32, count: u32) {
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None, None)
+}
+
+/// Sampler records [`make_in`] found at a slot of a heap of views.
+static SAMPLERS_IN_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`make_twinned`] at a slot of a heap of samplers (`sampler`) or of views.
+/// The title's view heap lies in its frame allocator's memory, so a slot of
+/// it can hold a sampler's record left from an earlier use, and D3D12 allows
+/// `CreateSampler` only in a sampler heap (on an RX 9070 XT it faulted later
+/// in the driver: larp #3196, from ReVIctory c8e29fa). Such a record is
+/// counted, in the log at the first 16 and at each power of two.
+/// `DARNER_SAMPLER_VIEW_NULL=1`: the slot gets a null view instead, told made
+/// as the sampler was (a sampler is never read through a slot of views).
+fn make_in(
+    sampler: bool,
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    bias: Option<&mut u32>,
+) -> Option<Kept> {
+    if !sampler && matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        let seen = SAMPLERS_IN_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let nulled = crate::asked_for!("DARNER_SAMPLER_VIEW_NULL");
+        if seen <= 16 || seen.is_power_of_two() {
+            tracing::warn!(seen, nulled, "a sampler's record at a slot of a heap of views (larp #3196)");
+        }
+        if nulled {
+            null_view(at);
+            return Some(None);
+        }
+    }
+    make_twinned(view, at, twin, bias)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes

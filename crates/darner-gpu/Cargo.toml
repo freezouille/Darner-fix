@@ -28,7 +28,7 @@ cc = "1"
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["darner-shader/diagnostics"]
 # The A/B switches (`DARNER_AB`, crate::ab) without the rest of diagnostics.
 ab = []
 # The benchmark kit's remote block (`DARNER_REMOTE`, crate::remote): an outside

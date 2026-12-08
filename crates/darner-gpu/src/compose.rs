@@ -693,6 +693,13 @@ impl Composer {
     }
 }
 
+/// `DARNER_COMPOSE_SRGB_93=1`: [`view`] reads a `B8G8R8X8_UNORM_SRGB` plane
+/// through an sRGB view (upstream PR #833); off, as plain UNORM like every
+/// other sRGB plane. Tests see it on, as the upstream test expects.
+fn srgb_93() -> bool {
+    cfg!(test) || crate::asked_for!("DARNER_COMPOSE_SRGB_93")
+}
+
 /// Select a legal float-sampled view of a display plane, preserving a typed
 /// resource's format. Typeless resources use the corresponding display type.
 /// sRGB planes are read as plain UNORM: the bytes go to the screen as they
@@ -710,7 +717,12 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         23 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
         27 | 29 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
         90 | 91 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
-        92 | 93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
+        92 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
+        // Upstream PR #833 reads this sRGB plane through an sRGB view (decoded
+        // to linear), against the plain-UNORM rule above: only with
+        // `DARNER_COMPOSE_SRGB_93=1`, until a capture shows which is right.
+        93 if srgb_93() => Some(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
+        93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 31 | 67 | 87 | 88 => Some(d.Format),
         _ => None,
     }

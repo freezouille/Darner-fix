@@ -2083,6 +2083,86 @@ fn an_lds_subtraction_takes_the_data_off_and_runs_on_the_card() {
         });
     }
 }
+
+/// `ds_add_u32` and `ds_add_rtn_u32` given a negated operand (`0 - b`,
+/// `b * -1`, or `~b + 1`) lower to the compare-exchange loop so NVIDIA's D3D12
+/// compiler accepts the compute pipeline instead of failing with `E_OUTOFMEMORY`
+/// (`0x8007000E`), and produce `a - b` (wrapping) with `a` returned by `_rtn`.
+#[test]
+fn an_lds_addition_of_negated_data_runs_on_the_card() {
+    const DS_ADD_U32: u8 = 0x00;
+    const DS_ADD_RTN_U32: u8 = 0x20;
+    let cases = [
+        [10u32, 3, 0, 0],
+        [3, 10, 0, 0],
+        [0, 1, 0, 0],
+        [0x8000_0000, 0xFFFF_FFFF, 0, 0],
+    ];
+    let negations: [(&str, Vec<u32>); 3] = [
+        ("0 - b", vec![vop2(0x26, 2, 0x80, 2)]),
+        ("b * -1", vop3(0x169, 2, vgpr(2), 0xC1, 0).to_vec()),
+        (
+            "~b + 1",
+            vec![vop1(0x037, 2, vgpr(2)), vop2(0x25, 2, 0x81, 2)],
+        ),
+    ];
+    for (spelling, neg) in &negations {
+        for (op, name, returns_old) in [
+            (DS_ADD_U32, "ds_add_u32", false),
+            (DS_ADD_RTN_U32, "ds_add_rtn_u32", false),
+            (DS_ADD_RTN_U32, "ds_add_rtn_u32 (old value)", true),
+        ] {
+            let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+            body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+            body.extend_from_slice(neg); // v2 = -b
+            if returns_old {
+                body.extend(ds(op, 0, 5, 2)); // v0 = old; LDS[0] += -b
+            } else {
+                body.extend(ds(op, 3, 5, 2)); // LDS[0] += -b
+                body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+            }
+            let shader = build_cs(&body, 1, 512);
+            run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+                let want = if returns_old {
+                    inp[0]
+                } else {
+                    inp[0].wrapping_sub(inp[1])
+                };
+                assert_eq!(
+                    got, want,
+                    "{backend}: {name} ({spelling}) of {:#x} from {:#x} gave {got:#x}",
+                    inp[1], inp[0],
+                );
+            });
+        }
+    }
+
+    // Cross-block uniform branch join on the card: s2 == 0 selects `-b`,
+    // s2 != 0 selects `+b`, feeding `ds_add_rtn_u32` through an IR join phi.
+    let mut join_body = vec![
+        vop1(0x001, 5, 0x80), // v5 = 0
+    ];
+    join_body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+    join_body.push(0xBF06_8002); // s_cmp_eq_u32 s2, 0
+    join_body.push(0xBF84_0001); // s_cbranch_scc0 +1 (keep +b when s2 != 0)
+    join_body.push(vop2(0x26, 2, 0x80, 2)); // v2 = 0 - b
+    join_body.extend(ds(DS_ADD_RTN_U32, 3, 5, 2)); // LDS[0] += v2
+    join_body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+    let join_shader = build_cs(&join_body, 1, 512);
+    run_cases_on(
+        &join_shader,
+        &[[20u32, 7, 0, 0], [20, 7, 1, 0]],
+        &[("hardware", false)],
+        |backend, _, inp, got| {
+            let want = if inp[2] == 0 {
+                inp[0].wrapping_sub(inp[1])
+            } else {
+                inp[0].wrapping_add(inp[1])
+            };
+            assert_eq!(got, want, "{backend}: join-phi ds_add_rtn_u32 ({inp:?}) gave {got}");
+        },
+    );
+}
 /// A subtraction on a buffer (a UAV, not LDS) is an atomic addition of the
 /// negated data, as DXC writes `InterlockedAdd(x, -b)`, and unlike on LDS (see
 /// the test above) the card takes it: the program has a pipeline, and the

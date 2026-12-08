@@ -3,6 +3,12 @@
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
 use super::bitcode::{Attr, Md, Module, Ty, V};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INSPECT_FINISHED: std::cell::Cell<Option<fn(&Module)>> =
+        const { std::cell::Cell::new(None) };
+}
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -983,6 +989,11 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        self.m.lower_negated_lds_adds();
+        #[cfg(test)]
+        if let Some(inspect) = INSPECT_FINISHED.take() {
+            inspect(&self.m);
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views

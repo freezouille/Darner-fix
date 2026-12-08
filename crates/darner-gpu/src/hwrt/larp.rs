@@ -314,6 +314,19 @@ fn stale_counted() -> bool {
     *V.get_or_init(|| one("DARNER_HW_RT_INPLACE_STALE"))
 }
 
+/// `DARNER_HW_RT_INPLACE_PACKED_FULL=1` (larp #2282): a packed index
+/// buffer's end is taken from all its block records, not the first 4096
+/// ([`packed_indices`]). The header counts up to 131071 (17 bits); a record
+/// past the first 4096 can place indices further, and the host copy brought
+/// up to date for the card's decode pass then ends before them. Counted
+/// either way: buffers past 4096 records, and with it set those it made
+/// longer. Costs a read of the whole record list (up to 2 MiB) at each
+/// geometry of such a buffer.
+fn packed_full() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| one("DARNER_HW_RT_INPLACE_PACKED_FULL"))
+}
+
 /// The switches above that are not at their defaults, for the log; empty
 /// when none is.
 fn bisect_set() -> Vec<String> {
@@ -340,6 +353,9 @@ fn bisect_set() -> Vec<String> {
     }
     if stale_counted() {
         set.push("STALE=1".to_owned());
+    }
+    if packed_full() {
+        set.push("PACKED_FULL=1".to_owned());
     }
     set
 }
@@ -756,7 +772,15 @@ const C_STALE_ENDED: usize = 78;
 /// Build calls recorded with a top level after a bottom level, built with no
 /// barrier between them (but with `DARNER_HW_RT_INPLACE_BARRIERS=full`).
 const C_MIXED: usize = 79;
-const C_REFUSED: usize = 80;
+/// Packed index buffers read with more than 4096 block records, and those
+/// the full read made longer (`DARNER_HW_RT_INPLACE_PACKED_FULL=1`), a
+/// geometry at a time ([`packed_indices`]).
+const C_PACKED_BIG: usize = 80;
+const C_PACKED_LONGER: usize = 81;
+/// Geometries whose packed index buffer the full read made longer and whose
+/// host copy then could not be had (refused `NoCopy`, the build with it).
+const C_PACKED_REFUSED: usize = 82;
+const C_REFUSED: usize = 83;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 const C_COUNT: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 static C: [AtomicU64; C_COUNT] = [const { AtomicU64::new(0) }; C_COUNT];
@@ -2953,11 +2977,15 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = packed_indices(ib);
+            let (len, longer) = packed_indices(ib);
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
-            let gpu = copy_of(ib, len)?;
+            let gpu = copy_of(ib, len).inspect_err(|_| {
+                if longer {
+                    add(C_PACKED_REFUSED, 1);
+                }
+            })?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
@@ -2991,30 +3019,71 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
 /// block records after it, then a dword per triangle (the second header
 /// dword counts them), then 16-bit indices, which a block record places at up
 /// to 2 x 0x1FFFF bytes and a triangle's dword up to 254 bytes further. The
-/// end is taken from the block records (at most 4096 read); 0 if the header
-/// cannot be read. The bytes are read from the system copy of a piece's
-/// address. (CNF-Larp `larp-gpu/src/bvh.rs` `packed_indices`.)
-fn packed_indices(ib: u64) -> u64 {
+/// end is taken from the block records (the first 4096 read, or all of them
+/// with [`packed_full`]); 0 if the header cannot be read. The bytes are read
+/// from the system copy of a piece's address. (CNF-Larp `larp-gpu/src/bvh.rs`
+/// `packed_indices`; the full read is larp #2282.) With it, whether the full
+/// read made the end further than the first 4096 records put it.
+fn packed_indices(ib: u64) -> (u64, bool) {
     // A piece's address is not memory: its system copy is read (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
     let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
-        return 0;
+        return (0, false);
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if blocks > RECORD_WINDOW {
+        add(C_PACKED_BIG, 1);
+    }
+    let read = |at: u64, records: &mut [u8]| crate::host::read_into((ib + 12 + at) as *const u8, records);
+    let (furthest, longer) = match furthest_placement(blocks, packed_full(), read) {
+        Some((furthest, first)) => (furthest, furthest > first),
+        None => (0x1FFFF, false),
+    };
+    if longer {
+        add(C_PACKED_LONGER, 1);
+    }
+    (indices + 2 * furthest + 256 + 4, longer)
+}
+
+/// Block records [`furthest_placement`] reads at a time, and all it reads
+/// without [`packed_full`].
+const RECORD_WINDOW: u64 = 4096;
+
+/// The furthest index placement of a packed index buffer's `blocks` block
+/// records (16 bytes each; a record's dword 0 bit 14 << 16 | dword 1 bits
+/// 15:0), read by `read(offset from the first record, bytes)` in windows of
+/// [`RECORD_WINDOW`] records into one buffer: all of them with `full`, else
+/// the first window. With it the furthest of the first window alone, to count
+/// what the full read changed. `None` with no record or a first window that
+/// could not be read (the caller takes the format's maximum, as before); a
+/// later window that could not be read makes the furthest the format's
+/// maximum (0x1FFFF, as larp #2282 does where the records cannot be read).
+fn furthest_placement(blocks: u64, full: bool, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Option<(u64, u64)> {
+    let scan = if full { blocks } else { blocks.min(RECORD_WINDOW) };
+    if scan == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; (scan.min(RECORD_WINDOW) * 16) as usize];
+    let (mut furthest, mut first, mut done) = (0u64, 0u64, 0u64);
+    while done < scan {
+        let n = (scan - done).min(RECORD_WINDOW);
+        let records = &mut buffer[..(n * 16) as usize];
+        if !read(done * 16, records) {
+            return (done > 0).then_some((0x1FFFF, first));
+        }
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
             furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
         }
-    } else {
-        furthest = 0x1FFFF;
+        if done == 0 {
+            first = furthest;
+        }
+        done += n;
     }
-    indices + 2 * furthest + 256 + 4
+    Some((furthest, first))
 }
 
 /// Puts the jobs' transforms in `l`'s upload memory, 48 bytes each (on 16
@@ -3105,7 +3174,7 @@ fn cpu_decode(l: &HostList, jobs: &mut [Job]) {
 /// [`DECODE`] writes them, so the count the prebuild was told stands): the
 /// offset in `stage`; `None` where it cannot be read.
 fn cpu_indices(ib: u64, triangles: u32, vertices: u32, swap: bool, stage: &mut Vec<u8>) -> Option<u64> {
-    let len = packed_indices(ib);
+    let (len, _) = packed_indices(ib);
     if len == 0 || triangles == 0 {
         return None;
     }
@@ -4536,7 +4605,8 @@ pub(crate) fn report_line() {
          copies made clones {} (refused larger {}), compacted sizes told whole {}; updates made full builds {} (refused {}, \
          our scratch {}); decoded on the CPU: packed index buffers {}, quantised position buffers {}, failed (card then) \
          {}; global barriers before traces {}; build calls with a top level after a bottom level {}; top levels traced \
-         after a bottom level they name changed {} (bottom levels so {}, named ones ended {}{})",
+         after a bottom level they name changed {} (bottom levels so {}, named ones ended {}{}); packed index buffers \
+         past 4096 block records {} (made longer by the full read {}, their copy then refused {})",
         if set.is_empty() { "defaults".to_owned() } else { set.join(" ") },
         got(C_OVER_BESIDE),
         got(C_OVER_SKIPPED),
@@ -4555,6 +4625,9 @@ pub(crate) fn report_line() {
         got(C_STALE_NAMES),
         got(C_STALE_ENDED),
         if stale_counted() { "" } else { "; not counted: DARNER_HW_RT_INPLACE_STALE=1" },
+        got(C_PACKED_BIG),
+        got(C_PACKED_LONGER),
+        got(C_PACKED_REFUSED),
     );
     let refused: Vec<String> = Refusal::ALL
         .iter()
@@ -4848,5 +4921,81 @@ mod tests {
         ]);
         assert_eq!(stale(&names, |n| now.get(&n).copied()), (1, 1));
         assert_eq!(stale(&[], |_| None), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::{RECORD_WINDOW, furthest_placement};
+
+    /// `blocks` 16-byte block records, all placing at 0 but `at`, which
+    /// places at `y` (dword 1 bits 15:0).
+    fn records(blocks: u64, at: u64, y: u32) -> Vec<u8> {
+        let mut out = vec![0u8; (blocks * 16) as usize];
+        out[(at * 16 + 4) as usize..(at * 16 + 8) as usize].copy_from_slice(&y.to_le_bytes());
+        out
+    }
+
+    fn reader(all: &[u8]) -> impl FnMut(u64, &mut [u8]) -> bool + '_ {
+        move |at: u64, buffer: &mut [u8]| {
+            let at = at as usize;
+            buffer.copy_from_slice(&all[at..at + buffer.len()]);
+            true
+        }
+    }
+
+    /// larp #2282's case: 5000 records, the furthest in record 4500. The
+    /// first window misses it (the length before the fix, 120272 bytes with
+    /// 10000 triangles); the full read finds it (251342).
+    #[test]
+    fn the_full_read_finds_a_record_past_the_first_window() {
+        let all = records(5000, 4500, 0xFFFF);
+        assert_eq!(furthest_placement(5000, false, reader(&all)), Some((0, 0)));
+        assert_eq!(furthest_placement(5000, true, reader(&all)), Some((0xFFFF, 0)));
+        let len = |furthest: u64| 12 + 16 * 5000 + 4 * 10000 + 2 * furthest + 256 + 4;
+        assert_eq!((len(0), len(0xFFFF)), (120272, 251342));
+    }
+
+    /// Within the first window both reads agree, and bit 14 of dword 0 is the
+    /// placement's bit 16.
+    #[test]
+    fn within_the_first_window_both_reads_agree() {
+        let mut all = records(100, 30, 0x1234);
+        all[16 * 70..16 * 70 + 4].copy_from_slice(&(1u32 << 14).to_le_bytes());
+        for full in [false, true] {
+            assert_eq!(furthest_placement(100, full, reader(&all)), Some((0x1_0000, 0x1_0000)));
+        }
+    }
+
+    /// The windows are read in order, back to back, into one buffer; the last
+    /// record of the last window counts.
+    #[test]
+    fn windows_are_read_back_to_back() {
+        let blocks = 2 * RECORD_WINDOW + 1;
+        let all = records(blocks, blocks - 1, 7);
+        let mut asked = Vec::new();
+        let got = furthest_placement(blocks, true, |at, buffer: &mut [u8]| {
+            asked.push((at, buffer.len()));
+            buffer.copy_from_slice(&all[at as usize..at as usize + buffer.len()]);
+            true
+        });
+        assert_eq!(got, Some((7, 0)));
+        let w = (RECORD_WINDOW * 16) as usize;
+        assert_eq!(asked, vec![(0, w), (RECORD_WINDOW * 16, w), (2 * RECORD_WINDOW * 16, 16)]);
+    }
+
+    /// No record, or a first window that cannot be read: `None` (the caller
+    /// takes the format's maximum, as before). A later window that cannot be
+    /// read: the format's maximum, the first window's furthest beside it.
+    #[test]
+    fn a_failed_read_takes_the_format_maximum() {
+        assert_eq!(furthest_placement(0, true, |_, _: &mut [u8]| true), None);
+        assert_eq!(furthest_placement(5000, true, |_, _: &mut [u8]| false), None);
+        assert_eq!(furthest_placement(5000, false, |_, _: &mut [u8]| false), None);
+        let all = records(5000, 0, 1);
+        let mut reads = reader(&all);
+        let later_fails = |at: u64, buffer: &mut [u8]| at == 0 && reads(at, buffer);
+        assert_eq!(furthest_placement(5000, true, later_fails), Some((0x1FFFF, 1)));
+        assert_eq!(furthest_placement(5000, false, reader(&all)), Some((1, 1)));
     }
 }

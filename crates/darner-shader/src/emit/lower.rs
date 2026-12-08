@@ -1329,12 +1329,15 @@ thread_local! {
 }
 
 /// Tells the translator whether the host GPU is NVIDIA's: its graphics stages add the host's
-/// zero to their user-data rows (`super::shader::USER_ZERO` says why).
+/// zero to their user-data rows (`super::shader::USER_ZERO` says why). In this fork darner-gpu
+/// passes `nvidia && DARNER_USER_ZERO=1`, so read it as "user-data rows add the zero", not as
+/// the GPU's vendor.
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]; in this fork only with
+/// `DARNER_USER_ZERO=1`, not a vendor test).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }

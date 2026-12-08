@@ -695,9 +695,9 @@ impl Composer {
 
 /// `DARNER_COMPOSE_SRGB_93=1`: [`view`] reads a `B8G8R8X8_UNORM_SRGB` plane
 /// through an sRGB view (upstream PR #833); off, as plain UNORM like every
-/// other sRGB plane. Tests see it on, as the upstream test expects.
+/// other sRGB plane.
 fn srgb_93() -> bool {
-    cfg!(test) || crate::asked_for!("DARNER_COMPOSE_SRGB_93")
+    crate::asked_for!("DARNER_COMPOSE_SRGB_93")
 }
 
 /// Select a legal float-sampled view of a display plane, preserving a typed
@@ -705,6 +705,11 @@ fn srgb_93() -> bool {
 /// sRGB planes are read as plain UNORM: the bytes go to the screen as they
 /// are, as a one-plane present's copy does, not decoded to linear first.
 pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
+    view_with(d, srgb_93())
+}
+
+/// [`view`], with `srgb_93` for [`srgb_93`]'s answer.
+fn view_with(d: &D3D12_RESOURCE_DESC, srgb_93: bool) -> Option<DXGI_FORMAT> {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || d.DepthOrArraySize != 1
         || d.SampleDesc.Count != 1
@@ -721,7 +726,7 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         // Upstream PR #833 reads this sRGB plane through an sRGB view (decoded
         // to linear), against the plain-UNORM rule above: only with
         // `DARNER_COMPOSE_SRGB_93=1`, until a capture shows which is right.
-        93 if srgb_93() => Some(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
+        93 if srgb_93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
         93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 31 | 67 | 87 | 88 => Some(d.Format),
         _ => None,
@@ -1235,13 +1240,14 @@ mod tests {
 
     #[test]
     fn bgrx_plane_selects_a_typed_view() {
-        for (storage, expected) in [
-            (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-            ),
+        // (storage, srgb_93, expected): the sRGB plane is read as plain UNORM
+        // unless `DARNER_COMPOSE_SRGB_93` asks for upstream #833's sRGB view.
+        for (storage, srgb_93, expected) in [
+            (DXGI_FORMAT_B8G8R8X8_TYPELESS, false, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (DXGI_FORMAT_B8G8R8X8_UNORM, false, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, false, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (DXGI_FORMAT_B8G8R8X8_TYPELESS, true, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, true, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
         ] {
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1253,7 +1259,7 @@ mod tests {
                 Format: storage,
                 ..Default::default()
             };
-            assert_eq!(view(&desc), Some(expected));
+            assert_eq!(view_with(&desc, srgb_93), Some(expected), "{storage:?} srgb_93={srgb_93}");
         }
     }
 

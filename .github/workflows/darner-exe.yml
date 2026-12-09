@@ -54,15 +54,32 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
-          $exe = 'target/release/darner.exe'
-          $tag = "latest-$env:BRANCH"
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          [ordered]@{ sha = $env:SHA; branch = $env:BRANCH; sha256 = $hash; built = (Get-Date).ToUniversalTime().ToString('o') } |
-            ConvertTo-Json | Set-Content build.json -Encoding ascii
-          $msg = git log -1 --format=%s
-          $notes = "darner.exe built by GitHub Actions from branch $env:BRANCH, commit $env:SHA ($msg).`n`nSHA-256: $hash`n`n" +
-            "No need to download it by hand: Darner-Launcher.cmd installs it at its next start (SYSTEME, updates)."
-          if ($env:BRANCH -eq 'beta') { $notes += "`n`nBeta: the newest fixes, less tested. It can crash after 15 to 20 minutes." }
-          gh release delete $tag --yes --cleanup-tag 2>$null
-          $flags = if ($env:BRANCH -eq 'beta') { @('--prerelease') } else { @('--latest') }
-          gh release create $tag $exe build.json --target $env:SHA --title "darner.exe $env:BRANCH ($($env:SHA.Substring(0, 7)))" --notes $notes @flags
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Stop'
+          # gh's own words when it fails, so the run page (and the API, without signing in) says why.
+          function Invoke-Gh {
+            $out = & gh @args 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "gh $($args[0]) $($args[1]) failed (exit $LASTEXITCODE): $out" }
+            $out
+          }
+          try {
+            $exe = 'target/release/darner.exe'
+            if (-not (Test-Path -LiteralPath $exe)) { throw "$exe was not built" }
+            $tag = "latest-$env:BRANCH"
+            $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            [ordered]@{ sha = $env:SHA; branch = $env:BRANCH; sha256 = $hash; built = (Get-Date).ToUniversalTime().ToString('o') } |
+              ConvertTo-Json | Set-Content -LiteralPath build.json -Encoding ascii
+            $msg = (git log -1 --format=%s | Out-String).Trim()
+            $notes = "darner.exe built by GitHub Actions from branch $env:BRANCH, commit $env:SHA ($msg).`n`nSHA-256: $hash`n`n" +
+              "No need to download it by hand: Darner-Launcher.cmd installs it at its next start (SYSTEME, updates)."
+            if ($env:BRANCH -eq 'beta') { $notes += "`n`nBeta: the newest fixes, less tested. It can crash after 15 to 20 minutes." }
+            & gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { Invoke-Gh release delete $tag --yes --cleanup-tag | Out-Null }
+            $flags = if ($env:BRANCH -eq 'beta') { @('--prerelease') } else { @('--latest') }
+            Invoke-Gh release create $tag $exe build.json --target $env:SHA --title "darner.exe $env:BRANCH ($($env:SHA.Substring(0, 7)))" --notes $notes @flags
+          } catch {
+            $m = ([string]$_.Exception.Message) -replace '%', '%25' -replace "`r", '' -replace "`n", ' | '
+            Write-Output "::error title=Publish latest-$env:BRANCH::$m"
+            exit 1
+          }
+          exit 0

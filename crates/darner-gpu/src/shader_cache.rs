@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 70] = [
+const KEYED: [&str; 71] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -190,6 +190,8 @@ const KEYED: [&str; 70] = [
     "DARNER_HW_RT_FORM",
     // (a lifted query callback's first-lane reads the lane's own, `hw_rt_own_lane`; off unless 1)
     "DARNER_HW_RT_OWN_LANE",
+    // (a named-level point sample through a rounding console sampler nudged, `point_round`; off unless 1)
+    "DARNER_POINT_ROUND",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -1490,10 +1492,10 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
-        ];
-        let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
             // (the own-lane test's, from upstream 75577da4: where the title's programs are)
             "DARNER_PORTED_RT_SHADERS",
+        ];
+        let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
         let unkeyed: Vec<&str> = read
             .iter()

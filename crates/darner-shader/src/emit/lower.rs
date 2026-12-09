@@ -1220,6 +1220,13 @@ fn sample_grad_on() -> bool {
     super::sample_grad()
 }
 
+/// Whether the console's immediate sampler of words `w` (`SQ_IMG_SAMP_WORD0-3`) takes a point
+/// sample by rounding its scaled coordinate: point magnification and minification (word 2,
+/// bits 20-23) and its truncation bit (word 0, bit 27) clear (`DARNER_POINT_ROUND`, larp #4426).
+fn point_rounds(w: &[u32]) -> bool {
+    w.len() >= 4 && w[0] >> 27 & 1 == 0 && w[2] >> 20 & 0xF == 0
+}
+
 /// Whether immediate sampler words filter linearly in both directions
 /// (any mip filter) without anisotropy, comparison or min/max reduction,
 /// and clamp on all three axes: what [`filter_3d_on`] does by hand.
@@ -2268,6 +2275,7 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            cur_site: (0, 0),
             sections: HashMap::new(),
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
@@ -2275,7 +2283,6 @@ impl<'a> Lower<'a> {
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
-            cur_site: (0, 0),
             counters: HashMap::new(),
             latch_next: HashMap::new(),
             trips: HashMap::new(),
@@ -7509,6 +7516,7 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        self.cur_site = (b, i);
         // A lifted query's leftovers: a constant, or one of its getters.
         if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
             let k = self.s.m.i32(val);
@@ -7516,7 +7524,6 @@ impl<'a> Lower<'a> {
                 if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
                     self.vals.insert(w, Val::I32(k));
                 }
-        self.cur_site = (b, i);
             }
             return Ok(());
         }
@@ -14056,6 +14063,56 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bin(c, Bin::Shl, w, left);
                     let k26 = self.s.m.i32(26);
                     os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                }
+            }
+            // `DARNER_POINT_ROUND=1` (larp #4426, open on 2026-12-09): a point sampler of the
+            // console with its truncation bit clear (word 0, bit 27) rounds the scaled coordinate
+            // to its sub-texel grid before it takes the texel; the host's (D3D's) truncates. A
+            // coordinate on a texel's edge but for a float error then reads the texel after the
+            // edge there and the one before it here: on NVIDIA, u = n * (1 / w) reads texel n - 1
+            // for most n when w is no power of two. The title's shadow min/max mips read their
+            // 2x2 blocks so, at the blocks' corners (`CS_MinMaxGenerateMipMaps`): the host's levels
+            // 4 to 7 took blocks one texel up and left, and the sun shadow's tile classifier,
+            // reading them, called whole 16x16 tiles of lit ground shadowed. So, at a named level,
+            // the coordinates move up by half a 1/256 step of a texel of that level (D3D's least
+            // sub-texel precision): rounding to that grid, then truncating. Texel centres, and
+            // every coordinate further than that from an edge, read what they read before.
+            if op == 62
+                && super::point_round()
+                && !*unorm
+                && !matches!(kind, 5 | 9)
+                && sampler_choice.is_none()
+                && let Source::Constant(w) = ss
+                && point_rounds(w)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let z = self.s.m.i32(0);
+                // The level: the named one, whole, within the view's (a sampler without a mip
+                // filter, word 2 bits 26-27, reads level 0).
+                let mip = if name == "image_sample_l" && w[2] >> 26 & 3 != 0 {
+                    let d0 = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    let lod = addr_packed(self, coord_base, coords)?;
+                    let lod = to_float(self, lod);
+                    let zero = self.s.m.f32(0);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let levels = self.s.m.extract(c, d0, 3);
+                    let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    let lod = self.unary(26, lod); // round to nearest
+                    let lod = self.binary(36, lod, last); // minimum
+                    let lod = self.binary(35, lod, zero); // maximum
+                    self.s.m.cast(c, Cast::FpToUi, lod, i32t)
+                } else {
+                    z
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];

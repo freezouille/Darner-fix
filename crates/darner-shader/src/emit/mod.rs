@@ -462,6 +462,26 @@ pub fn hw_rt_own_lane() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_OWN_LANE").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`point_round`], for its thread only.
+    pub(crate) static TEST_POINT_ROUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_POINT_ROUND` (off unless `1`, larp #4426): a sample at a named level through a
+/// console point sampler whose truncation bit is clear moves its coordinates up by half a
+/// 1/256 step of a texel of that level, so the host's truncation reads the texel the console's
+/// rounding read (the sun shadow's min/max mips, `CS_MinMaxGenerateMipMaps`, built one texel
+/// off: 16x16 tiles of lit ground shadowed). Part of the translation: the shader cache keys on it.
+pub fn point_round() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_POINT_ROUND.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_POINT_ROUND").is_some_and(|v| v == "1"))
+}
+
 /// `DARNER_HW_RT_FORM` (`auto`, the default; `folded`: as before): with
 /// [`hw_rt`], a console wave64 compute program that the ladder folds for a
 /// 32-lane host ([`crate::fold`]) and one of whose structure walks the

@@ -1,4 +1,4 @@
-use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
+use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower, point_rounds};
 use super::super::bitcode::pred;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -1535,3 +1535,16 @@ const BEFORE_THE_PORT: [&str; 2] = [
     "da668285663a083993a4a0b11314800950e163b6c4e84ed47a046f97880ab8ed",
     "9c91c2bf4b6eb8352ec5e0e532299a0c61241536cf115b3c38f8eb52662be61c",
 ];
+
+/// `DARNER_POINT_ROUND` (larp #4426) nudges only point samplers that round: point magnification
+/// and minification (word 2, bits 20-23) and the truncation bit (word 0, bit 27) clear.
+#[test]
+fn point_rounds_takes_only_rounding_point_samplers() {
+    assert!(point_rounds(&[0, 0, 0, 0]));
+    // Mip filter bits (word 2, 26-27) do not matter: the level is read from the view.
+    assert!(point_rounds(&[0, 0, 1 << 26, 0]));
+    assert!(!point_rounds(&[1 << 27, 0, 0, 0]), "truncation bit set: the console truncates too");
+    assert!(!point_rounds(&[0, 0, 1 << 20, 0]), "bilinear magnification");
+    assert!(!point_rounds(&[0, 0, 1 << 22, 0]), "bilinear minification");
+    assert!(!point_rounds(&[0, 0, 0]), "too few words");
+}

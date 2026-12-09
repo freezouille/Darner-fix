@@ -1,0 +1,536 @@
+# Tests for scripts\launcher.ps1: which of NVIDIA's, AMD's and Microsoft's files each graphics card is offered,
+# against what darner.exe does with that card (apps\darner\src\play.rs: dlss_framegen_card, amd_fsr4_card).
+# Only the launcher's functions are loaded (no window, nothing read from this PC).
+#
+#   Invoke-Pester .\scripts\tests\launcher.Tests.ps1      (Pester 3.4, as Windows ships it, or later 3.x/4.x)
+#
+# ASCII only.
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$launcher = Join-Path (Split-Path -Parent $here) 'launcher.ps1'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$tokens, [ref]$errors)
+$wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile', 'Get-Profile', 'Get-CardKind', 'Get-Components', 'Get-MissingComponents',
+    'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
+    'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-Plan',
+    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
+    'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel'
+foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+function T([string]$key) { $key }
+$vhome = Join-Path ([IO.Path]::GetTempPath()) 'launcher-tests-home'
+$script:DarnerExe = 'C:\nowhere\darner.exe'
+$settingsFile = Join-Path $vhome 'darner-settings.txt'
+$inv = [Globalization.CultureInfo]::InvariantCulture
+$WorldDraws = 5000
+$script:RunCache = @{}
+$CommitComfortGB = 32
+$CommitTightGB = 26
+$ShaderKeySwitches = ($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$ShaderKeySwitches' }, $false) | Select-Object -First 1).Right.Extent.Text.Trim("'")
+
+function New-Pc([string]$name, [string]$vendor, [switch]$Windows10) {
+    [pscustomobject]@{ Gpu = @{ Name = $name; Vendor = $vendor }; Rtx = (Get-RtxGeneration $name); Rig = $null; Tier = 1; Height = 1080; Hags = $true
+        Windows10 = [bool]$Windows10; Agility = $null; DlssFiles = $false; DlssFg = $false; DlssPartial = $false
+        FsrFiles = $false; FsrUpscaler = $false; FsrPartial = $false; HwRt = ((Get-RtxGeneration $name) -ge 20) }
+}
+
+# What the window offers before JOUER on a PC with none of the files.
+function Get-Asked($pc) { (@(Get-MissingComponents $pc | ForEach-Object Id) | Sort-Object) -join ',' }
+
+Describe 'files offered for each graphics card' {
+    $script:State = @{ auto = $true; installSkip = @{} }
+    $cases = @(
+        @('NVIDIA GeForce RTX 4070 SUPER', 'NVIDIA', 'rtx_fg', 'dlss'),
+        @('NVIDIA GeForce RTX 5090 Laptop GPU', 'NVIDIA', 'rtx_fg', 'dlss'),
+        @('NVIDIA RTX 2000 Ada Generation', 'NVIDIA', 'rtx_fg', 'dlss'),
+        @('NVIDIA RTX PRO 6000 Blackwell Workstation Edition', 'NVIDIA', 'rtx_fg', 'dlss'),
+        @('NVIDIA GeForce RTX 3060', 'NVIDIA', 'rtx', 'dlss,fsr'),
+        @('NVIDIA GeForce RTX 2060 SUPER', 'NVIDIA', 'rtx', 'dlss,fsr'),
+        @('NVIDIA RTX A4500', 'NVIDIA', 'rtx', 'dlss,fsr'),
+        @('NVIDIA GeForce GTX 1660 SUPER', 'NVIDIA', 'nvidia', ''),
+        @('AMD Radeon RX 6600', 'AMD', 'amd_fsr4', 'fsr'),
+        @('AMD Radeon(TM) RX 6600 XT', 'AMD', 'amd_fsr4', 'fsr'),
+        @('AMD Radeon RX 7900 XTX', 'AMD', 'amd_fsr4', 'fsr'),
+        @('AMD Radeon RX 9070 XT', 'AMD', 'amd_fsr4', 'fsr'),
+        @('AMD Radeon(TM) 8060S Graphics', 'AMD', 'amd_fsr4', 'fsr'),
+        @('AMD Radeon 890M Graphics', 'AMD', 'amd_fsr4', 'fsr'),
+        @('AMD Radeon RX 5700 XT', 'AMD', 'amd', ''),
+        @('Radeon RX 580 Series', 'AMD', 'amd', ''),
+        @('AMD Radeon(TM) Graphics', 'AMD', 'amd', ''),
+        @('Intel(R) Arc(TM) A770 Graphics', 'Intel', 'intel', ''),
+        @('Intel(R) UHD Graphics 630', 'Intel', 'intel', ''),
+        @('Microsoft Basic Render Driver', 'other', 'other', '')
+    )
+    foreach ($c in $cases) {
+        It "$($c[0]): $($c[2]), asks for [$($c[3])]" {
+            $pc = New-Pc $c[0] $c[1]
+            Get-CardKind $pc | Should Be $c[2]
+            Get-Asked $pc | Should Be $c[3]
+        }
+    }
+
+    It "installs only the makers' own files (NVIDIA, AMD, Microsoft), never someone else's mod" {
+        (@(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10) | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1'
+    }
+
+    It 'needs the D3D12 runtime on Windows 10, whatever the card' {
+        Get-Asked (New-Pc 'Intel(R) Arc(TM) A770 Graphics' 'Intel' -Windows10) | Should Be 'd3d12'
+        Get-Asked (New-Pc 'NVIDIA GeForce RTX 4070' 'NVIDIA' -Windows10) | Should Be 'd3d12,dlss'
+    }
+
+    It 'asks for nothing once the files are there' {
+        $pc = New-Pc 'NVIDIA GeForce RTX 3060' 'NVIDIA'
+        $pc.DlssFiles = $true; $pc.DlssFg = $true; $pc.FsrFiles = $true; $pc.FsrUpscaler = $true
+        Get-Asked $pc | Should Be ''
+    }
+
+    It 'does not ask again after a No, until installed by hand' {
+        $script:State.installSkip = @{ fsr = $true }
+        try { Get-Asked (New-Pc 'AMD Radeon RX 6600' 'AMD') | Should Be '' }
+        finally { $script:State.installSkip = @{} }
+    }
+
+    It "asks for AMD's files on any card once FSR is picked by hand" {
+        $script:State = @{ auto = $false; installSkip = @{}; profile = @{ fgType = 'fsr4'; fg = 2 } }
+        try { Get-Asked (New-Pc 'NVIDIA GeForce GTX 1660 SUPER' 'NVIDIA') | Should Be 'fsr' }
+        finally { $script:State = @{ auto = $true; installSkip = @{} } }
+    }
+}
+Describe 'what adapts to the PC, the build and the player' {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('launcher-tests-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $vhome = Join-Path $tmp 'home'
+    New-Item -ItemType Directory -Force $vhome | Out-Null
+    $settingsFile = Join-Path $vhome 'darner-settings.txt'
+
+    It 'keeps the ray tracing chosen in F1 in auto-config, never turns it on by itself, and only where DXR 1.1 is' {
+        $script:State = @{ auto = $true; installSkip = @{} }
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        Remove-Item -LiteralPath $settingsFile -ErrorAction SilentlyContinue
+        (Get-AutoProfile $pc).rt | Should Be 'off'
+        Set-Content -LiteralPath $settingsFile -Value "DARNER_HW_RT=1"
+        (Get-AutoProfile $pc).rt | Should Be 'hardware'
+        $pc.Rig = @{ Set = @{ DARNER_MENU_RT = 'off' } }
+        (Get-AutoProfile $pc).rt | Should Be 'off'
+        $pc.Rig = $null
+        Set-Content -LiteralPath $settingsFile -Value "DARNER_MENU_RT=software"
+        (Get-AutoProfile $pc).rt | Should Be 'software'
+        Set-Content -LiteralPath $settingsFile -Value "DARNER_HW_RT=1"
+        (Get-AutoProfile (New-Pc 'NVIDIA GeForce GTX 1660 SUPER' 'NVIDIA')).rt | Should Be 'off'
+        Remove-Item -LiteralPath $settingsFile -ErrorAction SilentlyContinue
+    }
+
+    It 'turns off what a configuration saved on another PC asks and this one cannot run' {
+        $script:State = @{ auto = $false; installSkip = @{}; profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 4; fgType = 'auto'; fps = 30; rt = 'hardware' } }
+        $p = Get-Profile (New-Pc 'AMD Radeon RX 5700 XT' 'AMD')
+        $p.rt | Should Be 'off'
+        $p.dlss | Should Be 'off'
+        $p.fg | Should Be 0
+        $p.fps | Should Be 30
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'; $pc.DlssFiles = $true
+        $p = Get-Profile $pc
+        ($p.rt, $p.dlss, $p.fg) -join ',' | Should Be 'hardware,quality,2'
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'knows which switches a darner.exe has from its bytes' {
+        $exe = Join-Path $tmp 'darner.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ..DARNER_POOL_SMALLDARNER_HOST_FLOAT..x"))
+        $script:KnownCache = $null
+        $k = Get-KnownSwitches $exe @('DARNER_POOL_SMALL', 'DARNER_HOST_FLOAT', 'DARNER_SAMPLE_GRAD')
+        ($k['DARNER_POOL_SMALL'], $k['DARNER_HOST_FLOAT'], $k['DARNER_SAMPLE_GRAD']) -join ',' | Should Be 'True,True,False'
+        # A rebuild is read again.
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ..DARNER_SAMPLE_GRAD....x"))
+        (Get-Item -LiteralPath $exe).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(1)
+        (Get-KnownSwitches $exe @('DARNER_SAMPLE_GRAD'))['DARNER_SAMPLE_GRAD'] | Should Be $true
+        # No darner.exe: nothing is left out.
+        (Get-KnownSwitches (Join-Path $tmp 'none.exe') @('DARNER_X'))['DARNER_X'] | Should Be $true
+        # A longer switch does not make a shorter one known; the next name right after it still ends it.
+        Test-WholeName 'xDARNER_HW_RT_LIFTy' 'DARNER_HW_RT' | Should Be $false
+        Test-WholeName 'DARNER_HW_RT_LIFTDARNER_HW_RTDARNER_THIN' 'DARNER_HW_RT' | Should Be $true
+        Test-WholeName 'aDARNER_HW_RT' 'DARNER_HW_RT' | Should Be $true
+    }
+
+    It 'keeps software ray tracing in the shaders, and drops a hardware switch where the card has none' {
+        $exe = Join-Path $tmp 'rt.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_RT_HARDWARE.DARNER_HW_RT.DARNER_POOL_SMALL."))
+        $script:DarnerExe = $exe; $script:KnownCache = $null; $script:PreloadKey = 'k'
+        $script:State = @{ auto = $false; installSkip = @{}; packs = @{}; extra = 'DARNER_HW_RT=1'; adjust = @{}
+            profile = @{ console = 'series-x'; res = '1440'; dlss = 'off'; fg = 0; fgType = 'auto'; fps = 30; rt = 'software' } }
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280; $pc.Gpu.Vendor = 'NVIDIA'
+        $plan = Get-Plan $pc 'C:\g\game.exe' $exe
+        # DXR 1.1 here: the extra stays, and play.rs would turn the F1 builder into hardware without this.
+        $plan.Set['DARNER_HW_RT'] | Should Be '1'
+        $plan.Set['DARNER_RT_HARDWARE'] | Should Be $null
+        $script:State.extra = ''
+        $plan = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan.Set['DARNER_RT_HARDWARE'] | Should Be '0'
+        # No DXR 1.1: a hardware switch from a configuration made elsewhere is left out, and nothing replaces it.
+        $pc.HwRt = $false
+        $script:State.extra = 'DARNER_HW_RT=1'
+        $plan = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan.Set.Contains('DARNER_HW_RT') | Should Be $false
+        $plan.Set.Contains('DARNER_RT_HARDWARE') | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'shows the ray tracing guard with ray tracing on only, never ticked by itself, greyed where the build lacks it' {
+        $exe = Join-Path $tmp 'guard.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_HW_RT_REFIT_BUILT.DARNER_POOL_SMALL."))
+        $script:DarnerExe = $exe; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; adjust = @{} }
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280
+        @(Get-Packs $pc @{ fg = 0; rt = 'off' } | Where-Object Id -eq 'rtsafe').Count | Should Be 0
+        $g = Get-Packs $pc @{ fg = 0; rt = 'hardware' } | Where-Object Id -eq 'rtsafe'
+        $g.Usable | Should Be $true
+        $g.On | Should Be $false
+        $g.Set['DARNER_HW_RT_REFIT_BUILT'] | Should Be '1'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_POOL_SMALL."))
+        (Get-Item -LiteralPath $exe).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(1)
+        (Get-Packs $pc @{ fg = 0; rt = 'software' } | Where-Object Id -eq 'rtsafe').Usable | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'shows the beta fixes on the beta channel only, ticked there, greyed where the build lacks them' {
+        $exe = Join-Path $tmp 'beta.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_HW_RT_INPLACE_BARRIERS.DARNER_REBAR_POOLS.DARNER_POOL_SMALL."))
+        $script:DarnerExe = $exe; $script:KnownCache = $null
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; adjust = @{} }
+        Get-Channel | Should Be 'main'
+        @(Get-Packs $pc @{ fg = 2; rt = 'hardware' } | Where-Object Id -eq 'beta').Count | Should Be 0
+        $script:State.channel = 'feat/x'
+        Get-Channel | Should Be 'main'
+        $script:State.channel = 'beta'
+        $b = Get-Packs $pc @{ fg = 2; rt = 'hardware' } | Where-Object Id -eq 'beta'
+        $b.On | Should Be $true
+        $b.Set['DARNER_HW_RT_INPLACE_BARRIERS'] | Should Be 'full'
+        $b.Set['DARNER_REBAR_POOLS'] | Should Be '0'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_POOL_SMALL."))
+        (Get-Item -LiteralPath $exe).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(1)
+        $b = Get-Packs $pc @{ fg = 2; rt = 'hardware' } | Where-Object Id -eq 'beta'
+        $b.Usable | Should Be $false
+        $b.On | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'finds the saves: picked, then Windows, then Darner own, then Victory, never an empty new folder over them' {
+        $saved = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = $tmp
+            $script:EnvDataDir = $null
+            $script:State = @{ dataDir = $null }
+            (Get-DataDir).Why | Should Be 'default'
+            $old = Join-Path $tmp 'victory\data\7952987A'
+            New-Item -ItemType Directory -Force $old | Out-Null
+            $d = Get-DataDir
+            ($d.Why, $d.Path) -join '|' | Should Be ('victory|' + (Join-Path $tmp 'victory\data'))
+            New-Item -ItemType Directory -Force (Join-Path $vhome 'data\1234') | Out-Null
+            (Get-DataDir).Why | Should Be 'default'
+            $script:EnvDataDir = 'D:\saves'
+            (Get-DataDir).Path | Should Be 'D:\saves'
+            $script:State.dataDir = $tmp
+            (Get-DataDir).Why | Should Be 'picked'
+        } finally { $env:LOCALAPPDATA = $saved; $script:EnvDataDir = $null; Remove-Item -LiteralPath (Join-Path $vhome 'data') -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It "hands darner.exe the saves and this source's NVIDIA files, and takes them back" {
+        $before = $env:DARNER_DATA_DIR, $env:DARNER_STREAMLINE_DIR
+        try {
+            $script:EnvDataDir = $null; $script:EnvStreamline = $null; $script:EnvFidelityFx = $null
+            Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\v\data'; Why = 'victory' }) ([pscustomobject]@{ StreamlinePass = $true; StreamlineDir = 'C:\src\nvidia-sdk' })
+            ($env:DARNER_DATA_DIR, $env:DARNER_STREAMLINE_DIR) -join '|' | Should Be 'C:\v\data|C:\src\nvidia-sdk'
+            Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\d'; Why = 'default' }) ([pscustomobject]@{ StreamlinePass = $false; StreamlineDir = 'C:\x' })
+            [string]$env:DARNER_DATA_DIR | Should Be ''
+            [string]$env:DARNER_STREAMLINE_DIR | Should Be ''
+            # A folder named in Windows without the files in it: this source's folder, where they were found, wins.
+            $script:EnvStreamline = 'C:\empty'
+            Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\d'; Why = 'default' }) ([pscustomobject]@{ StreamlinePass = $true; StreamlineDir = 'C:\src\nvidia-sdk' })
+            [string]$env:DARNER_STREAMLINE_DIR | Should Be 'C:\src\nvidia-sdk'
+            Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\d'; Why = 'default' }) ([pscustomobject]@{ StreamlinePass = $false; StreamlineDir = 'C:\empty' })
+            [string]$env:DARNER_STREAMLINE_DIR | Should Be 'C:\empty'
+            $script:EnvStreamline = $null
+        } finally { $env:DARNER_DATA_DIR = $before[0]; $env:DARNER_STREAMLINE_DIR = $before[1] }
+    }
+
+    It 'saves named configurations and goes back to one' {
+        $script:State = @{ auto = $true; configs = @{}; extra = '' }
+        $packs = @([pscustomobject]@{ Id = 'measured'; On = $true }, [pscustomobject]@{ Id = 'fidelity'; On = $false })
+        Save-NamedConfig '  RT 30  ' @{ console = 'series-x'; rt = 'hardware'; fps = 30 } $packs 'DARNER_X=1' | Should Be $true
+        Save-NamedConfig '' @{} $packs '' | Should Be $false
+        $script:State.profile = @{ rt = 'off' }; $script:State.extra = ''; $script:State.auto = $true
+        Use-NamedConfig 'RT 30' | Should Be $true
+        ($script:State.auto, $script:State.profile.rt, $script:State.profile.fps, $script:State.packs.measured, $script:State.packs.fidelity, $script:State.extra) -join ',' | Should Be 'False,hardware,30,True,False,DARNER_X=1'
+        Use-NamedConfig 'none' | Should Be $false
+        Remove-NamedConfig 'RT 30' | Should Be $true
+        $script:State.configs.Count | Should Be 0
+        $script:State.config | Should Be $null
+    }
+
+    It 'reads a log captured from the console, colour codes and all, at equal load' {
+        $e = [char]27
+        $log = Join-Path $tmp 'darner-nvidia-20261204-221106.log'
+        $lines = @(
+            '# console=series-x build=release switches: DARNER_DLSS=1 DARNER_DLSS_MODE=quality DARNER_FRAMEGEN=1 DARNER_FRAMEGEN_X=2',
+            "$e[2m2026-12-04T21:11:16.221795Z$e[0m $e[32m INFO$e[0m $e[2mdarner_gpu::host$e[0m$e[2m:$e[0m 20.0 fps, 50.0 ms/frame (21.5 preparing: copies 0.0 ms), 9000 draws/frame, dropped 0 (3 being made)",
+            "$e[2m2026-12-04T21:12:16.221795Z$e[0m $e[32m INFO$e[0m $e[2mdarner_gpu::frame_times$e[0m$e[2m:$e[0m frame times: 29 frames, median 33.3 ms; 2 over 50 ms, 1 over 100 ms"
+        )
+        [IO.File]::WriteAllLines($log, $lines)
+        $a = Get-RunAnalysis $log
+        ($a.Seconds, $a.FgX, $a.World.Samples, $a.World.Fps, $a.World.FpsFg) -join ',' | Should Be '60,2,1,20,40'
+        $a.World.Over100PerMin | Should Be 60
+    }
+
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+Describe 'Shader cache key switches' {
+    It 'asks for a preload for the key''s switches only' {
+        foreach ($k in 'DARNER_HW_RT', 'DARNER_HW_RT_LIFT', 'DARNER_SAMPLE_GRAD', 'DARNER_SAMPLED_MARKS', 'DARNER_MASK_RECIPES', 'DARNER_WAVE_FOLDED_SKIP', 'DARNER_LICM_CBUF', 'DARNER_QUAD_HELPERS', 'DARNER_CBV_SLOT_GUARD') {
+            $k -match $ShaderKeySwitches | Should Be $true
+        }
+        foreach ($k in 'DARNER_HW_RT_REFIT_BUILT', 'DARNER_HW_RT_KEEP_BUILT', 'DARNER_PIPELINE_WORKERS', 'DARNER_FG_UI_RECOMP', 'DARNER_DEFRAG_X') {
+            $k -match $ShaderKeySwitches | Should Be $false
+        }
+    }
+}
+
+Describe 'NVIDIA shader heap size' {
+    It 'asks for 1 GiB on a card of 8 GB or less, 2 GiB above or unknown' {
+        Get-NvHeapMB @{ VramMB = 8192 } | Should Be 1024
+        Get-NvHeapMB @{ VramMB = 16376 } | Should Be 2048
+        Get-NvHeapMB @{ VramMB = 0 } | Should Be 2048
+        Get-NvHeapMB $null | Should Be 2048
+    }
+}
+
+Describe 'NVIDIA shader heap' {
+    It 'reads darner nv-profile --status: set, not set, another exe, nothing' {
+        $set = ConvertFrom-NvProfileStatus @('darner.exe: profile "Darner (shader heap)", shader heap 2048 MiB (0x80000000)')
+        $set.MB | Should Be 2048
+        $set.Set | Should Be $true
+        $none = ConvertFrom-NvProfileStatus @('darner.exe: in no profile, shader heap not set (the driver''s 512 MiB)')
+        $none.MB | Should Be 512
+        $none.Set | Should Be $false
+        $other = ConvertFrom-NvProfileStatus @('game.exe: profile "x", shader heap 1024 MiB (0x40000000)', 'darner-ab.exe: in no profile, shader heap not set (the driver''s 512 MiB)') 'darner-ab.exe'
+        $other.MB | Should Be 512
+        ConvertFrom-NvProfileStatus @('error: no NVIDIA driver') | Should BeNullOrEmpty
+        ConvertFrom-NvProfileStatus @() | Should BeNullOrEmpty
+    }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The F1 menu's own rows (darner menu-items) and its restarts (DARNER_MENU_RESTART_FILE)
+# ---------------------------------------------------------------------------------------------------------------
+Describe 'The F1 menu rows read from darner.exe' {
+    $json = '{"items":[' +
+        '{"var":"DARNER_MENU_CONSOLE","page":"video","page_label":"VIDEO","label":"CONSOLE","live":false,' +
+          '"values":[{"value":"series-x","label":"SERIES X"},{"value":"series-s","label":"SERIES S"}],"help":["Which console."]},' +
+        '{"var":"DARNER_MENU_RT","page":"video","page_label":"VIDEO","label":"RAY TRACING","live":false,' +
+          '"values":[{"value":"off","label":"OFF"},{"value":"software","label":"IN SHADERS"},{"value":"hardware","label":"ON THE CARD"}],' +
+          '"help":["What traces the rays.",""]},' +
+        '{"var":"DARNER_MENU_FPS","page":"video","page_label":"VIDEO","label":"FRAMES A SECOND","live":true,' +
+          '"values":[{"value":"","label":"BUILD DEFAULT"},{"value":"30","label":"30"}],"help":[]}]}'
+
+    It 'reads every row, its values in order, its page and whether it applies at once' {
+        $items = ConvertFrom-MenuItems $json
+        $items.Count | Should Be 3
+        ($items['DARNER_MENU_RT'].Values -join ',') | Should Be 'off,software,hardware'
+        ($items['DARNER_MENU_RT'].ValueLabels -join ',') | Should Be 'OFF,IN SHADERS,ON THE CARD'
+        $items['DARNER_MENU_RT'].Label | Should Be 'RAY TRACING'
+        $items['DARNER_MENU_RT'].PageLabel | Should Be 'VIDEO'
+        $items['DARNER_MENU_RT'].Live | Should Be $false
+        $items['DARNER_MENU_FPS'].Live | Should Be $true
+        # '' is a value of its own: not set, the build's own default.
+        ($items['DARNER_MENU_FPS'].Values -contains '') | Should Be $true
+        $items['DARNER_MENU_RT'].Help.Count | Should Be 2
+    }
+
+    It 'gives nothing for anything that is not the menu' {
+        ConvertFrom-MenuItems '' | Should BeNullOrEmpty
+        ConvertFrom-MenuItems 'MZ...' | Should BeNullOrEmpty
+        ConvertFrom-MenuItems '{"items":[]}' | Should BeNullOrEmpty
+        ConvertFrom-MenuItems '{"other":1}' | Should BeNullOrEmpty
+        # A row with no variable is not a row.
+        ConvertFrom-MenuItems '{"items":[{"page":"video","values":[]}]}' | Should BeNullOrEmpty
+    }
+
+    It 'says nothing when the rows this window writes are the rows the menu has' {
+        $items = ConvertFrom-MenuItems $json
+        $rows = [ordered]@{ DARNER_MENU_CONSOLE = 'series-x'; DARNER_MENU_RT = 'hardware'; DARNER_MENU_FPS = '30' }
+        @(Test-MenuRows $rows $items).Count | Should Be 0
+        # The empty value is written by a profile that leaves the row to the build.
+        @(Test-MenuRows ([ordered]@{ DARNER_MENU_FPS = '' }) $items).Count | Should Be 0
+    }
+
+    It 'names a row the build has not, and a value it does not take, with what it takes instead' {
+        $items = ConvertFrom-MenuItems $json
+        $rows = [ordered]@{ DARNER_MENU_RT = 'dxr2'; DARNER_MENU_S_RES = '540'; DARNER_MENU_CONSOLE = 'series-s' }
+        $notes = @(Test-MenuRows $rows $items)
+        $notes.Count | Should Be 2
+        $value = $notes | Where-Object { $_.Kind -eq 'value' }
+        $value.Var | Should Be 'DARNER_MENU_RT'
+        ($value.Takes -join ',') | Should Be 'off,software,hardware'
+        $unknown = $notes | Where-Object { $_.Kind -eq 'unknown' }
+        $unknown.Var | Should Be 'DARNER_MENU_S_RES'
+    }
+
+    It 'checks nothing against a darner.exe that does not give its rows' {
+        @(Test-MenuRows ([ordered]@{ DARNER_MENU_RT = 'dxr2' }) $null).Count | Should Be 0
+        @(Test-MenuRows $null (ConvertFrom-MenuItems $json)).Count | Should Be 0
+    }
+
+    It 'checks the rows this window really writes against a real menu' {
+        # Get-ProfileRows writes these names: every one of them must be a row of the menu, or the window is
+        # writing into darner-settings.txt what darner.exe will not read.
+        $profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'auto'; fps = 30; rt = 'hardware' }
+        $script:State = @{ auto = $true; installSkip = @{} }
+        $rows = Get-ProfileRows $profile
+        @($rows.Keys) -contains 'DARNER_MENU_RT' | Should Be $true
+        $full = '{"items":[' + (@($rows.Keys | ForEach-Object {
+            '{"var":"' + $_ + '","page":"video","page_label":"VIDEO","label":"' + $_ + '","live":false,"values":[{"value":"' +
+            [string]$rows[$_] + '","label":"X"}],"help":[]}' }) -join ',') + ']}'
+        @(Test-MenuRows $rows (ConvertFrom-MenuItems $full)).Count | Should Be 0
+    }
+}
+
+Describe 'F1 restarts through the launcher' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('launcher-restart-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir 'launcher-restart.txt'
+
+    It 'reads play, preload and clear, whatever the case and the spaces' {
+        foreach ($w in 'play', 'preload', 'clear') {
+            [IO.File]::WriteAllText($file, " $($w.ToUpperInvariant()) `r`n")
+            Read-RestartWord $file | Should Be $w
+        }
+    }
+
+    It 'takes the file away with the reading, so a word is acted on once' {
+        [IO.File]::WriteAllText($file, 'play')
+        Read-RestartWord $file | Should Be 'play'
+        Test-Path -LiteralPath $file | Should Be $false
+        Read-RestartWord $file | Should BeNullOrEmpty
+    }
+
+    It 'acts on no other word, and takes that file away too' {
+        foreach ($w in '', 'restart', 'play preload', 'rm -rf /', 'clearx') {
+            [IO.File]::WriteAllText($file, $w)
+            Read-RestartWord $file | Should BeNullOrEmpty
+            Test-Path -LiteralPath $file | Should Be $false
+        }
+    }
+
+    It 'reads nothing from no file and no path' {
+        Read-RestartWord (Join-Path $dir 'nothing.txt') | Should BeNullOrEmpty
+        Read-RestartWord '' | Should BeNullOrEmpty
+        Read-RestartWord $null | Should BeNullOrEmpty
+    }
+
+    It 'empties the shader parts of the cache folder and nothing else of it' {
+        @(Get-ShaderCacheParts $dir).Count | Should Be 0
+        New-Item -ItemType Directory -Force (Join-Path $dir 'shaders') | Out-Null
+        New-Item -ItemType Directory -Force (Join-Path $dir 'pipelines') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $dir 'translator.txt'), 'x')
+        # A cache folder picked in F1 can hold the player's own files: they stay.
+        [IO.File]::WriteAllText((Join-Path $dir 'my-saves.zip'), 'x')
+        $parts = @(Get-ShaderCacheParts $dir)
+        $parts.Count | Should Be 3
+        (@($parts | Split-Path -Leaf) -contains 'my-saves.zip') | Should Be $false
+        @(Get-ShaderCacheParts '').Count | Should Be 0
+        @(Get-ShaderCacheParts (Join-Path $dir 'nowhere')).Count | Should Be 0
+    }
+
+    It 'preloads at the next start when PRELOAD SHADERS asked for it, and once only' {
+        $exe = Join-Path $dir 'pre.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes('MZ.DARNER_POOL_SMALL.'))
+        $script:DarnerExe = $exe; $script:KnownCache = $null; $script:PreloadKey = 'k'
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; adjust = @{}; preloadAuto = $false; preloaded = 'k' }
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280; $pc.Gpu.Vendor = 'NVIDIA'
+        # preloadAuto off: without the F1 ask, no preload.
+        (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $false
+        $script:ForcePreload = $true
+        (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $true
+        # Start-Game clears it; the start after is a plain one again.
+        $script:ForcePreload = $false
+        (Get-Plan $pc 'C:\g\game.exe' $exe).Preload | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'loads built-in low/mid presets, validates F1 rows, and strips unsupported options' {
+        $script:State = @{ auto = $true; configs = @{}; installSkip = @{}; packs = @{}; adjust = @{} }
+        foreach ($name in 'low-6gb', 'eco-8gb', 'mid-10gb') {
+            Use-NamedConfig $name | Should Be $true
+            $script:State.auto | Should Be $false
+            $script:State.config | Should Be $name
+            $pc = New-Pc 'NVIDIA GeForce RTX 4070 Laptop GPU' 'NVIDIA'
+            $pc.DlssFiles = $true
+            $rows = Get-ProfileRows (Get-Profile $pc)
+            $full = '{"items":[' + (@($rows.Keys | ForEach-Object {
+                '{"var":"' + $_ + '","page":"video","page_label":"VIDEO","label":"' + $_ + '","live":false,"values":[{"value":"' +
+                [string]$rows[$_] + '","label":"X"}],"help":[]}' }) -join ',') + ']}'
+            @(Test-MenuRows $rows (ConvertFrom-MenuItems $full)).Count | Should Be 0
+        }
+        Use-NamedConfig 'eco-8gb' | Should Be $true
+        $amd = New-Pc 'AMD Radeon RX 6700' 'AMD'
+        $p = Get-Profile $amd
+        $p.dlss | Should Be 'off'
+        $p.fg | Should Be 0
+        $amd.FsrUpscaler = $true
+        $script:State.profile.fgType = 'fsr4'
+        $script:State.profile.dlss = 'quality'
+        (Get-Profile $amd).dlss | Should Be 'quality'
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'keeps framegen room reserve with rig percent, drops on extra override, and sets 16 GB window grid' {
+        $exe = Join-Path $dir 'lowmid.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes('MZ.DARNER_TEXTURE_ROOM_PERCENT.DARNER_FRAMEGEN_ROOM_RESERVE.DARNER_PIPELINE_WORKERS.DARNER_WINDOW_KB.DARNER_WINDOW_TAILS.DARNER_POOL_SMALL.'))
+        $script:DarnerExe = $exe; $script:KnownCache = $null; $script:PreloadKey = 'k'
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc.DlssFiles = $true
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 16 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc | Add-Member -NotePropertyName RamGB -NotePropertyValue 16.0 -Force
+        $pc.Gpu.BudgetMB = 15280; $pc.Gpu.Vendor = 'NVIDIA'
+        $pc.Rig = @{ Set = @{}; Start = @{ DARNER_TEXTURE_ROOM_PERCENT = '84' } }
+
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; extra = ''; adjust = @{} }
+        $plan = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan.Set['DARNER_TEXTURE_ROOM_PERCENT'] | Should Be '84'
+        $plan.Set['DARNER_FRAMEGEN_ROOM_RESERVE'] | Should Be '1'
+        $plan.Set['DARNER_WINDOW_KB'] | Should Be '1024'
+        $plan.Set['DARNER_WINDOW_TAILS'] | Should Be '1'
+
+        # Override via extra switches (e.g. eco-8gb room 70) drops the implicit reserve.
+        $script:State = @{ auto = $false; configs = @{}; installSkip = @{}; packs = @{}; extra = 'DARNER_TEXTURE_ROOM_PERCENT=70'; adjust = @{} }
+        $plan2 = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan2.Set['DARNER_TEXTURE_ROOM_PERCENT'] | Should Be '70'
+        $plan2.Set.Contains('DARNER_FRAMEGEN_ROOM_RESERVE') | Should Be $false
+
+        # 32 GB RAM omits the 1 MiB window grid.
+        $pc.RamGB = 32.0
+        $plan3 = Get-Plan $pc 'C:\g\game.exe' $exe
+        $plan3.Set.Contains('DARNER_WINDOW_KB') | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+}

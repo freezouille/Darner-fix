@@ -1,0 +1,3286 @@
+# Darner launcher: a window over `darner.exe play` that works out the settings for the PC it runs on.
+#
+#   .\Darner-Launcher.cmd                         double click: the window
+#   .\scripts\launcher.ps1 -Check                 the PC, the settings, the packs and the command, as text
+#   .\scripts\launcher.ps1 -Language fr           the window in French (auto: Windows' language)
+#   .\scripts\launcher.ps1 -Snapshot D:\shots     one PNG of each page, then it closes (outside this repository)
+#   .\Darner-Launcher.cmd -Config "RT 30 fps"     starts on a configuration saved in REGLAGES (with -Check: its command)
+#
+# Tabs: JEU (play), AUTO-CONFIG (the PC as detected, what was picked and why, what only the player can do),
+# REGLAGES (console, DLSS, frame generation, packs of switches, the command), STATISTIQUES (the runs' logs,
+# compared at equal load), SYSTEME (paths, NVIDIA/AMD/Microsoft files, processes left behind, language).
+#
+# What it picks comes from `darner rig --keys` (crates\darner-gpu\src\rig.rs: tier by the card's video memory
+# budget, caps for RAM, laptops and older cards), so the window and the F1 menu agree. A darner.exe without
+# `--keys` (an older release) gets the same rules worked out here, without writing the F1 base rows.
+# The F1 menu's saved rows go over darner.exe's options (play.rs `settings`), so the launcher writes the rows it
+# chose into darner-settings.txt before each start; --set switches go over both.
+# docs\launcher.md has the why of each part. Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads
+# files without a BOM as ANSI); the texts are in locales\launcher\*.json.
+[CmdletBinding()]
+param(
+    [string]$Language,
+    [switch]$Check,
+    [string]$Snapshot,
+    [string]$Config,
+    [switch]$Test
+)
+$ErrorActionPreference = 'Continue'
+$repo = Split-Path $PSScriptRoot -Parent
+
+# A KEY=value file as a table (the last of a key wins).
+function Read-KeyFile([string]$path) {
+    $h = @{}
+    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+        try { foreach ($l in [IO.File]::ReadAllLines($path)) { if ($l -match '^\s*([A-Za-z0-9_]+)\s*=(.*)$') { $h[$Matches[1]] = $Matches[2].Trim() } } } catch { }
+    }
+    $h
+}
+
+# The Darner folder as darner.exe will use it: DARNER_HOME set in Windows, else the one picked in F1 (TOOLS, DARNER
+# FOLDER: %LOCALAPPDATA%\darner\folders.txt, darner-core folders.rs), else %LOCALAPPDATA%\darner. The same for the
+# shader cache (DARNER_CACHE_DIR, else <Darner folder>\cache).
+$defaultHome = Join-Path $env:LOCALAPPDATA 'darner'
+$pickedFolders = Read-KeyFile (Join-Path $defaultHome 'folders.txt')
+$vhome = if ($env:DARNER_HOME) { $env:DARNER_HOME } elseif ($pickedFolders['DARNER_HOME']) { $pickedFolders['DARNER_HOME'] } else { $defaultHome }
+$cacheDir = if ($env:DARNER_CACHE_DIR) { $env:DARNER_CACHE_DIR } elseif ($pickedFolders['DARNER_CACHE_DIR']) { $pickedFolders['DARNER_CACHE_DIR'] } else { Join-Path $vhome 'cache' }
+# DARNER_DATA_DIR as Windows gave it to this window, before a start sets it (Get-DataDir).
+$script:EnvDataDir = $env:DARNER_DATA_DIR
+$stateFile = Join-Path $vhome 'launcher.json'
+$settingsFile = Join-Path $vhome 'darner-settings.txt'
+$logsDir = Join-Path $vhome 'logs'
+$updateFile = Join-Path $repo '.darner-update.json'
+$launchedAt = Get-Date
+$inv =[Globalization.CultureInfo]::InvariantCulture
+# Commit room the title and the layer want (play-rig.ps1: one E_OUTOFMEMORY run on a 32 GB PC, 2026-11-28).
+$CommitComfortGB = 32
+$CommitTightGB = 26
+# Draws a frame from which a frame is the world, not a menu or a loading screen (the statistics compare these).
+$WorldDraws = 5000
+
+# WPF needs a single-threaded apartment; Windows PowerShell 5.1 started without -STA is not one.
+if (-not $Check -and -not $Test -and [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    $again = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    if ($Language) { $again += @('-Language', $Language) }
+    if ($Snapshot) { $again += @('-Snapshot', "`"$Snapshot`"") }
+    if ($Config) { $again += @('-Config', "`"$Config`"") }
+    Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $again
+    return
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Texts
+# ---------------------------------------------------------------------------------------------------------------
+function Read-Catalog([string]$path) {
+    try { Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+}
+
+function Import-Messages([string]$asked) {
+    $dir = Join-Path $repo 'locales\launcher'
+    $cats = @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { Read-Catalog $_.FullName } | Where-Object { $_ })
+    $english = $cats | Where-Object { $_.tag -eq 'en' } | Select-Object -First 1
+    $tag = $asked
+    if (-not $tag -or $tag -eq 'auto') { $tag = $env:DARNER_MENU_LANGUAGE }
+    if (-not $tag -or $tag -in 'auto', 'system') { $tag = [Globalization.CultureInfo]::CurrentUICulture.Name }
+    $tag = ($tag.Trim() -split '[.@]', 2)[0].Replace('_', '-')
+    $selected = $null
+    while ($tag) {
+        $selected = $cats | Where-Object { $_.tag -eq $tag -or $tag -in @($_.aliases) } | Select-Object -First 1
+        if ($selected -or -not $tag.Contains('-')) { break }
+        $tag = $tag.Substring(0, $tag.LastIndexOf('-'))
+    }
+    if (-not $selected) { $selected = $english }
+    $m = @{}
+    foreach ($c in @($english, $selected)) {
+        if ($c) { foreach ($p in $c.messages.PSObject.Properties) { $m[$p.Name] = [string]$p.Value } }
+    }
+    $script:Msg = $m
+    $script:Catalogs = $cats
+    $script:LangTag = if ($selected) { [string]$selected.tag } else { 'en' }
+    $name = if ($selected -and $selected.culture) { [string]$selected.culture } else { 'en-US' }
+    $script:Culture = try { [Globalization.CultureInfo]::GetCultureInfo($name) } catch { $inv }
+}
+
+# A text by key, with {0} {1} filled in this language's number format.
+function T([string]$key) {
+    $s = if ($script:Msg -and $script:Msg.ContainsKey($key)) { $script:Msg[$key] } else { $key }
+    if ($args.Count) { try { $s = [string]::Format($script:Culture, $s, [object[]]$args) } catch { } }
+    $s
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# State (%LOCALAPPDATA%\darner\launcher.json)
+# ---------------------------------------------------------------------------------------------------------------
+function ConvertTo-Hash($o) {
+    if ($null -eq $o) { return $null }
+    if ($o -is [Management.Automation.PSCustomObject]) {
+        $h = @{}
+        foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = ConvertTo-Hash $p.Value }
+        return $h
+    }
+    if ($o -is [array]) { return , @($o | ForEach-Object { ConvertTo-Hash $_ }) }
+    $o
+}
+
+function Read-JsonFile([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        try { return ConvertTo-Hash (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { }
+    }
+    $null
+}
+
+function Import-State {
+    $s = Read-JsonFile $stateFile
+    # A folder picked in F1 that darner.exe has not moved into yet (folders.rs MOVE_HOME_FROM, until its next start):
+    # the state is still in the old one. Saved here, the new folder gets it; the move never writes over a file.
+    $from = [string]$pickedFolders['MOVE_HOME_FROM']
+    if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
+    if (-not ($s -is [hashtable])) { $s = @{} }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true; channel = 'main' }
+    foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
+    foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
+    $script:State = $s
+}
+
+# The update channel: main (stable), or beta (SYSTEME, "Beta version": the newest fixes, less tested; github.com
+# branch beta). Anything else in launcher.json counts as main.
+function Get-Channel { if ([string]$script:State.channel -eq 'beta') { 'beta' } else { 'main' } }
+
+# The Darner folder is made on the first write, not before: while %LOCALAPPDATA%\darner does not exist, darner.exe
+# moves a %LOCALAPPDATA%\victory from before the rename there (darner-core renamed.rs move_home: renamed, the old
+# name left as a junction; when it cannot be moved, the new name is the junction). Made empty here first, it would
+# keep the old folder, its saves and settings, out of every later start; so the same move is done here.
+function Initialize-Home {
+    if (Test-Path -LiteralPath $vhome) { return }
+    $old = Join-Path $env:LOCALAPPDATA 'victory'
+    if ($vhome -eq $defaultHome -and (Test-Path -LiteralPath $old -PathType Container)) {
+        try {
+            [IO.Directory]::Move($old, $vhome)
+            & cmd.exe /c mklink /J "$old" "$vhome" 2>&1 | Out-Null
+        } catch {
+            & cmd.exe /c mklink /J "$vhome" "$old" 2>&1 | Out-Null
+        }
+        if (Test-Path -LiteralPath $vhome) { return }
+    }
+    New-Item -ItemType Directory -Force $vhome | Out-Null
+}
+
+function Save-State {
+    try { Initialize-Home; $script:State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $stateFile -Encoding UTF8 } catch { }
+}
+
+# Named configurations (REGLAGES, -Config): the profile, the packs and the extra switches, saved together so a player
+# can keep several (a stable one, one with hardware ray tracing, one capped at 30 fps for frame generation...) and go
+# from one to another. Applying one is a change made by hand: auto-config steps aside.
+function Get-BuiltinPresets {
+    # Named profiles for low/mid GPUs (6 GB laptop #1, 8 GB / 16 GB RAM #369, 10-12 GB RDNA2/RTX).
+    # Lives inside this function because launcher.Tests.ps1 AST-loads functions without top-level vars.
+    [ordered]@{
+        'low-6gb' = @{
+            profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'performance'; fg = 0; fgType = 'auto'; fps = 30; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
+            extra = 'DARNER_TEXTURE_QUALITY=medium DARNER_TEX_PARK=1 DARNER_TEX_PARK_CARD_MB=2600 DARNER_TEX_PARK_LESS_MB=0 DARNER_TEX_PARK_PHYS_FLOOR_MB=1536 DARNER_TEX_PARK_COMMIT_FLOOR_MB=2560 DARNER_TEXTURE_ROOM_PERCENT=70 DARNER_TEX_COMPACT=1 DARNER_WINDOW_KB=1024 DARNER_WINDOW_TAILS=1 DARNER_KEEP_SHOWN=2 DARNER_PIPELINE_WORKERS=2'
+        }
+        'eco-8gb' = @{
+            profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'performance'; fg = 2; fgType = 'auto'; fps = 60; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
+            extra = 'DARNER_TEXTURE_QUALITY=half DARNER_TEX_PARK=1 DARNER_TEX_PARK_CARD_MB=3400 DARNER_TEX_PARK_LESS_MB=0 DARNER_TEX_PARK_PHYS_FLOOR_MB=1536 DARNER_TEX_PARK_COMMIT_FLOOR_MB=2560 DARNER_TEXTURE_ROOM_PERCENT=70 DARNER_TEX_COMPACT=1 DARNER_WINDOW_KB=1024 DARNER_WINDOW_TAILS=1 DARNER_KEEP_SHOWN=2 DARNER_PIPELINE_WORKERS=2'
+        }
+        'mid-10gb' = @{
+            profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'quality'; fg = 2; fgType = 'auto'; fps = 1000; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
+            extra = 'DARNER_TEXTURE_QUALITY=full DARNER_TEX_PARK=1 DARNER_TEX_COMPACT=1 DARNER_TEXTURE_ROOM_PERCENT=80 DARNER_KEEP_SHOWN=3 DARNER_PIPELINE_WORKERS=6'
+        }
+    }
+}
+
+function Save-NamedConfig([string]$name, $profile, $packs, [string]$extra) {
+    $name = ([string]$name).Trim()
+    if (-not $name) { return $false }
+    $p = @{}; foreach ($k in $profile.Keys) { $p[$k] = $profile[$k] }
+    $k2 = @{}; foreach ($pk in $packs) { $k2[$pk.Id] = [bool]$pk.On }
+    $script:State.configs[$name] = @{ profile = $p; packs = $k2; extra = $extra; saved = (Get-Date).ToString('o', $inv) }
+    $script:State.config = $name
+    $true
+}
+
+function Use-NamedConfig([string]$name) {
+    $c = $script:State.configs[$name]
+    if (-not ($c -is [hashtable])) { $c = (Get-BuiltinPresets)[$name] }
+    if (-not ($c -is [hashtable])) { return $false }
+    $script:State.auto = $false
+    $script:State.profile = @{}
+    if ($c.profile -is [hashtable]) { foreach ($k in $c.profile.Keys) { $script:State.profile[$k] = $c.profile[$k] } }
+    $script:State.packs = @{}
+    if ($c.packs -is [hashtable]) { foreach ($k in $c.packs.Keys) { $script:State.packs[$k] = [bool]$c.packs[$k] } }
+    $script:State.extra = [string]$c.extra
+    $script:State.config = $name
+    $true
+}
+
+function Remove-NamedConfig([string]$name) {
+    if (-not $script:State.configs.ContainsKey($name)) { return $false }
+    $script:State.configs.Remove($name)
+    if ($script:State.config -eq $name) { $script:State.config = $null }
+    $true
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The title and darner.exe
+# ---------------------------------------------------------------------------------------------------------------
+function Resolve-GameExe([string]$c) {
+    if (-not $c) { return $null }
+    $c = $c.Trim('"', ' ')
+    if (Test-Path -LiteralPath $c -PathType Container) { $c = Join-Path $c 'game_scarlett_master.exe' }
+    if (Test-Path -LiteralPath $c -PathType Leaf) { return (Resolve-Path -LiteralPath $c).Path }
+    $null
+}
+
+function Find-Game {
+    $old = Read-JsonFile (Join-Path $vhome 'rig-launcher.json')
+    $c = @($script:State.exe)
+    if ($env:DARNER_GAME_DIR) { $c += $env:DARNER_GAME_DIR }
+    if ($old) { $c += $old.exe }
+    $toml = Join-Path $repo 'darner.toml'
+    if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $c += $Matches[1] }
+    foreach ($x in $c) { $g = Resolve-GameExe $x; if ($g) { return $g } }
+    if (-not $script:GameSearched) {
+        $script:GameSearched = $true
+        $g = Search-Game
+        if ($g) { $script:State.exe = $g; return $g }
+    }
+    $null
+}
+
+# Nothing said where the game is: a look on each fixed drive, two folders deep (E:\GTA6, D:\Games\GTA6) and in the
+# Xbox app's XboxGames\<name>\Content, at most a few seconds. What it finds is kept in the state.
+function Search-Game {
+    $exe = 'game_scarlett_master.exe'
+    $until = (Get-Date).AddSeconds(6)
+    $drives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.RootDirectory.FullName })
+    foreach ($root in $drives) {
+        $dirs = New-Object Collections.Generic.List[string]
+        $dirs.Add($root)
+        try { foreach ($d in [IO.Directory]::EnumerateDirectories($root)) { $dirs.Add($d) } } catch { }
+        foreach ($d in @($dirs)) {
+            if ($d -eq $root -or $d -match '\\(Windows|ProgramData|\$Recycle\.Bin|System Volume Information|Recovery|PerfLogs)$') { continue }
+            try { foreach ($e in [IO.Directory]::EnumerateDirectories($d)) { $dirs.Add($e) } } catch { }
+            if ((Get-Date) -gt $until) { break }
+        }
+        foreach ($d in $dirs) {
+            foreach ($f in @((Join-Path $d $exe), (Join-Path $d "Content\$exe"))) {
+                if ([IO.File]::Exists($f)) { return $f }
+            }
+        }
+        if ((Get-Date) -gt $until) { break }
+    }
+    $null
+}
+
+# darner.exe as cargo built it from this source (the folder this launcher is in): the newest of the release and
+# fast profiles, so a rebuild is what the next start runs. diag only when it is the only one: its logging costs
+# frame time.
+function Get-SourceBuilds {
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+    if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $repo $target }
+    $found = @(foreach ($prof in 'release', 'fast') {
+        $f = Join-Path $target "$prof\darner.exe"
+        if (Test-Path -LiteralPath $f -PathType Leaf) { Get-Item -LiteralPath $f }
+    })
+    if (-not $found.Count) {
+        $f = Join-Path $target 'diag\darner.exe'
+        if (Test-Path -LiteralPath $f -PathType Leaf) { $found = @(Get-Item -LiteralPath $f) }
+    }
+    @($found | Sort-Object LastWriteTime -Descending)
+}
+
+# This source's build, unless the player picked another darner.exe in SYSTEME. Only without any build of this
+# source: a darner.exe in this folder (a release unpacked here), beside the game, or the rig launcher's.
+function Find-Darner([string]$game) {
+    $picked = [string]$script:State.darner
+    if ($script:State.darnerManual -and $picked -and (Test-Path -LiteralPath $picked -PathType Leaf)) { return (Resolve-Path -LiteralPath $picked).Path }
+    $builds = @(Get-SourceBuilds)
+    if ($builds.Count) { return $builds[0].FullName }
+    $old = Read-JsonFile (Join-Path $vhome 'rig-launcher.json')
+    $c = @(Join-Path $repo 'darner.exe')
+    if ($game) { $c += (Join-Path (Split-Path $game -Parent) 'darner.exe') }
+    if ($old) { $c += $old.darner }
+    foreach ($x in $c) { if ($x -and (Test-Path -LiteralPath $x -PathType Leaf)) { return (Resolve-Path -LiteralPath $x).Path } }
+    $null
+}
+
+# The newest change to what darner.exe is built from (its Rust, the manifests, the menu texts build.rs embeds).
+function Get-SourceTime {
+    if ($script:SourceScan -and $script:SourceScan.At -gt (Get-Date).AddSeconds(-15)) { return $script:SourceScan.Time }
+    $newest = [datetime]::MinValue
+    $files = New-Object Collections.Generic.List[string]
+    foreach ($d in 'apps', 'crates') {
+        $dir = Join-Path $repo $d
+        if (Test-Path -LiteralPath $dir) {
+            try { foreach ($f in [IO.Directory]::EnumerateFiles($dir, '*', 'AllDirectories')) { if ($f -match '\.(rs|toml)$' -and $f -notmatch '\\(tests|benches)\\') { $files.Add($f) } } } catch { }
+        }
+    }
+    foreach ($f in 'Cargo.toml', 'Cargo.lock') { $files.Add((Join-Path $repo $f)) }
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales') -Filter '*.json' -File -ErrorAction SilentlyContinue)) { $files.Add($f.FullName) }
+    foreach ($f in $files) { try { $t = [IO.File]::GetLastWriteTime($f); if ($t -gt $newest) { $newest = $t } } catch { } }
+    $script:SourceScan = @{ At = Get-Date; Time = $newest }
+    $newest
+}
+
+# Where the darner.exe in use comes from: Kind source (Profile: release, fast, diag), manual or other; Stale when
+# this source changed after it was built.
+function Get-DarnerOrigin([string]$darner) {
+    if (-not $darner -or -not (Test-Path -LiteralPath $darner -PathType Leaf)) { return $null }
+    $item = Get-Item -LiteralPath $darner
+    $src = @(Get-SourceBuilds | Where-Object { $_.FullName -eq $item.FullName })
+    $kind = if ($src.Count) { 'source' } elseif ($script:State.darnerManual) { 'manual' } else { 'other' }
+    $prof = if ($src.Count) { Split-Path (Split-Path $item.FullName -Parent) -Leaf } else { '' }
+    [pscustomobject]@{ Kind = $kind; Profile = $prof; Built = $item.LastWriteTime; Stale = ($kind -eq 'source' -and (Get-SourceTime) -gt $item.LastWriteTime.AddSeconds(5)) }
+}
+
+# A darner.exe the player downloaded but left where the browser put it: the release's file is called
+# darner.exe (20 MB), so it lands in Downloads. Never taken by itself (a file from a lure repo would be taken
+# too): SYSTEME shows the path and the player presses the button.
+function Get-DarnerNearby {
+    $dirs = New-Object Collections.Generic.List[string]
+    foreach ($n in 'UserProfile', 'Desktop', 'MyDocuments') { $d = [Environment]::GetFolderPath($n); if ($d) { $dirs.Add($d) } }
+    $dl = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+    foreach ($d in @($dl, (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'))) { if ($d) { $dirs.Add([Environment]::ExpandEnvironmentVariables($d)) } }
+    $seen = @{}
+    foreach ($d in $dirs) {
+        $f = Join-Path $d 'darner.exe'
+        if ($seen[$f.ToLowerInvariant()]) { continue }
+        $seen[$f.ToLowerInvariant()] = $true
+        if (Test-Path -LiteralPath $f -PathType Leaf) { return (Get-Item -LiteralPath $f).FullName }
+    }
+    $null
+}
+
+# What to tell a player with no darner.exe: where to get it, or where the one already on this PC is.
+function Get-NoDarnerText {
+    $n = Get-DarnerNearby
+    if ($n) { T 'home.status_nodarner_nearby' $n } else { T 'home.status_nodarner' }
+}
+
+function Format-DarnerOrigin($o) {
+    if (-not $o) { return T 'sys.no_darner' }
+    $s = switch ($o.Kind) { 'source' { T 'build.source' $o.Profile $o.Built } 'manual' { T 'build.manual' $o.Built } default { T 'build.other' $o.Built } }
+    if ($o.Stale) { $s += ' ' + (T 'build.stale') }
+    $s
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The PC
+# ---------------------------------------------------------------------------------------------------------------
+# `darner rig --keys`: the layer's own detection and picks, name=value a line. $mode: '' (look only), 'write'
+# (the picks as base settings, once) or 'apply' (auto-detect again over every row).
+function Get-RigKeys([string]$darner, [string]$mode) {
+    if (-not $darner) { return $null }
+    $a = @('rig', '--keys')
+    if ($mode) { $a += "--$mode" }
+    try { $out = & $darner @a 2>$null } catch { return $null }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $r = @{ Keys = @{}; Why = New-Object Collections.Generic.List[string]; Notes = New-Object Collections.Generic.List[string]
+        Set = [ordered]@{}; Origin = @{}; Start = [ordered]@{}; StartWhy = @{}; Changed = [ordered]@{}; Kept = New-Object Collections.Generic.List[string] }
+    foreach ($line in $out) {
+        if ($line -notmatch '^([^=]+)=(.*)$') { continue }
+        $n = $Matches[1]; $v = $Matches[2]
+        if ($n -eq 'why') { $r.Why.Add($v) }
+        elseif ($n -eq 'note') { $r.Notes.Add($v) }
+        elseif ($n -eq 'kept') { $r.Kept.Add($v) }
+        elseif ($n -like 'set.*') { $r.Set[$n.Substring(4)] = $v }
+        elseif ($n -like 'origin.*') { $r.Origin[$n.Substring(7)] = $v }
+        elseif ($n -like 'start.why.*') { $r.StartWhy[$n.Substring(10)] = $v }
+        elseif ($n -like 'start.*') { $r.Start[$n.Substring(6)] = $v }
+        elseif ($n -like 'changed.*') { $r.Changed[$n.Substring(8)] = $v }
+        else { $r.Keys[$n] = $v }
+    }
+    if (-not $r.Keys.ContainsKey('tier')) { return $null }
+    $r
+}
+
+function Get-IntOr($v, [int]$or) { $n = 0; if ([int]::TryParse("$v", [ref]$n)) { $n } else { $or } }
+
+function Get-RtxGeneration([string]$name) {
+    $n = ' ' + ($name -creplace '[^A-Za-z0-9]+', ' ').ToUpperInvariant() + ' '
+    if ($n -cnotmatch ' RTX') { return 0 }
+    if ($n -cmatch ' BLACKWELL | RTX\S* PRO ') { return 50 }
+    if ($n -cmatch ' ADA ') { return 40 }
+    if ($n -cmatch ' RTX\S* A[0-9]') { return 30 }
+    if ($n -cnotmatch 'RTX ?(?:TM )?(?:R )?([0-9]{2})[0-9]{2}(?![0-9])') { return 0 }
+    if ($n.Contains(' QUADRO ')) { return 20 }
+    [int]$Matches[1]
+}
+
+# Every darner.exe and whether it was left behind (play-rig.ps1 Get-DarnerProcesses: a game without a window,
+# or a preload or warm process whose parent is gone).
+function Get-DarnerProcesses {
+    $all = @(Get-CimInstance Win32_Process -Filter "Name='darner.exe'" -ErrorAction SilentlyContinue)
+    $alive = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $alive[[int]$p.Id] = $p }
+    foreach ($w in $all) {
+        $cmd = [string]$w.CommandLine
+        $kind = if ($cmd -match '\spreload(\s|$)') { 'preload' } elseif ($cmd -match '\swarm(\s|$)') { 'warm' } elseif ($cmd -match '\s(play|run)(\s|$)') { 'game' } else { 'other' }
+        $proc = $alive[[int]$w.ProcessId]
+        $window = $proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero
+        $parent = $alive[[int]$w.ParentProcessId]
+        $parentAlive = $false
+        if ($parent -and $proc) { try { $parentAlive = $parent.StartTime -le $proc.StartTime } catch { $parentAlive = $true } }
+        $left = switch ($kind) { 'game' { -not $window } { $_ -in 'preload', 'warm' } { -not $parentAlive } default { $false } }
+        [pscustomobject]@{ Id = [int]$w.ProcessId; Kind = $kind; CommitGB = if ($proc) { $proc.PrivateMemorySize64 / 1GB } else { 0 }; LeftBehind = [bool]$left }
+    }
+}
+
+# Programs that hold a lot of memory and are safe to close before playing (opt-in, REGLAGES).
+$HeavyApps = @('Discord', 'msedge', 'chrome', 'firefox', 'opera', 'brave', 'Spotify', 'Teams', 'ms-teams', 'slack', 'MuMuPlayer', 'MuMuVMMHeadless', 'MuMuVMMSVC', 'EpicGamesLauncher')
+
+function Get-HeavyApps {
+    Get-Process -Name $HeavyApps -ErrorAction SilentlyContinue | Group-Object Name | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; GB = ($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum / 1GB; Ids = @($_.Group.Id) }
+    } | Sort-Object GB -Descending
+}
+
+# NVIDIA's and AMD's files where darner.exe looks for them (play.rs streamline_dir, fidelityfx_dir): the folder a
+# variable names, the one `darner get-dlss` / `get-fsr` fill (NVIDIA's counted only once every file came: a fetch
+# stopped part way leaves the interposer alone), then beside darner.exe.
+$StreamlineFiles = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
+
+function Test-File([string]$dir, [string]$name) { [bool]($dir -and (Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf)) }
+
+# Then the folder Get-NVIDIA-DLSS.cmd fills, nvidia-sdk in this source (scripts\get-nvidia-sdks.ps1), which
+# darner.exe does not look in by itself: play-nvidia.ps1 names it in DARNER_STREAMLINE_DIR, and so does a start from
+# here (Pass: Set-StartEnvironment).
+$script:EnvStreamline = $env:DARNER_STREAMLINE_DIR
+$script:EnvFidelityFx = $env:DARNER_FIDELITYFX_DIR
+
+function Find-Streamline([string]$darnerDir) {
+    $ours = Join-Path $vhome 'nvidia-sdk\Streamline\bin\x64'
+    $complete = -not @($StreamlineFiles | Where-Object { -not (Test-File $ours $_) }).Count
+    $c = @()
+    if ($script:EnvStreamline) { $c += $script:EnvStreamline }
+    if ($complete) { $c += $ours }
+    if ($darnerDir) { $c += (Join-Path $darnerDir 'nvidia-sdk\Streamline\bin\x64'), $darnerDir }
+    $repoDir = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
+    $c += $repoDir
+    $dir = $c | Where-Object { Test-File $_ 'sl.interposer.dll' } | Select-Object -First 1
+    @{ Dlss = (Test-File $dir 'nvngx_dlss.dll'); Fg = (Test-File $dir 'nvngx_dlssg.dll'); Partial = (-not $complete -and -not $dir -and (Test-File $ours 'sl.interposer.dll'))
+        Dir = $dir; Pass = [bool]($dir -and $dir -eq $repoDir) }
+}
+
+# AMD's the same way: then amd-sdk\FidelityFX\bin in this source, where Get-AMD-FSR.cmd puts them.
+function Find-FidelityFx([string]$darnerDir) {
+    $c = @()
+    if ($script:EnvFidelityFx) { $c += $script:EnvFidelityFx }
+    $c += (Join-Path $vhome 'amd-fidelityfx')
+    if ($darnerDir) { $c += (Join-Path $darnerDir 'fidelityfx'), (Join-Path $darnerDir 'amd-sdk\FidelityFX\bin'), $darnerDir }
+    $repoDir = Join-Path $repo 'amd-sdk\FidelityFX\bin'
+    $c += $repoDir
+    $fgDir = $c | Where-Object { (Test-File $_ 'amd_fidelityfx_loader_dx12.dll') -and (Test-File $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
+    $upDir = $c | Where-Object { Test-File $_ 'amd_fidelityfx_upscaler_dx12.dll' } | Select-Object -First 1
+    $dir = if ($fgDir) { $fgDir } else { $upDir }
+    @{ Fg = [bool]$fgDir; Upscaler = [bool]$upDir; Partial = ([bool]$fgDir -xor [bool]$upDir); Dir = $dir; Pass = [bool]($dir -and $dir -eq $repoDir) }
+}
+
+function Get-Pc([string]$game, [string]$darner) {
+    $rig = Get-RigKeys $darner ''
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $build = [Environment]::OSVersion.Version.Build
+
+    $gpu = @{ Name = ''; Driver = ''; VramMB = 0; BudgetMB = 0; Vendor = ''; Laptop = $false }
+    $controllers = @(Get-CimInstance Win32_VideoController)
+    $shown = $controllers | Where-Object { $_.CurrentVerticalResolution } | Sort-Object CurrentVerticalResolution -Descending | Select-Object -First 1
+    if ($rig) {
+        $gpu.Name = $rig.Keys['gpu.name']; $gpu.VramMB = Get-IntOr $rig.Keys['gpu.dedicated_mb'] 0
+        $gpu.BudgetMB = Get-IntOr $rig.Keys['gpu.budget_mb'] 0; $gpu.Vendor = $rig.Keys['gpu.vendor']; $gpu.Laptop = $rig.Keys['gpu.laptop'] -eq '1'
+    }
+    $card = $controllers | Where-Object { $gpu.Name -and $_.Name -eq $gpu.Name } | Select-Object -First 1
+    if (-not $card) { $card = $controllers | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1 }
+    if (-not $card) { $card = $controllers | Select-Object -First 1 }
+    if ($card) {
+        $gpu.Driver = [string]$card.DriverVersion
+        if (-not $gpu.Name) { $gpu.Name = [string]$card.Name }
+    }
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($smi -and $gpu.Name -match 'NVIDIA') {
+        $row = & $smi.Source --query-gpu=driver_version,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+        if ($row -match '^\s*([\d.]+),\s*(\d+)') { $gpu.Driver = $Matches[1]; if (-not $gpu.VramMB) { $gpu.VramMB = [int]$Matches[2] } }
+    }
+    if (-not $gpu.VramMB -and $card) {
+        $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        Get-ChildItem $key -ErrorAction SilentlyContinue | ForEach-Object {
+            $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+            if ($p.DriverDesc -eq $card.Name -and $p.'HardwareInformation.qwMemorySize') { $gpu.VramMB = [int]([int64]$p.'HardwareInformation.qwMemorySize' / 1MB) }
+        }
+    }
+    if (-not $gpu.Vendor) { $gpu.Vendor = if ($gpu.Name -match 'NVIDIA') { 'NVIDIA' } elseif ($gpu.Name -match 'AMD|Radeon') { 'AMD' } elseif ($gpu.Name -match 'Intel|Arc') { 'Intel' } else { '' } }
+    # What Windows gives as the budget of a card of this size (rig.rs on an 8147 MB RX 6600: 7379 MB).
+    if (-not $gpu.BudgetMB -and $gpu.VramMB) { $gpu.BudgetMB = [int]($gpu.VramMB * 0.906) }
+    $rtx = if ($rig -and $rig.Keys['gpu.rtx']) { Get-IntOr $rig.Keys['gpu.rtx'] 0 } else { Get-RtxGeneration $gpu.Name }
+
+    $hagsMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
+    $hags = if ($rig -and $rig.Keys.ContainsKey('hags')) { $rig.Keys['hags'] -eq 'on' } else { ($hagsMode -eq 2) -or ($null -eq $hagsMode -and $build -ge 22000) }
+
+    $sticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+    $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
+    # The speed the sticks are sold at, where the part number says it (CMK32GX5M2B5600C36: 5600).
+    $rated = 0
+    foreach ($s in $sticks) {
+        foreach ($m in [regex]::Matches([string]$s.PartNumber, '\d{4}')) { $v = [int]$m.Value; if ($v -ge 2133 -and $v -le 9600 -and $v -gt $rated) { $rated = $v } }
+    }
+    $plan = ''
+    $planLine = powercfg /getactivescheme 2>$null
+    if ($planLine -match '\(([^)]+)\)\s*$') { $plan = $Matches[1] }
+
+    $disk = $null
+    if ($game) {
+        try {
+            $letter = (Split-Path -Qualifier $game).TrimEnd(':')
+            $vol = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
+            $disk = @{ Letter = $letter; Bus = ''; Media = ''; FreeGB = if ($vol) { $vol.SizeRemaining / 1GB } else { 0 } }
+            $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
+            $d = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+            $pd = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DeviceId -eq [string]$d.Number } | Select-Object -First 1
+            $disk.Bus = [string]$d.BusType
+            $disk.Media = if ($pd) { [string]$pd.MediaType } else { '' }
+        } catch { }
+    }
+
+    $darnerDir = if ($darner) { Split-Path $darner -Parent } else { $null }
+    $agility = $null
+    if ($darnerDir) {
+        $core = Join-Path $darnerDir 'D3D12\D3D12Core.dll'
+        if (Test-Path -LiteralPath $core) { $agility = (Get-Item -LiteralPath $core).VersionInfo.FileVersion }
+    }
+    $nvFiles = Find-Streamline $darnerDir
+    $amdFiles = Find-FidelityFx $darnerDir
+
+    $hwRt = Get-HwRt $darner $gpu $rtx
+    $ramMB = if ($rig) { Get-IntOr $rig.Keys['ram_mb'] 0 } else { [int]($os.TotalVisibleMemorySize / 1KB) }
+    $pc = [ordered]@{
+        Rig = $rig
+        CpuName = ([string]$cpu.Name -replace '\s+', ' ').Trim()
+        Cores = [int]$cpu.NumberOfCores
+        Threads = [int]$cpu.NumberOfLogicalProcessors
+        Gpu = $gpu
+        Rtx = $rtx
+        HwRt = $hwRt
+        Hags = $hags
+        Rebar = if ($rig) { $rig.Keys['rebar'] } else { '' }
+        RamGB = $ramMB / 1024
+        RamSticks = $sticks.Count
+        RamSpeed = $ramSpeed
+        RamRated = $rated
+        CommitLimitGB = $os.TotalVirtualMemorySize / 1MB
+        CommitFreeGB = $os.FreeVirtualMemory / 1MB
+        PhysFreeGB = $os.FreePhysicalMemory / 1MB
+        PageAuto = [bool]$cs.AutomaticManagedPagefile
+        Build = $build
+        Windows10 = $build -lt 22000
+        Width = if ($rig) { Get-IntOr $rig.Keys['monitor.width'] 0 } elseif ($shown) { [int]$shown.CurrentHorizontalResolution } else { 0 }
+        Height = if ($rig) { Get-IntOr $rig.Keys['monitor.height'] 0 } elseif ($shown) { [int]$shown.CurrentVerticalResolution } else { 0 }
+        Refresh = if ($rig) { Get-IntOr $rig.Keys['monitor.refresh_hz'] 0 } elseif ($shown) { [int]$shown.CurrentRefreshRate } else { 0 }
+        Plan = $plan
+        Disk = $disk
+        Agility = $agility
+        DlssFiles = $nvFiles.Dlss
+        DlssFg = $nvFiles.Fg
+        DlssPartial = $nvFiles.Partial
+        StreamlineDir = $nvFiles.Dir
+        StreamlinePass = $nvFiles.Pass
+        FsrFiles = $amdFiles.Fg
+        FsrUpscaler = $amdFiles.Upscaler
+        FsrPartial = $amdFiles.Partial
+        FidelityFxDir = $amdFiles.Dir
+        FidelityFxPass = $amdFiles.Pass
+        Leftover = @(Get-DarnerProcesses)
+        Heavy = @(Get-HeavyApps)
+    }
+    $pc.Tier = if ($rig) { Get-IntOr $rig.Keys['tier'] 1 } else { Get-FallbackTier $pc }
+    $pc.TierRange = if ($rig) { $rig.Keys['tier.range'] } else { '' }
+    $pc.TierMeasured = [bool]($rig -and $rig.Keys['tier.measured'] -eq '1')
+    $pc.ShaderHeap = Get-ShaderHeap $darner $gpu
+    [pscustomobject]$pc
+}
+
+# NVIDIA's shader heap for darner.exe, as the driver applies it now (`darner nv-profile --status`, nvprofile.rs; no
+# administrator needed). At the driver's 512 MiB it fills after some 2,000 pipelines and the device is lost
+# (0x887A0005, no page fault, no kernel event); 1 or 2 GiB in a driver profile of darner.exe's own stops that.
+# Null: not an NVIDIA card, a darner.exe without the command, or no answer.
+function ConvertFrom-NvProfileStatus([string[]]$lines, [string]$exe = 'darner.exe') {
+    foreach ($line in $lines) {
+        if ($line -notlike "${exe}:*") { continue }
+        if ($line -match 'shader heap (\d+) MiB') { return [pscustomobject]@{ MB = [int]$Matches[1]; Set = $true } }
+        if ($line -match 'shader heap not set') { return [pscustomobject]@{ MB = 512; Set = $false } }
+    }
+    $null
+}
+
+function Get-ShaderHeap([string]$darner, $gpu) {
+    if (-not $darner -or $gpu.Vendor -ne 'NVIDIA') { return $null }
+    if (-not (Get-KnownSwitches $darner @('nv-profile'))['nv-profile']) { return $null }
+    try { $out = & $darner nv-profile --status 2>$null } catch { return $null }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    ConvertFrom-NvProfileStatus @($out) (Split-Path -Leaf $darner)
+}
+
+# Whether the card runs DXR 1.1, as hardware ray tracing needs: darner.exe asks the card itself (`darner hardware-rt`,
+# main.rs); an older darner.exe that cannot say: by the name (RTX, Radeon RX 6000 and later, Arc).
+# The size darner nv-profile is asked for (it takes 1024 or 2048): 1 GiB on a card of 8 GB or less, as larp's README
+# advises for those cards; 2 GiB above, where an RTX 4080 SUPER ran 68 min without a loss (#164).
+function Get-NvHeapMB($gpu) {
+    if ($gpu -and $gpu.VramMB -gt 0 -and $gpu.VramMB -le 8704) { return 1024 }
+    2048
+}
+
+function Get-HwRt([string]$darner, $gpu, [int]$rtx) {
+    $key = "$darner|$($gpu.Name)|$($gpu.Driver)"
+    if ($script:HwRtCache -and $script:HwRtCache.Key -eq $key) { return $script:HwRtCache.Value }
+    $v = $null
+    if ($darner -and (Test-Path -LiteralPath $darner -PathType Leaf)) {
+        $out = @()
+        try { $out = @(& $darner 'hardware-rt' 2>$null) } catch { }
+        if ($out -contains 'dxr 1.1') { $v = $true } elseif ($out -contains 'no dxr 1.1') { $v = $false }
+    }
+    if ($null -eq $v) {
+        $n = ' ' + ([string]$gpu.Name -creplace '[^A-Za-z0-9]+', ' ').ToUpperInvariant() + ' '
+        $v = [bool]($rtx -ge 20 -or $n -cmatch ' RX [6789][0-9]{3} | ARC ')
+    }
+    $script:HwRtCache = @{ Key = $key; Value = $v }
+    $v
+}
+
+# Where the title keeps its saves (darner-core config.rs: DARNER_DATA_DIR, else <Darner folder>\data). A folder
+# picked in SYSTEME wins, then DARNER_DATA_DIR set in Windows. Without either, saves left in
+# %LOCALAPPDATA%\victory\data (a Victory folder that could not be moved at the rename, beside a Darner folder made
+# since) are used rather than an empty new folder: the start would otherwise find no saves at all.
+function Test-HasSaves([string]$dir) {
+    [bool]($dir -and (Test-Path -LiteralPath $dir -PathType Container) -and @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count)
+}
+
+function Get-DataDir {
+    $picked = [string]$script:State.dataDir
+    if ($picked -and (Test-Path -LiteralPath $picked -PathType Container)) { return [pscustomobject]@{ Path = $picked; Why = 'picked' } }
+    if ($script:EnvDataDir) { return [pscustomobject]@{ Path = $script:EnvDataDir; Why = 'env' } }
+    $own = Join-Path $vhome 'data'
+    if (Test-HasSaves $own) { return [pscustomobject]@{ Path = $own; Why = 'default' } }
+    $oldHome = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'victory') -Force -ErrorAction SilentlyContinue
+    $old = Join-Path $env:LOCALAPPDATA 'victory\data'
+    if ($oldHome -and -not ($oldHome.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-HasSaves $old)) { return [pscustomobject]@{ Path = $old; Why = 'victory' } }
+    [pscustomobject]@{ Path = $own; Why = 'default' }
+}
+
+# The environment a start hands darner.exe: DARNER_DATA_DIR as Get-DataDir says, DARNER_STREAMLINE_DIR and
+# DARNER_FIDELITYFX_DIR when NVIDIA's or AMD's files are only in this source's folders (Find-Streamline). Each goes
+# back to Windows' own value, or none, when it is not needed any more.
+function Set-EnvValue([string]$name, [string]$value) {
+    if ($value) { Set-Item -Path "Env:$name" -Value $value } else { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue }
+}
+
+function Set-StartEnvironment($data, $pc) {
+    Set-EnvValue 'DARNER_DATA_DIR' $(if ($data.Why -in 'picked', 'victory') { $data.Path } else { $script:EnvDataDir })
+    # Pass is only set when the files were found nowhere else, Windows' own folder included (it can name one without
+    # them): then this source's folder goes first.
+    Set-EnvValue 'DARNER_STREAMLINE_DIR' $(if ($pc -and $pc.StreamlinePass) { $pc.StreamlineDir } else { $script:EnvStreamline })
+    Set-EnvValue 'DARNER_FIDELITYFX_DIR' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFidelityFx })
+}
+
+# The DARNER_ switches this darner.exe knows: their names are in its bytes. A pack's switch that a build does not
+# have (an older release, a branch without that change) is left out of the start and shown as such, rather than
+# passed for nothing. Only a name found nowhere in the exe counts as unknown; a darner.exe that cannot be read
+# knows them all.
+# A name not followed by more of a name (DARNER_HW_RT inside DARNER_HW_RT_LIFT does not count). Rust keeps its
+# strings back to back, without a 0 between them: another switch name right after still ends it.
+function Test-WholeName([string]$text, [string]$name) {
+    $i = $text.IndexOf($name, [StringComparison]::Ordinal)
+    while ($i -ge 0) {
+        $end = $i + $name.Length
+        if ($end -ge $text.Length -or $text[$end] -cnotmatch '[A-Z0-9_]' -or
+            [string]::CompareOrdinal($text, $end, 'DARNER_', 0, 7) -eq 0) { return $true }
+        $i = $text.IndexOf($name, $i + 1, [StringComparison]::Ordinal)
+    }
+    $false
+}
+
+function Get-KnownSwitches([string]$darner, [string[]]$names) {
+    $r = @{}
+    $item = if ($darner) { Get-Item -LiteralPath $darner -ErrorAction SilentlyContinue } else { $null }
+    if (-not $item) { foreach ($n in $names) { $r[$n] = $true }; return $r }
+    $key = "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+    $c = $script:KnownCache
+    if (-not $c -or $c.Key -ne $key) { $c = @{ Key = $key; Names = @{} }; $script:KnownCache = $c }
+    $todo = @($names | Where-Object { $_ -and -not $c.Names.ContainsKey($_) } | Select-Object -Unique)
+    if ($todo.Count) {
+        $text = $null
+        try { $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($item.FullName)) } catch { }
+        # The whole name: DARNER_HW_RT inside DARNER_HW_RT_LIFT does not count.
+        foreach ($n in $todo) { $c.Names[$n] = ($null -eq $text) -or (Test-WholeName $text $n) }
+        $text = $null
+    }
+    foreach ($n in $names) { if ($n) { $r[$n] = [bool]$c.Names[$n] } }
+    $r
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The F1 menu's own rows (`darner menu-items`) and its restarts (DARNER_MENU_RESTART_FILE)
+# ---------------------------------------------------------------------------------------------------------------
+# darner.exe prints every F1 row as JSON: the variable, its page and the page's name, its name, the values it
+# takes with their names, whether a change applies at once, and the lines that say what it does
+# (crates\darner-gpu\src\host\menu.rs items_json). This window writes DARNER_MENU_* rows into
+# darner-settings.txt before each start (Write-SettingsRows); read from the exe, those rows are checked against
+# what this build's menu really takes, instead of against a list held here that drifts at every build. An older
+# darner.exe has no such command: everything below then gives $null and the rows are written as before.
+
+# The JSON as a table, variable -> the row. The values keep their order; '' (not set, the build's own default)
+# is one of them.
+function ConvertFrom-MenuItems([string]$json) {
+    if (-not $json) { return $null }
+    $o = $null
+    try { $o = $json | ConvertFrom-Json } catch { $o = $null }
+    if (-not $o -or -not $o.items) { return $null }
+    $r = @{}
+    foreach ($it in @($o.items)) {
+        if (-not $it.var) { continue }
+        $r[[string]$it.var] = @{
+            Var = [string]$it.var; Page = [string]$it.page; PageLabel = [string]$it.page_label
+            Label = [string]$it.label; Live = [bool]$it.live
+            Values = @(@($it.values) | ForEach-Object { [string]$_.value })
+            ValueLabels = @(@($it.values) | ForEach-Object { [string]$_.label })
+            Help = @(@($it.help) | ForEach-Object { [string]$_ })
+        }
+    }
+    if (-not $r.Count) { return $null }
+    $r
+}
+
+# `darner menu-items`, asked once per darner.exe (its path, size and time, as Get-KnownSwitches does).
+function Get-MenuItems([string]$darner) {
+    if (-not $darner) { return $null }
+    $item = Get-Item -LiteralPath $darner -ErrorAction SilentlyContinue
+    if (-not $item) { return $null }
+    $key = "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+    $c = $script:MenuItemsCache
+    if ($c -and $c.Key -eq $key) { return $c.Items }
+    $out = $null; $code = 1
+    try { $out = & $darner menu-items 2>$null; $code = $LASTEXITCODE } catch { $out = $null; $code = 1 }
+    $items = if ($code -eq 0) { ConvertFrom-MenuItems (($out | Out-String)) } else { $null }
+    $script:MenuItemsCache = @{ Key = $key; Items = $items }
+    $items
+}
+
+# What the rows about to be written look like to this build's menu: a row it does not have, or a value it does
+# not take, is a drift between this window and darner.exe. One note per problem, nothing when every row is
+# known. ($items $null: an older darner.exe, nothing to check against.)
+function Test-MenuRows($rows, $items) {
+    $notes = New-Object Collections.Generic.List[object]
+    if (-not $items -or -not $rows) { return $notes }
+    foreach ($k in $rows.Keys) {
+        $name = [string]$k
+        $it = $items[$name]
+        if (-not $it) { $notes.Add([pscustomobject]@{ Var = $name; Kind = 'unknown'; Value = [string]$rows[$k]; Takes = @() }); continue }
+        $v = [string]$rows[$k]
+        if (@($it.Values).Count -and @($it.Values) -notcontains $v) {
+            $notes.Add([pscustomobject]@{ Var = $name; Kind = 'value'; Value = $v; Takes = @($it.Values) })
+        }
+    }
+    $notes
+}
+
+# With DARNER_MENU_RESTART_FILE set, SAVE AND RESTART, PRELOAD SHADERS, CLEAR SHADER CACHE and the warm-up
+# restart write `play`, `preload` or `clear` to that file and end the game, instead of opening a console that
+# starts a second one (host\menu.rs restart_as). This window waits on the game anyway (Watch-Game), so it does
+# what was asked and starts the game again. A darner.exe without the variable in its bytes never writes the
+# file, and the variable is not set for it: those rows would otherwise end the game without starting it again.
+function Get-RestartFile { Join-Path $vhome 'launcher-restart.txt' }
+
+# The word the game left, or $null for no file, an empty one, or anything else. The file goes with the reading,
+# so a word is acted on once even if the start that follows fails.
+function Read-RestartWord([string]$path) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $word = ''
+    try { $word = ([IO.File]::ReadAllText($path)).Trim().ToLowerInvariant() } catch { $word = '' }
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    # The three words host\menu.rs writes (Then::word); kept here, not in a variable of the script, so
+    # the tests of this function test this list (scripts\tests\launcher.Tests.ps1 loads the functions alone).
+    if (@('play', 'preload', 'clear') -contains $word) { $word } else { $null }
+}
+
+# What CLEAR SHADER CACHE takes out of the cache folder: only what darner.exe puts there for shaders (play.rs:
+# shaders, pipelines; the translator stamp). The folder can be one picked in F1 that held other files before
+# (folders.rs keeps a full folder as it is), so the rest is left alone.
+function Get-ShaderCacheParts([string]$cache) {
+    if (-not $cache) { return @() }
+    @('shaders', 'pipelines', 'translator.txt' | ForEach-Object { Join-Path $cache $_ } | Where-Object { Test-Path -LiteralPath $_ })
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# -Test: the checks that need no PC, no window and no darner.exe
+# ---------------------------------------------------------------------------------------------------------------
+# `.\scripts\launcher.ps1 -Test` reads this file and the Pester file with PowerShell's own parser, then runs the
+# functions above against fixtures written here. It is the one command to run after touching this script;
+# scripts\tests\launcher.Tests.ps1 has the rest (Invoke-Pester).
+if ($Test) {
+    $fails = New-Object Collections.Generic.List[string]
+    function Confirm-That([string]$name, [bool]$ok, [string]$saw = '') {
+        if ($ok) { Write-Host ('  [ ok ] ' + $name) -ForegroundColor Green }
+        else { Write-Host ('  [FAIL] ' + $name + $(if ($saw) { '  -> ' + $saw } else { '' })) -ForegroundColor Red; $fails.Add($name) }
+    }
+    Write-Host 'launcher.ps1 -Test' -ForegroundColor Cyan
+
+    foreach ($f in @($PSCommandPath, (Join-Path $PSScriptRoot 'tests\launcher.Tests.ps1'))) {
+        if (-not (Test-Path -LiteralPath $f)) { Confirm-That ("parses: $(Split-Path $f -Leaf)") $false 'not found'; continue }
+        $errs = $null; $toks = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($f, [ref]$toks, [ref]$errs)
+        Confirm-That ("parses: $(Split-Path $f -Leaf)") (@($errs).Count -eq 0) (@($errs) | Select-Object -First 1 | ForEach-Object { $_.Message })
+    }
+    # Non-ASCII in this file would be read as ANSI by Windows PowerShell 5.1 (no BOM, see the head of the file).
+    $bytes = [IO.File]::ReadAllBytes($PSCommandPath)
+    Confirm-That 'this file is ASCII only' (-not (@($bytes | Where-Object { $_ -gt 127 }).Count))
+
+    $json = '{"items":[' +
+        '{"var":"DARNER_MENU_RT","page":"video","page_label":"VIDEO","label":"RAY TRACING","live":false,' +
+          '"values":[{"value":"off","label":"OFF"},{"value":"software","label":"IN SHADERS"},{"value":"hardware","label":"ON THE CARD"}],' +
+          '"help":["What the rays are traced by.",""]},' +
+        '{"var":"DARNER_MENU_FPS","page":"video","page_label":"VIDEO","label":"FRAMES A SECOND","live":true,' +
+          '"values":[{"value":"","label":"BUILD DEFAULT"},{"value":"30","label":"30"},{"value":"60","label":"60"}],"help":[]}]}'
+    $items = ConvertFrom-MenuItems $json
+    Confirm-That 'menu-items: two rows read' ($items -and $items.Count -eq 2) ("count=$($items.Count)")
+    Confirm-That 'menu-items: values in order' ($items -and (($items['DARNER_MENU_RT'].Values -join ',') -eq 'off,software,hardware')) ($items['DARNER_MENU_RT'].Values -join ',')
+    Confirm-That 'menu-items: live and labels' ($items -and $items['DARNER_MENU_FPS'].Live -and $items['DARNER_MENU_RT'].Label -eq 'RAY TRACING')
+    Confirm-That 'menu-items: the empty value is a value' ($items -and ($items['DARNER_MENU_FPS'].Values -contains ''))
+    Confirm-That 'menu-items: help lines without the empty one' ($items -and $items['DARNER_MENU_RT'].Help.Count -eq 2)
+    Confirm-That 'menu-items: rubbish gives nothing' ($null -eq (ConvertFrom-MenuItems 'not json'))
+    Confirm-That 'menu-items: no items gives nothing' ($null -eq (ConvertFrom-MenuItems '{"items":[]}'))
+
+    $good = [ordered]@{ DARNER_MENU_RT = 'hardware'; DARNER_MENU_FPS = '30' }
+    Confirm-That 'rows: all known, no note' (@(Test-MenuRows $good $items).Count -eq 0)
+    $bad = [ordered]@{ DARNER_MENU_RT = 'dxr2'; DARNER_MENU_NOPE = 'x' }
+    $n = @(Test-MenuRows $bad $items)
+    Confirm-That 'rows: a bad value and an unknown row' ($n.Count -eq 2) ("count=$($n.Count)")
+    Confirm-That 'rows: the bad value says what the menu takes' ((($n | Where-Object Kind -eq 'value').Takes -join ',') -eq 'off,software,hardware')
+    Confirm-That 'rows: the unknown row is named' ((($n | Where-Object Kind -eq 'unknown').Var) -eq 'DARNER_MENU_NOPE')
+    Confirm-That 'rows: an older darner.exe is not checked' (@(Test-MenuRows $good $null).Count -eq 0)
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('launcher-test-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        $f = Join-Path $tmp 'restart.txt'
+        Confirm-That 'restart: no file, no word' ($null -eq (Read-RestartWord $f))
+        foreach ($w in 'play', 'preload', 'clear') {
+            [IO.File]::WriteAllText($f, "  $($w.ToUpperInvariant())`r`n")
+            Confirm-That "restart: $w read whatever the case and the spaces" ((Read-RestartWord $f) -eq $w)
+            Confirm-That "restart: the file goes with the reading ($w)" (-not (Test-Path -LiteralPath $f))
+        }
+        [IO.File]::WriteAllText($f, 'format-c')
+        Confirm-That 'restart: another word is no word' ($null -eq (Read-RestartWord $f))
+        Confirm-That 'restart: and its file goes too' (-not (Test-Path -LiteralPath $f))
+        [IO.File]::WriteAllText($f, '')
+        Confirm-That 'restart: an empty file is no word' ($null -eq (Read-RestartWord $f))
+
+        Confirm-That 'cache: nothing in an empty folder' (@(Get-ShaderCacheParts $tmp).Count -eq 0)
+        New-Item -ItemType Directory -Force (Join-Path $tmp 'shaders') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $tmp 'translator.txt'), 'x')
+        [IO.File]::WriteAllText((Join-Path $tmp 'saves.db'), 'x')
+        $parts = @(Get-ShaderCacheParts $tmp)
+        Confirm-That 'cache: the shader parts that are there, and only those' ($parts.Count -eq 2) (($parts | Split-Path -Leaf) -join ',')
+        Confirm-That 'cache: another file of the folder is left alone' (-not (@($parts | Split-Path -Leaf) -contains 'saves.db'))
+        Confirm-That 'cache: no folder, nothing' (@(Get-ShaderCacheParts '').Count -eq 0)
+
+        $builtins = Get-BuiltinPresets
+        Confirm-That 'presets: three low/mid presets exist' ($builtins.Count -eq 3) ("count=$($builtins.Count)")
+        $script:State = @{ auto = $true; configs = @{}; packs = @{}; extra = '' }
+        Confirm-That 'presets: Use-NamedConfig loads eco-8gb' ((Use-NamedConfig 'eco-8gb') -and (-not $script:State.auto) -and $script:State.config -eq 'eco-8gb')
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+    Write-Host ''
+    if ($fails.Count) { Write-Host ("$($fails.Count) failed: " + ($fails -join '; ')) -ForegroundColor Red; exit 1 }
+    Write-Host 'all green' -ForegroundColor Green
+    exit 0
+}
+
+# The tier rule of crates\darner-gpu\src\rig.rs, for a darner.exe without `rig --keys`.
+function Get-FallbackTier($pc) {
+    $gb = $pc.Gpu.BudgetMB / 1024
+    $t = if ($gb -lt 5.5) { 0 } elseif ($gb -lt 9) { 1 } elseif ($gb -lt 14) { 2 } elseif ($gb -lt 20) { 3 } else { 4 }
+    if ($pc.RamGB -le 16.5) { $t = [math]::Min($t, 1) }
+    if ($pc.Gpu.Laptop) { $t = [math]::Min($t, 1) }
+    if ($pc.Rtx -lt 40) { $t = [math]::Min($t, 2) }
+    $t
+}
+
+# The PC as rows of (label, value), for AUTO-CONFIG and -Check.
+function Get-PcRows($pc) {
+    $g = $pc.Gpu
+    $dlss = if ($pc.DlssFiles) { T 'pc.present' } else { T 'pc.absent' }
+    $fsr = if ($pc.FsrFiles) { T 'pc.present' } else { T 'pc.absent' }
+    $disk = if ($pc.Disk) { T 'pc.disk_value' $pc.Disk.Letter $(if ($pc.Disk.Media -and $pc.Disk.Media -ne 'Unspecified') { $pc.Disk.Media } else { '' }) $pc.Disk.Bus $pc.Disk.FreeGB } else { T 'pc.no_game' }
+    $ram = if ($pc.RamSpeed) { T 'pc.ram_value' $pc.RamGB $pc.RamSticks $pc.RamSpeed } else { T 'pc.ram_value_nospeed' $pc.RamGB }
+    $tier = if ($pc.TierRange) { T 'pc.tier_value' $pc.Tier $pc.TierRange } else { [string]$pc.Tier }
+    @(
+        , @((T 'pc.card'), (T 'pc.card_value' $g.Name ($g.VramMB / 1024) ($g.BudgetMB / 1024)))
+        , @((T 'pc.driver'), $(if ($g.Driver) { $g.Driver } else { '-' }))
+        , @((T 'pc.screen'), (T 'pc.screen_value' $pc.Width $pc.Height $pc.Refresh))
+        , @((T 'pc.hags'), $(if ($pc.Hags) { T 'common.on' } else { T 'common.off' }))
+        , @((T 'pc.rebar'), $(if ($pc.Rebar -eq 'on') { T 'common.on' } elseif ($pc.Rebar -eq 'off') { T 'common.off' } else { '-' }))
+        , @((T 'pc.cpu'), (T 'pc.cpu_value' $pc.CpuName $pc.Cores $pc.Threads))
+        , @((T 'pc.ram'), $ram)
+        , @((T 'pc.free'), (T 'pc.free_value' $pc.PhysFreeGB $pc.CommitFreeGB $pc.CommitLimitGB))
+        , @((T 'pc.disk'), $disk)
+        , @((T 'pc.power'), $(if ($pc.Plan) { $pc.Plan } else { '-' }))
+        , @((T 'pc.windows'), (T 'pc.windows_value' $(if ($pc.Windows10) { 10 } else { 11 }) $pc.Build))
+        , @((T 'pc.dlss_fsr'), (T 'pc.dlss_fsr_value' $dlss $fsr))
+        , @((T 'pc.nv_heap'), $(if (-not $pc.ShaderHeap) { '-' } elseif ($pc.ShaderHeap.Set) { T 'pc.nv_heap_set' $pc.ShaderHeap.MB } else { T 'pc.nv_heap_default' }))
+        , @((T 'pc.tier'), $tier)
+        , @((T 'pc.build'), (Format-DarnerOrigin (Get-DarnerOrigin $script:DarnerExe)))
+    )
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# What auto-config picks
+# ---------------------------------------------------------------------------------------------------------------
+# The Series S scene height of each DLSS mode (play.rs S_SIZES; see Get-ProfileRows).
+function Test-DlssPossible($pc) { [bool]($pc.Rtx -ge 20 -and $pc.DlssFiles) }
+
+# The ray tracing the settings file holds now (play.rs: the RAY TRACING row, else the lines F1 writes for it:
+# DARNER_HW_RT=1 hardware, DARNER_BVH_BUILDER=1 software).
+function Get-SavedRt {
+    $rows = Read-KeyFile $settingsFile
+    $rt = [string]$rows['DARNER_MENU_RT']
+    if ($rt -in 'off', 'software', 'hardware') { return $rt }
+    if ($rows['DARNER_HW_RT'] -eq '1') { return 'hardware' }
+    if ($rows['DARNER_BVH_BUILDER'] -eq '1') { return 'software' }
+    'off'
+}
+
+function Get-AutoProfile($pc) {
+    $p = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 0; fgType = 'auto'; fps = 1000; rt = 'off' }
+    $rig = $pc.Rig
+    # Ray tracing is not auto-config's to turn on (rig.rs: it crashed on nearly every card class that tried it): the
+    # rig's "off" when it says one, else what the player chose in F1 stays.
+    $p.rt = if ($rig -and $rig.Set['DARNER_MENU_RT']) { $rig.Set['DARNER_MENU_RT'] } else { Get-SavedRt }
+    if ($p.rt -eq 'hardware' -and -not $pc.HwRt) { $p.rt = 'off' }
+    if ($rig -and $rig.Set.Count) {
+        if ($rig.Set['DARNER_MENU_CONSOLE']) { $p.console = $rig.Set['DARNER_MENU_CONSOLE'] }
+        if ($rig.Set['DARNER_MENU_RES']) { $p.res = $rig.Set['DARNER_MENU_RES'] }
+        if ($rig.Set['DARNER_MENU_DLSS']) { $p.dlss = $rig.Set['DARNER_MENU_DLSS'] }
+        $p.fg = Get-IntOr $rig.Set['DARNER_MENU_FRAMEGEN'] 0
+        $p.fps = Get-IntOr $rig.Set['DARNER_MENU_FPS'] 1000
+    } else {
+        $dlss = Test-DlssPossible $pc
+        $p.console = if (-not $dlss -or $pc.Tier -le 1) { 'series-s' } else { 'series-x' }
+        $p.res = if ($pc.Height -ge 1440 -or $pc.Height -eq 0) { '1440' } else { '1080to1440' }
+        $p.dlss = if ($dlss) { 'quality' } else { 'off' }
+        $p.fg = if ($dlss -and $pc.Rtx -ge 40 -and $pc.Hags) { 2 } else { 0 }
+    }
+    if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc) -and -not ($p.fgType -eq 'fsr4' -and $pc.FsrUpscaler)) { $p.dlss = 'off' }
+    if ($p.fg -lt 2) { $p.fg = 0 }
+    $p
+}
+
+function Get-Profile($pc) {
+    $auto = Get-AutoProfile $pc
+    if ($script:State.auto -or -not ($script:State.profile -is [hashtable])) { return $auto }
+    $p = @{}
+    foreach ($k in $auto.Keys) { $p[$k] = if ($script:State.profile.ContainsKey($k) -and "$($script:State.profile[$k])" -ne '') { $script:State.profile[$k] } else { $auto[$k] } }
+    $p.fg = Get-IntOr $p.fg 0
+    $p.fps = Get-IntOr $p.fps 1000
+    if ($p.rt -notin 'off', 'software', 'hardware') { $p.rt = 'off' }
+    # A configuration saved on another PC: what this card cannot run is turned off rather than started.
+    if ($p.rt -eq 'hardware' -and -not $pc.HwRt) { $p.rt = 'off' }
+    if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc) -and -not ($p.fgType -eq 'fsr4' -and $pc.FsrUpscaler)) { $p.dlss = 'off' }
+    if ($p.fg -ge 3 -and $pc.Rtx -lt 50) { $p.fg = 2 }
+    if ($p.fg -ge 2 -and $p.dlss -eq 'off' -and -not $pc.FsrFiles) { $p.fg = 0 }
+    $p
+}
+
+function Get-Workers($pc) {
+    if ($script:State.adjust.workers) { return [string]$script:State.adjust.workers }
+    if ($pc.Rig -and $pc.Rig.Start['DARNER_PIPELINE_WORKERS']) { return $pc.Rig.Start['DARNER_PIPELINE_WORKERS'] }
+    if ($pc.CommitFreeGB -lt $CommitTightGB) { return '2' }
+    if ($pc.CommitFreeGB -lt $CommitComfortGB) { return '4' }
+    # The layer's own choice on a 32 GB PC is 8; a third of the threads leaves the rest to the title.
+    [string][math]::Max(2, [math]::Min(8, [math]::Floor($pc.Threads / 3)))
+}
+
+# The packs: switches measured together, each on or off as a whole (REGLAGES). Recommended: on by default for
+# this PC; the player's own tick wins once auto-config is off.
+function Get-Packs($pc, $profile) {
+    $packs = New-Object Collections.Generic.List[object]
+
+    $measured = [ordered]@{ DARNER_POOL_SMALL = '1'; DARNER_SWEEP_OFF_THREAD = '1'; DARNER_PAGE_COMPACT = '1'; DARNER_TEX_PARK_LIVE_ROOM = '1'
+        DARNER_HOST_FLOAT = '1'; DARNER_NULL_ZERO = '1'; DARNER_KEEP_SHOWN = '3'; DARNER_ALIAS_DIRECT = '0' }
+    # With frame generation: the interface recomposed over the generated frames, and the F3 panel drawn in that plane
+    # so it stays readable at 2X (builds with it: feat/fg-panel-ui).
+    if ($profile.fg -ge 2) { $measured.DARNER_FG_UI_RECOMP = '1'; $measured.DARNER_FG_PANEL_UI = '1' }
+    $nv = $pc.Gpu.Vendor -eq 'NVIDIA'
+    $packs.Add([pscustomobject]@{ Id = 'measured'; Title = T 'pack.measured.title'; Sub = T 'pack.measured.sub'
+        Why = if ($nv) { T 'pack.measured.why_nvidia' } else { T 'pack.measured.why_other' $pc.Gpu.Vendor }; Recommended = $nv; Set = $measured })
+
+    $vram = [ordered]@{}
+    if ($pc.Rig -and $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']) {
+        $vram.DARNER_TEXTURE_ROOM_PERCENT = $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']
+        if ($profile.fg -ge 2) { $vram.DARNER_FRAMEGEN_ROOM_RESERVE = '1' }
+    }
+    if ($script:State.adjust.room) {
+        $vram.DARNER_TEXTURE_ROOM_PERCENT = [string]$script:State.adjust.room
+        $vram.Remove('DARNER_FRAMEGEN_ROOM_RESERVE')
+    }
+    $gb = $pc.Gpu.BudgetMB / 1024
+    $vsub = if ($vram.Count) { T 'pack.vram.sub_set' $vram.DARNER_TEXTURE_ROOM_PERCENT } elseif ($gb -ge 14) { T 'pack.vram.sub_big' } else { T 'pack.vram.sub_small' $gb }
+    $packs.Add([pscustomobject]@{ Id = 'vram'; Title = T 'pack.vram.title'; Sub = $vsub; Why = T 'pack.vram.why' $gb $pc.Tier; Recommended = $true; Set = $vram })
+
+    $w = Get-Workers $pc
+    $ramSet = [ordered]@{ DARNER_PIPELINE_WORKERS = $w }
+    if ($pc.RamGB -is [ValueType] -and $pc.RamGB -gt 0 -and $pc.RamGB -le 16.5) {
+        $ramSet.DARNER_WINDOW_KB = '1024'
+        $ramSet.DARNER_WINDOW_TAILS = '1'
+    }
+    $packs.Add([pscustomobject]@{ Id = 'ramcpu'; Title = T 'pack.ramcpu.title'; Sub = T 'pack.ramcpu.sub' $w $pc.Threads
+        Why = T 'pack.ramcpu.why' $pc.CommitFreeGB $CommitComfortGB; Recommended = $true; Set = $ramSet })
+
+    $packs.Add([pscustomobject]@{ Id = 'stutter'; Title = T 'pack.stutter.title'; Sub = T 'pack.stutter.sub'; Why = T 'pack.stutter.why'; Recommended = $true
+        Set = [ordered]@{ DARNER_FAST_PUBLISH = '1'; DARNER_DUE_INDEX = '1'; DARNER_PLACED_FILLS = '1' } })
+
+    # Ray tracing on the card: a BLAS refit reads only a source whose build list was submitted (gtahub #446, on by
+    # default upstream; without it Aftermath showed an MMU fault in "AS Build or Refit" on about 8 % of a 4070 Ti's
+    # starts). Not measured on our PCs yet, so ticked by hand; a build without it shows the pack greyed. Shown with ray
+    # tracing on only: software ray tracing runs on the card's cores too where it has them (Get-Plan).
+    if ($pc.HwRt -and $profile.rt -ne 'off') {
+        $packs.Add([pscustomobject]@{ Id = 'rtsafe'; Title = T 'pack.rtsafe.title'; Sub = T 'pack.rtsafe.sub'; Why = T 'pack.rtsafe.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_HW_RT_REFIT_BUILT = '1' } })
+    }
+
+    # Beta channel only (branch beta, the rebar host): the fixes played on a 4080 on 2026-12-09. Full barriers around
+    # the in-place ray tracing updates (87 min without a loss, cost within noise; not a cure: 1 loss in about 100 min)
+    # and rebar's buffer pools off (water that went missing came back). Ticked by default on beta, greyed on a
+    # darner.exe that does not have them.
+    if ((Get-Channel) -eq 'beta') {
+        $packs.Add([pscustomobject]@{ Id = 'beta'; Title = T 'pack.beta.title'; Sub = T 'pack.beta.sub'; Why = T 'pack.beta.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_HW_RT_INPLACE_BARRIERS = 'full'; DARNER_REBAR_POOLS = '0' } })
+    }
+
+    # The console's own mip levels for the compute programs (sky, reflections, occlusion; foxhound #591): closer to the
+    # console's picture, 4 to 8 ms more on the card, a new shader key (one preload). Never on by itself.
+    $packs.Add([pscustomobject]@{ Id = 'fidelity'; Title = T 'pack.fidelity.title'; Sub = T 'pack.fidelity.sub'; Why = T 'pack.fidelity.why'; Recommended = $false
+        Set = [ordered]@{ DARNER_SAMPLE_GRAD = '1' } })
+
+    # What this darner.exe does not know is left out; a pack with nothing left cannot be ticked.
+    $names = @(foreach ($p in $packs) { $p.Set.Keys })
+    $known = Get-KnownSwitches $script:DarnerExe $names
+    foreach ($p in $packs) {
+        $missing = @($p.Set.Keys | Where-Object { -not $known[$_] })
+        foreach ($k in $missing) { $p.Set.Remove($k) }
+        $usable = $p.Set.Count -gt 0 -or $missing.Count -eq 0
+        $on = if ($script:State.packs.ContainsKey($p.Id) -and -not $script:State.auto) { [bool]$script:State.packs[$p.Id] } else { $p.Recommended }
+        $p | Add-Member -NotePropertyName On -NotePropertyValue ([bool]($on -and $usable))
+        $p | Add-Member -NotePropertyName Usable -NotePropertyValue $usable
+        $p | Add-Member -NotePropertyName Missing -NotePropertyValue $missing
+    }
+    $packs
+}
+
+function Get-ExtraSwitches {
+    $o = [ordered]@{}
+    foreach ($item in ([string]$script:State.extra -split '[\s,;]+(?=DARNER_)')) {
+        if ($item -match '^\s*(DARNER_[A-Z0-9_]+)\s*=(.*)$') { $o[$Matches[1]] = $Matches[2].Trim() }
+    }
+    $o
+}
+
+# Switches in the shader cache's key (crates\darner-gpu\src\shader_cache.rs: KEYED, and what its key adds): a change
+# of one translates again. Whole names first, then families; a name only some builds have does no harm here. The
+# ray tracing switches other than HW_RT and HW_RT_LIFT change no shader (hwrt.rs): they ask for no preload.
+$ShaderKeySwitches = '^DARNER_((HOST_FLOAT|SAMPLE_GRAD|SAMPLED_MARKS|HW_RT|HW_RT_LIFT|EXACT64|RDNA_FLOAT|NAN_SCRUB|PORT_CBV|FILTER_3D|EARLY_DEPTH|VIEW_START_REMAINDER|WATER_VOLUME_PORTALS|HELPER_OWN|FIRST_HALF|STRICT_JOINS|UNIFORM_LOADS|SHADOW_RAYS_LIT|MEMORY_NEAR|THREAD_TICKET|RAW_HIGH|LOOPS_WAVE|HDR_CLAMP|DEFRAG|SAFE_SINGLE_WAVE|CODE_TABLE_AFTER|VMEM_ALIGN4|PAIR_FIRST|MOVREL_WATERFALL|LICM_CBUF|CB_ROWS|CBV_SLOT_GUARD|PARTICLE_KNEE|MASK_RECIPES|FOLD_MOVREL)$|(HWRT_|BVH_|SHADER_|WAVE_|LDS_|LEGACY_|MED3_|MINMAX_|F16_|MESH_|FIRSTLANE_|GUARD_|QUAD_))'
+
+# A preload for each darner.exe (its bytes), graphics driver and processor: each changes what the pipelines are.
+function Get-PreloadKey($pc, [string]$darner) {
+    if (-not $darner) { return '' }
+    $hash = try { (Get-FileHash -LiteralPath $darner -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' }
+    "$hash|$($pc.Gpu.Driver)|$($pc.CpuName)"
+}
+
+function Get-Plan($pc, [string]$game, [string]$darner) {
+    $profile = Get-Profile $pc
+    $packs = Get-Packs $pc $profile
+    $set = [ordered]@{}
+    foreach ($p in $packs) { if ($p.On) { foreach ($k in $p.Set.Keys) { $set[$k] = $p.Set[$k] } } }
+    $extra = Get-ExtraSwitches
+    foreach ($k in $extra.Keys) { $set[$k] = $extra[$k] }
+    if ($extra.Contains('DARNER_TEXTURE_ROOM_PERCENT') -and -not $extra.Contains('DARNER_FRAMEGEN_ROOM_RESERVE')) {
+        $set.Remove('DARNER_FRAMEGEN_ROOM_RESERVE')
+    }
+    # Extra switches of a configuration made on another PC: the card's ray tracing cores only where it has them.
+    if (-not $pc.HwRt -and $set.Contains('DARNER_HW_RT')) { $set.Remove('DARNER_HW_RT') }
+    # F1's software ray tracing runs on the card's cores where it has them (play.rs prefer_hardware_rt) unless
+    # DARNER_RT_HARDWARE=0: the pill says software, so the start keeps it in shaders.
+    if ($profile.rt -eq 'software' -and $pc.HwRt -and -not $set.Contains('DARNER_HW_RT') -and -not $set.Contains('DARNER_RT_HARDWARE') -and
+        (Get-KnownSwitches $darner @('DARNER_RT_HARDWARE'))['DARNER_RT_HARDWARE']) { $set['DARNER_RT_HARDWARE'] = '0' }
+    if (-not $script:PreloadKey) { $script:PreloadKey = Get-PreloadKey $pc $darner }
+    # The switches that are part of the shader cache's key (shader_cache.rs) make other pipelines: a preload again.
+    $shaderPart = @($set.Keys | Where-Object { $_ -match $ShaderKeySwitches } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }) -join ','
+    $key = if ($script:PreloadKey) { "$($script:PreloadKey)|rt=$($profile.rt)|$shaderPart" } else { '' }
+    # ForcePreload: PRELOAD SHADERS in the F1 menu, which comes back here through the restart file
+    # (Read-RestartWord); Start-Game clears it once the start that follows has it.
+    $preload = [bool]($script:ForcePreload -or ($script:State.preloadAuto -and $key -and (($script:State.preloaded -ne $key) -or $script:State.adjust.preload)))
+    $a = New-Object Collections.Generic.List[string]
+    $a.Add('play'); $a.Add($(if ($game) { $game } else { '<game_scarlett_master.exe>' }))
+    if ($profile.console -eq 'series-s') { $a.Add('--series-s') }
+    foreach ($x in @('--res', $profile.res, '--dlss', $profile.dlss, '--fg-type', $profile.fgType, '--fps', [string]$profile.fps)) { $a.Add($x) }
+    if ($profile.fg -ge 2) { $a.Add('--framegen'); $a.Add([string]$profile.fg) }
+    if ($preload) { $a.Add('--preload') }
+    foreach ($k in $set.Keys) { $a.Add('--set'); $a.Add("$k=$($set[$k])") }
+    [pscustomobject]@{ Profile = $profile; Packs = $packs; Set = $set; Preload = $preload; PreloadKey = $key; Args = $a.ToArray() }
+}
+
+function Format-Command([string]$darner, [string[]]$a) {
+    $exe = if ($darner) { $darner } else { 'darner.exe' }
+    "& '$exe' " + (($a | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' ')
+}
+
+# The F1 rows of a profile: the saved rows go over darner.exe's options at a start (play.rs `settings`).
+function Get-ProfileRows($profile) {
+    $rows = [ordered]@{
+        DARNER_MENU_CONSOLE = $profile.console
+        DARNER_MENU_RES = $profile.res
+        DARNER_MENU_DLSS = $profile.dlss
+        DARNER_MENU_FRAMEGEN = [string]$profile.fg
+        DARNER_MENU_FG_TYPE = $profile.fgType
+        DARNER_MENU_FPS = [string]$profile.fps
+        DARNER_MENU_RT = $(if ($profile.rt) { [string]$profile.rt } else { 'off' })
+    }
+    # The Series S scene size picks its DLSS mode (S_SIZES); left as it was, it would undo the DLSS row.
+    # Kept inside this function because launcher.Tests.ps1 AST-loads functions without top-level vars.
+    $seriesSSizes = @{ off = '720'; dlaa = '720'; quality = '720'; balanced = '626'; performance = '540'; ultraperformance = '360' }
+    if ($profile.console -eq 'series-s') { $rows.DARNER_MENU_S_RES = $seriesSSizes[$profile.dlss] }
+    if (-not $script:State.auto) { $rows.DARNER_MENU_PRESET = 'custom' }
+    $rows
+}
+
+# The rows into darner-settings.txt: old lines of the same names go, the rest of the file stays as it is.
+function Write-SettingsRows($rows) {
+    Initialize-Home
+    $lines = New-Object Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $settingsFile) {
+        $backup = "$settingsFile.before-launcher"
+        if (-not (Test-Path -LiteralPath $backup)) { Copy-Item -LiteralPath $settingsFile -Destination $backup -ErrorAction SilentlyContinue }
+        foreach ($l in [IO.File]::ReadAllLines($settingsFile)) {
+            if ($l -match '^\s*(DARNER_[A-Z0-9_]+)\s*=' -and $rows.Contains($Matches[1])) { continue }
+            $lines.Add($l)
+        }
+    }
+    foreach ($k in $rows.Keys) { $lines.Add("$k=$($rows[$k])") }
+    [IO.File]::WriteAllText($settingsFile, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+}
+
+# Why each pick, in the player's language.
+function Get-Reasons($pc, $plan) {
+    $r = New-Object Collections.Generic.List[string]
+    $p = $plan.Profile
+    $vram = $pc.Gpu.VramMB / 1024
+    if ($p.console -eq 'series-x') {
+        $res = switch ($p.res) { '1440' { T 'why.res_1440' } '4k' { T 'why.res_4k' } default { T 'why.res_1080to1440' } }
+        $r.Add((T 'why.series_x' $res $pc.Width $pc.Height $vram))
+    } else {
+        $r.Add($(if (Test-DlssPossible $pc) { T 'why.series_s_small' $vram } else { T 'why.series_s_nodlss' $pc.Gpu.Vendor }))
+    }
+    if ($p.dlss -ne 'off') { $r.Add((T 'why.dlss' (T "dlss.$($p.dlss)") $pc.Rtx)) }
+    elseif ($pc.Rtx -ge 20 -and -not $pc.DlssFiles) { $r.Add((T 'why.dlss_nofiles')) }
+    else { $r.Add((T 'why.dlss_off')) }
+    if ($p.fg -ge 2) { $r.Add((T 'why.fg_on' $p.fg)) }
+    elseif ($pc.Rtx -ge 40 -and -not $pc.Hags) { $r.Add((T 'why.fg_hags')) }
+    else { $r.Add((T 'why.fg_off')) }
+    $r.Add($(switch ($p.rt) { 'hardware' { T 'why.rt_hardware' } 'software' { T 'why.rt_software' } default { if ($pc.HwRt) { T 'why.rt_off' } else { T 'why.rt_nodxr' } } }))
+    $r.Add((T 'why.tier' ($pc.Gpu.BudgetMB / 1024) $pc.Tier $(if ($pc.TierMeasured) { T 'why.tier_measured' } else { T 'why.tier_guess' })))
+    if ($pc.CommitFreeGB -ge $CommitComfortGB) { $r.Add((T 'why.ram_ok' $pc.RamGB $pc.CommitFreeGB)) }
+    else { $r.Add((T 'why.ram_short' $pc.RamGB $pc.CommitFreeGB $CommitComfortGB)) }
+    $r.Add((T 'why.workers' (Get-Workers $pc) $pc.Threads))
+    if ($pc.Refresh -ge 100 -and $p.fps -ge 1000) { $r.Add((T 'why.fps_nocap' $pc.Refresh)) }
+    elseif ($p.fps -lt 1000) { $r.Add((T 'why.fps_cap' $p.fps)) }
+    $on = @($plan.Packs | Where-Object On)
+    $r.Add((T 'why.packs' $on.Count $plan.Packs.Count (($on | ForEach-Object { $_.Title }) -join ', ')))
+    $r.Add($(if ($plan.Preload) { T 'why.preload_now' } else { T 'why.preload_done' }))
+    foreach ($k in 'workers', 'room', 'preload') {
+        if ($script:State.adjust[$k]) { $r.Add((T "adjust.$k" $script:State.adjust[$k])) }
+    }
+    $r
+}
+
+# What darner.exe does with this card (play.rs): rtx_fg, DLSS and its frame generation (dlss_framegen_card, RTX 40
+# and later); rtx, DLSS with AMD's FSR 3 frame generation over it; amd_fsr4, AMD's PC FSR
+# upscaler and frame generation (amd_fsr4_card: RDNA 2 to 4, Radeon 8xxM / 80xxS); amd, nvidia (GTX), intel,
+# other: neither DLSS nor an FSR route by default (FSR 4 picked by hand still runs AMD's upscaler).
+function Get-CardKind($pc) {
+    $n = ' ' + ($pc.Gpu.Name -creplace '[^A-Za-z0-9]+', ' ').ToUpperInvariant() + ' '
+    if ($pc.Rtx -ge 40) { 'rtx_fg' }
+    elseif ($pc.Rtx -ge 20) { 'rtx' }
+    elseif ($pc.Gpu.Vendor -eq 'AMD') { if ($n -cmatch ' RX [679][0-9]{3} | 80[0-9]{2}S | 8[0-9]{2}M ') { 'amd_fsr4' } else { 'amd' } }
+    elseif ($pc.Gpu.Vendor -eq 'NVIDIA') { 'nvidia' }
+    elseif ($pc.Gpu.Vendor -eq 'Intel') { 'intel' }
+    else { 'other' }
+}
+
+# What can be installed from the window: NVIDIA's, AMD's and Microsoft's own files, by the fetchers in
+# scripts\ that `darner get-*` embeds (the same files, checked the same way, into the folders darner.exe reads),
+# so they can be had before there is a build. Useful: what this card and the picks use; Required: the game closes
+# without. Show: worth a row on this card.
+function Get-Components($pc) {
+    $dDir = if ($script:DarnerExe) { Split-Path $script:DarnerExe -Parent } else { $null }
+    $kind = Get-CardKind $pc
+    $fsrPicked = (Get-Profile $pc).fgType -in 'fsr', 'fsr4'
+    @(
+        [pscustomobject]@{ Id = 'dlss'; Name = 'DLSS + DLSS Frame Generation (NVIDIA)'; Present = [bool]($pc.DlssFiles -and $pc.DlssFg); Partial = [bool]$pc.DlssPartial
+            Useful = ($pc.Rtx -ge 20); Required = $false; Show = ($pc.Rtx -ge 20 -or $pc.DlssFiles); Script = 'get-nvidia-sdks.ps1'; Verb = 'get-dlss'; MB = 70
+            To = (Join-Path $vhome 'nvidia-sdk'); Declined = (Join-Path $vhome 'nvidia-sdk\declined'); About = 'comp.dlss.about' }
+        [pscustomobject]@{ Id = 'fsr'; Name = 'FSR 3 Frame Generation + FSR 4 (AMD)'; Present = [bool]($pc.FsrFiles -and $pc.FsrUpscaler); Partial = [bool]$pc.FsrPartial
+            Useful = ($kind -in 'rtx', 'amd_fsr4' -or $fsrPicked); Required = $false; Show = $true; Script = 'get-amd-fsr.ps1'; Verb = 'get-fsr'; MB = 85
+            To = (Join-Path $vhome 'amd-fidelityfx'); Declined = (Join-Path $vhome 'amd-fidelityfx\declined'); About = 'comp.fsr.about' }
+        [pscustomobject]@{ Id = 'd3d12'; Name = 'D3D12 Agility SDK (Microsoft)'; Present = [bool]$pc.Agility; Partial = $false
+            Useful = [bool]$pc.Windows10; Required = [bool]$pc.Windows10; Show = [bool]($pc.Windows10 -or $pc.Agility); Script = 'get-d3d12.ps1'; Verb = 'get-d3d12'; MB = 22
+            To = $(if ($dDir) { Join-Path $dDir 'D3D12' } else { $null }); Declined = $null; About = 'comp.d3d12.about' }
+    )
+}
+
+# Each maker's own driver page, opened in the browser (the launcher fetches no driver, and nothing but the makers'
+# own files: MFG Unlocker, someone else's mod, is left to darner.exe's F1 menu).
+$DriverPages = @{ NVIDIA = 'https://www.nvidia.com/drivers/'; AMD = 'https://www.amd.com/en/support/download/drivers.html'; Intel = 'https://www.intel.com/content/www/us/en/support/detect.html' }
+
+# The components this PC's picks would use and that are not there yet (the ones the player was not asked about
+# before a start, unless $all).
+function Get-MissingComponents($pc, [switch]$all) {
+    @(Get-Components $pc | Where-Object { $_.Show -and ($_.Useful -or $_.Required) -and -not $_.Present -and $_.To -and ($all -or -not $script:State.installSkip[$_.Id]) })
+}
+
+function Format-ComponentState($c) {
+    if ($c.Present) { T 'pc.present' }
+    elseif ($script:InstallFailed -and $script:InstallFailed[$c.Id]) { T 'sys.install_failed' $script:InstallFailed[$c.Id] }
+    elseif ($c.Partial) { T 'sys.partial' }
+    elseif ($c.Useful) { T 'sys.missing_useful' }
+    else { T 'sys.missing_optional' }
+}
+
+# The components as the confirmation lists them: name, then what it is, where from, its licence and size.
+function Format-ComponentList($comps) {
+    ($comps | ForEach-Object { "- $($_.Name)`n  " + (T $_.About $_.MB) }) -join "`n`n"
+}
+
+# What only the player can change: Windows, the BIOS, files to fetch.
+function Get-Todo($pc) {
+    $t = New-Object Collections.Generic.List[object]
+    $add = { param($level, $text) $t.Add([pscustomobject]@{ Level = $level; Text = $text }) }
+    $want = $pc.RamGB + 32
+    if ($pc.CommitLimitGB -lt $want) { & $add 'fix' (T 'todo.pagefile' $pc.CommitLimitGB $want) }
+    if ($pc.CommitFreeGB -lt $CommitTightGB) { & $add 'fix' (T 'todo.close_apps' $pc.CommitFreeGB) }
+    $stale = @($pc.Leftover | Where-Object LeftBehind)
+    if ($stale.Count) { & $add 'fix' (T 'todo.leftover' $stale.Count) }
+    if ($pc.Disk -and $pc.Disk.Bus) {
+        if ($pc.Disk.Media -eq 'HDD') { & $add 'fix' (T 'todo.hdd' $pc.Disk.Letter) }
+        elseif ($pc.Disk.Bus -ne 'NVMe') { & $add 'warn' (T 'todo.sata' $pc.Disk.Letter $pc.Disk.Bus) }
+    }
+    if ($pc.RamRated -gt $pc.RamSpeed + 200) { & $add 'warn' (T 'todo.xmp' $pc.RamSpeed $pc.RamRated) }
+    if ($pc.Plan -and $pc.Plan -match 'saver|economi|Energiebesparing|Energiespar') { & $add 'warn' (T 'todo.power' $pc.Plan) }
+    if ($pc.Rtx -ge 40 -and -not $pc.Hags) { & $add 'fix' (T 'todo.hags') }
+    if ($pc.ShaderHeap -and $pc.ShaderHeap.MB -lt 1024) { $t.Add([pscustomobject]@{ Level = 'fix'; Text = (T 'todo.nv_heap' $pc.ShaderHeap.MB (Get-NvHeapMB $pc.Gpu)); Action = 'nvprofile' }) }
+    foreach ($c in @(Get-Components $pc | Where-Object { $_.Show -and -not $_.Present -and ($_.Useful -or $_.Required -or $_.Partial) })) {
+        $level = if ($c.Required) { 'fix' } elseif ($c.Id -eq 'dlss') { 'warn' } else { 'info' }
+        $text = if ($c.Partial) { T 'todo.component_partial' $c.Name } else { T "todo.$($c.Id)_files" }
+        $t.Add([pscustomobject]@{ Level = $level; Text = $text; Action = $c.Id })
+    }
+    if ($pc.Rebar -eq 'off') { & $add 'info' (T 'todo.rebar') }
+    $extra = Get-ExtraSwitches
+    if ($extra.Count) {
+        $known = Get-KnownSwitches $script:DarnerExe @($extra.Keys)
+        $unknown = @($extra.Keys | Where-Object { -not $known[$_] })
+        if ($unknown.Count) { & $add 'warn' (T 'todo.unknown_switches' ($unknown -join ', ')) }
+    }
+    if ($script:Plan) {
+        foreach ($pk in @($script:Plan.Packs | Where-Object { $_.Missing.Count })) { & $add 'info' (T 'todo.pack_missing' $pk.Title ((@($pk.Missing) | ForEach-Object { $_ -replace '^DARNER_', '' }) -join ', ')) }
+    }
+    $data = Get-DataDir
+    if ($data.Why -eq 'victory') { & $add 'info' (T 'todo.data_victory' $data.Path) }
+    if ($script:State.dataDir -and $data.Why -ne 'picked') { & $add 'warn' (T 'todo.saves_missing' $script:State.dataDir $data.Path) }
+    $origin = Get-DarnerOrigin $script:DarnerExe
+    if ($origin -and $origin.Stale) { & $add 'warn' (T 'todo.stale_build' $origin.Profile $origin.Built) }
+    # Only where this source was built: a player running a release darner.exe has nothing to rebuild.
+    elseif ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { & $add 'warn' (T 'todo.not_source') }
+    if (-not $pc.Rig) { & $add 'info' (T 'todo.old_darner') }
+    $t
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# A run's log
+# ---------------------------------------------------------------------------------------------------------------
+function ConvertTo-Double([string]$s) { [double]::Parse($s, $inv) }
+
+function Get-Median($values) {
+    $a = @($values | Sort-Object)
+    if (-not $a.Count) { return $null }
+    if ($a.Count % 2) { return $a[($a.Count - 1) / 2] }
+    ($a[$a.Count / 2 - 1] + $a[$a.Count / 2]) / 2
+}
+
+$script:RunCache = @{}
+
+# A run's log at equal load: the frame lines (every 5 s) by draws a frame, so that a menu at 60 fps and the
+# world at 12 do not make one number. Each "frame times" line (every second) counts under the last frame line.
+function Get-RunAnalysis([string]$path) {
+    $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $item) { return $null }
+    $ck = "$path|$($item.Length)"
+    if ($script:RunCache.ContainsKey($ck)) { return $script:RunCache[$ck] }
+    $switches = @{}
+    $buckets = @{}
+    foreach ($b in 'menu', 'mid', 'world') { $buckets[$b] = @{ Fps = New-Object Collections.Generic.List[double]; Prep = New-Object Collections.Generic.List[double]; Over100 = 0; Seconds = 0 } }
+    $first = $null; $last = $null; $current = 'menu'; $budget = $null; $filled = $null; $physMin = $null; $commitMin = $null
+    $made = 0; $beingMade = 0; $pressure = 0; $oom = 0; $errors = 0; $ended = $false
+    $header = $true
+    $esc = [string][char]27
+    foreach ($line in [IO.File]::ReadLines($path)) {
+        # A log captured from the console (play-nvidia.ps1's darner-nvidia-*.log) keeps its colour codes.
+        if ($line.Contains($esc)) { $line = $line -replace '\x1b\[[0-9;]*m', '' }
+        if ($header) {
+            $header = $false
+            foreach ($m in [regex]::Matches($line, '(DARNER_[A-Z0-9_]+)=(\S*)')) { $switches[$m.Groups[1].Value] = $m.Groups[2].Value }
+            if ($line -match 'console=(\S+)') { $switches['console'] = $Matches[1] }
+            continue
+        }
+        if ($line.Length -gt 19 -and $line[4] -eq '-' -and $line[10] -eq 'T') {
+            $t = $line.Substring(0, 19)
+            if (-not $first) { $first = $t }
+            $last = $t
+        }
+        if ($line.Contains(' draws/frame')) {
+            if ($line -match ' ([\d.]+) fps, [\d.]+ ms/frame \(([\d.]+) preparing.*?, (\d+) draws/frame.*?\((\d+) being made\)') {
+                $draws = [int]$Matches[3]
+                $current = if ($draws -ge $WorldDraws) { 'world' } elseif ($draws -ge 1000) { 'mid' } else { 'menu' }
+                $buckets[$current].Fps.Add((ConvertTo-Double $Matches[1]))
+                $buckets[$current].Prep.Add((ConvertTo-Double $Matches[2]))
+                if ($current -eq 'world' -and [int]$Matches[4] -gt $beingMade) { $beingMade = [int]$Matches[4] }
+            }
+        } elseif ($line.Contains('frame times:')) {
+            if ($line -match ', (\d+) over 100 ms') { $buckets[$current].Over100 += [int]$Matches[1]; $buckets[$current].Seconds++ }
+        } elseif ($line.Contains('_mib=')) {
+            if ($line -match 'physical_free_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $physMin -or $v -lt $physMin) { $physMin = $v } }
+            if ($line -match 'available_commit_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $commitMin -or $v -lt $commitMin) { $commitMin = $v } }
+            if ($line -match 'game_filled_gpu_texture_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $filled -or $v -gt $filled) { $filled = $v } }
+            if ($line.Contains('host memory pressure')) { $pressure++ }
+        } elseif ($line.Contains('vram_budget_mb=')) {
+            if ($line -match 'vram_budget_mb=(\d+)') { $budget = [int]$Matches[1] }
+        } elseif ($line.Contains('pipelines all made')) {
+            if ($line -match ' made=(\d+)') { $made = [math]::Max($made, [int]$Matches[1]) }
+        }
+        if ($line.Contains('0x8007000E')) { $oom++ }
+        if ($line.Contains(' ERROR ')) { $errors++ }
+        if ($line.Contains('title suspended; ending the title') -or $line.Contains('window closed: suspending the title')) { $ended = $true }
+    }
+    $seconds = 0
+    if ($first -and $last) {
+        try { $seconds = ([datetime]::ParseExact($last, "yyyy-MM-dd'T'HH:mm:ss", $inv) - [datetime]::ParseExact($first, "yyyy-MM-dd'T'HH:mm:ss", $inv)).TotalSeconds } catch { }
+    }
+    $fgx = 0
+    if ($switches['DARNER_FRAMEGEN'] -eq '1' -or $switches['DARNER_FSR_FRAMEGEN']) { $fgx = Get-IntOr $switches['DARNER_FRAMEGEN_X'] 0; if ($fgx -lt 2 -and $switches['DARNER_FSR_FRAMEGEN']) { $fgx = 2 } }
+    $rows = foreach ($b in 'menu', 'mid', 'world') {
+        $x = $buckets[$b]
+        $fps = Get-Median $x.Fps
+        [pscustomobject]@{ Bucket = $b; Samples = $x.Fps.Count; Fps = $fps; FpsFg = if ($fgx -ge 2 -and $null -ne $fps) { $fps * $fgx } else { $null }
+            Prep = Get-Median $x.Prep; Over100PerMin = if ($x.Seconds) { 60.0 * $x.Over100 / $x.Seconds } else { $null } }
+    }
+    $crash = $null
+    if ($path -match '-(\d+)\.log$') {
+        $procId = $Matches[1]
+        foreach ($file in Get-ChildItem (Join-Path (Get-DataDir).Path '*\crashes.log') -ErrorAction SilentlyContinue) {
+            $text = Get-Content -LiteralPath $file.FullName
+            for ($i = 0; $i -lt $text.Count; $i++) { if ($text[$i] -match "^unix time \d+, process $procId\s*$" -and $i + 1 -lt $text.Count) { $crash = $text[$i + 1] } }
+        }
+    }
+    $a = [pscustomobject]@{
+        Path = $path; Name = $item.Name; When = $item.LastWriteTime; SizeMB = $item.Length / 1MB; Seconds = $seconds; Switches = $switches; FgX = $fgx
+        Rows = @($rows); World = @($rows)[2]; BudgetMB = $budget; FilledMB = $filled; PhysMinMB = $physMin; CommitMinMB = $commitMin
+        Made = $made; BeingMade = $beingMade; Pressure = $pressure; Oom = $oom; Errors = $errors
+        Ended = if ($crash -or ($oom -gt 0 -and -not $ended)) { 'crashed' } elseif ($ended) { 'closed' } else { 'unknown' }; Crash = $crash
+    }
+    $script:RunCache[$ck] = $a
+    $a
+}
+
+function Format-Num($v, [string]$fmt = 'N1') { if ($null -eq $v) { '-' } else { ([double]$v).ToString($fmt, $script:Culture) } }
+
+function Format-Analysis($a) {
+    if (-not $a) { return T 'stats.none' }
+    $sb = New-Object Text.StringBuilder
+    $s = $a.Switches
+    [void]$sb.AppendLine((T 'stats.length' ($a.Seconds / 60)))
+    $console = if ($s['console']) { $s['console'] } elseif ($s['DARNER_MENU_CONSOLE']) { $s['DARNER_MENU_CONSOLE'] } else { '?' }
+    $console = switch ($console) { 'series-s' { 'Series S' } 'series-x' { 'Series X' } default { $console } }
+    $dlss = if ($s['DARNER_DLSS'] -eq '1' -or $s['DARNER_PC_FSR'] -eq '1') { $s['DARNER_DLSS_MODE'] } else { 'off' }
+    if ($script:Msg.ContainsKey("dlss.$dlss")) { $dlss = T "dlss.$dlss" }
+    [void]$sb.AppendLine((T 'stats.settings' $console $dlss $(if ($a.FgX -ge 2) { "$($a.FgX)X" } else { T 'common.off' })))
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine(('{0,-15}{1,7}{2,8}{3,7}{4,11}' -f (T 'stats.col_load'), (T 'stats.col_fps'), (T 'stats.col_fpsfg'), (T 'stats.col_prep'), (T 'stats.col_over')))
+    foreach ($r in $a.Rows) {
+        if (-not $r.Samples) { continue }
+        [void]$sb.AppendLine(('{0,-15}{1,7}{2,8}{3,7}{4,11}' -f (T "stats.bucket_$($r.Bucket)"), (Format-Num $r.Fps), (Format-Num $r.FpsFg), (Format-Num $r.Prep), (Format-Num $r.Over100PerMin 'N2')))
+    }
+    [void]$sb.AppendLine('')
+    if (-not $a.World.Samples) { [void]$sb.AppendLine((T 'stats.too_short' $WorldDraws)) }
+    [void]$sb.AppendLine((T 'stats.memory' (Format-Num $a.FilledMB 'N0') (Format-Num $a.BudgetMB 'N0') (Format-Num $a.PhysMinMB 'N0') (Format-Num $a.CommitMinMB 'N0')))
+    [void]$sb.AppendLine((T 'stats.pipelines' $a.Made $a.BeingMade))
+    [void]$sb.AppendLine((T 'stats.pressure' $a.Pressure $a.Oom $a.Errors))
+    [void]$sb.AppendLine((T "stats.end_$($a.Ended)"))
+    if ($a.Crash) { [void]$sb.AppendLine("  $($a.Crash)") }
+    $sb.ToString()
+}
+
+# The runs' logs: darner play's own (darner-play-*), those the launch scripts capture (darner-nvidia-* from
+# play-nvidia.ps1, darner-<name>-* from others), the names from before the rename, and benches'.
+function Get-RunLogs {
+    @(Get-ChildItem -LiteralPath $logsDir -Filter '*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'darner-*' -or $_.Name -like 'victory-*' -or $_.Name -like 'bench-*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 300)
+}
+
+# After a run: what to change for the next one, from what its log says. Notes for the player, in order.
+function Update-FromRun($a, [bool]$preloaded, [string]$key) {
+    $notes = New-Object Collections.Generic.List[string]
+    if (-not $a) { return $notes }
+    $adj = $script:State.adjust
+    if ($a.Ended -eq 'crashed' -and ($a.Oom -gt 0 -or ($null -ne $a.CommitMinMB -and $a.CommitMinMB -lt 2048))) {
+        if ("$($adj.workers)" -ne '2') { $adj.workers = 2; $notes.Add((T 'adjust.done_workers')) }
+    }
+    # The textures filled the card's budget: less room for them next time (76: what an 8 GB card ran with).
+    if ($a.BudgetMB -and $a.FilledMB -and $a.FilledMB -gt 0.92 * $a.BudgetMB) {
+        $room = if ($adj.room) { [int]$adj.room - 4 } else { 76 }
+        $room = [math]::Max(64, $room)
+        if ("$($adj.room)" -ne "$room") { $adj.room = $room; $notes.Add((T 'adjust.done_room' $room)) }
+    }
+    if ($a.World.Samples -and $a.World.Over100PerMin -gt 6 -and -not $preloaded) {
+        $adj.preload = $true; $notes.Add((T 'adjust.done_preload' $a.World.Over100PerMin))
+    }
+    if ($preloaded -and $a.Made -gt 0 -and $key) { $script:State.preloaded = $key; $adj.Remove('preload') }
+    $script:State.lastRun = @{ name = $a.Name; fps = $a.World.Fps; fpsFg = $a.World.FpsFg; seconds = $a.Seconds; ended = $a.Ended; at = (Get-Date).ToString('o') }
+    Save-State
+    $notes
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# -Check: the same as text
+# ---------------------------------------------------------------------------------------------------------------
+Import-State
+Import-Messages $(if ($Language) { $Language } else { $script:State.language })
+$script:GameExe = Find-Game
+$script:DarnerExe = Find-Darner $script:GameExe
+if ($Config) {
+    if (-not (Use-NamedConfig $Config)) {
+        # (Not $msg: names ignore case, and $script:Msg holds the texts.)
+        $saved = @($script:State.configs.Keys | Sort-Object) + @((Get-BuiltinPresets).Keys) | Select-Object -Unique
+        $unknownText = T 'config.unknown' $Config $(if ($saved.Count) { $saved -join ', ' } else { '-' })
+        if ($Check) { Write-Host $unknownText -ForegroundColor Yellow } else { $script:ConfigNote = $unknownText }
+    } elseif (-not $Check) { Save-State }
+}
+
+if ($Check) {
+    $pc = Get-Pc $script:GameExe $script:DarnerExe
+    $plan = Get-Plan $pc $script:GameExe $script:DarnerExe
+    $script:Pc = $pc; $script:Plan = $plan
+    $data = Get-DataDir
+    Write-Host (T 'auto.pc_title') -ForegroundColor Cyan
+    Write-Host ('  {0,-22} {1}' -f (T 'sys.game'), $(if ($script:GameExe) { $script:GameExe } else { T 'pc.no_game' }))
+    Write-Host ('  {0,-22} {1}' -f (T 'sys.darner'), $(if ($script:DarnerExe) { $script:DarnerExe } else { T 'sys.no_darner' }))
+    Write-Host ('  {0,-22} {1}' -f (T 'sys.home_short'), $vhome)
+    Write-Host ('  {0,-22} {1}' -f (T 'sys.saves'), (T "sys.saves_$($data.Why)" $data.Path))
+    Write-Host ('  {0,-22} {1}' -f (T 'sys.cache'), $cacheDir)
+    if ($script:State.config) { Write-Host ('  {0,-22} {1}' -f (T 'set.configs'), $script:State.config) }
+    foreach ($row in (Get-PcRows $pc)) { Write-Host ('  {0,-22} {1}' -f $row[0], $row[1]) }
+    Write-Host ''
+    Write-Host (T 'auto.why_title') -ForegroundColor Cyan
+    foreach ($w in (Get-Reasons $pc $plan)) { Write-Host "  - $w" }
+    Write-Host ''
+    Write-Host (T 'set.packs_title') -ForegroundColor Cyan
+    foreach ($p in $plan.Packs) {
+        $line = '  [{0}] {1}: {2}' -f $(if ($p.On) { 'x' } elseif (-not $p.Usable) { '-' } else { ' ' }), $p.Title, $(if ($p.Set.Count) { ($p.Set.Keys | ForEach-Object { "$($_ -replace '^DARNER_', '')=$($p.Set[$_])" }) -join ', ' } else { $p.Sub })
+        if ($p.Missing.Count) { $line += '  (' + (T 'set.pack_missing' ((@($p.Missing) | ForEach-Object { $_ -replace '^DARNER_', '' }) -join ', ')) + ')' }
+        Write-Host $line
+    }
+    Write-Host ''
+    Write-Host (T 'auto.todo_title') -ForegroundColor Cyan
+    $todo = @(Get-Todo $pc)
+    if (-not $todo.Count) { Write-Host "  $(T 'todo.nothing')" }
+    foreach ($t in $todo) { Write-Host ('  [{0,-4}] {1}' -f $t.Level.ToUpperInvariant(), $t.Text) }
+    Write-Host ''
+    Write-Host (T 'sys.components') -ForegroundColor Cyan
+    Write-Host ('  ' + (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name))
+    if ($DriverPages[[string]$pc.Gpu.Vendor]) { Write-Host ('  {0,-40} {1}' -f (T 'sys.driver'), $DriverPages[[string]$pc.Gpu.Vendor]) }
+    foreach ($c in @(Get-Components $pc | Where-Object Show)) { Write-Host ('  {0,-40} {1}' -f $c.Name, (Format-ComponentState $c)) }
+    Write-Host ''
+    Write-Host (T 'set.command') -ForegroundColor Cyan
+    Write-Host ('  ' + (Format-Command $script:DarnerExe $plan.Args))
+    Write-Host ''
+    Write-Host (T 'check.rows') -ForegroundColor Cyan
+    $rows = Get-ProfileRows $plan.Profile
+    $items = Get-MenuItems $script:DarnerExe
+    $notes = @(Test-MenuRows $rows $items)
+    foreach ($k in $rows.Keys) {
+        $bad = $notes | Where-Object { $_.Var -eq $k } | Select-Object -First 1
+        $line = "  $k=$($rows[$k])"
+        if (-not $bad) { Write-Host $line }
+        elseif ($bad.Kind -eq 'unknown') { Write-Host ($line + '  <- ' + (T 'check.row_unknown')) -ForegroundColor Yellow }
+        else { Write-Host ($line + '  <- ' + (T 'check.row_value' (($bad.Takes | ForEach-Object { if ($_) { $_ } else { '(none)' } }) -join ' '))) -ForegroundColor Yellow }
+    }
+    if (-not $items) { Write-Host ('  ' + (T 'check.rows_unchecked')) -ForegroundColor DarkGray }
+    else { Write-Host ('  ' + (T 'check.rows_checked' $items.Count)) -ForegroundColor DarkGray }
+    $runs = Get-RunLogs
+    if ($runs.Count) {
+        Write-Host ''
+        Write-Host ((T 'stats.analysis') + ": $($runs[0].Name)") -ForegroundColor Cyan
+        Write-Host (Format-Analysis (Get-RunAnalysis $runs[0].FullName))
+    }
+    return
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# The window
+# ---------------------------------------------------------------------------------------------------------------
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Windows.Forms
+
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Darner Launcher" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen" Width="1180" Height="720"
+        FontFamily="Segoe UI" UseLayoutRounding="True">
+  <Window.Resources>
+    <LinearGradientBrush x:Key="Accent" StartPoint="0,0" EndPoint="1,0">
+      <GradientStop Color="#A63CF0" Offset="0"/><GradientStop Color="#F0409A" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="Fg" Color="#ECE6F5"/>
+    <SolidColorBrush x:Key="Muted" Color="#9A8FB0"/>
+    <SolidColorBrush x:Key="CardBg" Color="#171024"/>
+    <SolidColorBrush x:Key="CardLine" Color="#2A2040"/>
+    <Style TargetType="TextBlock"><Setter Property="Foreground" Value="{StaticResource Fg}"/></Style>
+    <Style x:Key="Caption" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontSize" Value="10.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="{StaticResource CardBg}"/><Setter Property="BorderBrush" Value="{StaticResource CardLine}"/>
+      <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="10"/><Setter Property="Padding" Value="18,14"/>
+    </Style>
+    <Style x:Key="Nav" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="#C9BEDC"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="10,1"/><Setter Property="GroupName" Value="nav"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Background="Transparent" CornerRadius="7" Height="38">
+          <Grid>
+            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="0,8" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
+            <StackPanel Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
+              <TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="14" Width="26" Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
+              <ContentPresenter VerticalAlignment="Center"/>
+            </StackPanel>
+          </Grid>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1C1430"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="#2A1640"/><Setter TargetName="bar" Property="Visibility" Value="Visible"/><Setter Property="Foreground" Value="White"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Tab" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="#B4A8C8"/><Setter Property="FontSize" Value="11.5"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,26,0"/><Setter Property="GroupName" Value="tabs"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Grid Background="Transparent">
+          <ContentPresenter VerticalAlignment="Center"/>
+          <Rectangle x:Name="line" Height="2" VerticalAlignment="Bottom" Fill="{StaticResource Accent}" Visibility="Hidden"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="White"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="line" Property="Visibility" Value="Visible"/><Setter Property="Foreground" Value="White"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Pill" TargetType="ToggleButton">
+      <Setter Property="Foreground" Value="#D8CFE8"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+        <Border x:Name="b" Background="#221A33" BorderBrush="#33284A" BorderThickness="1" CornerRadius="6" Padding="12,6">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#7A55B0"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="{StaticResource Accent}"/><Setter TargetName="b" Property="BorderBrush" Value="#F27CC8"/><Setter Property="Foreground" Value="White"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.35"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Check" TargetType="CheckBox">
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,4"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+        <Grid Background="Transparent">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <Border x:Name="box" Width="16" Height="16" CornerRadius="4" Background="#221A33" BorderBrush="#4A3C66" BorderThickness="1" VerticalAlignment="Top" Margin="0,1,10,0">
+            <TextBlock x:Name="mark" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"/>
+          </Border>
+          <ContentPresenter Grid.Column="1" VerticalAlignment="Top"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="box" Property="Background" Value="{StaticResource Accent}"/><Setter TargetName="box" Property="BorderBrush" Value="#F27CC8"/><Setter TargetName="mark" Property="Visibility" Value="Visible"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="{StaticResource Accent}" CornerRadius="9" Padding="18,8">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.88"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.75"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Ghost" TargetType="Button">
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="#221A33" BorderBrush="#3A2D55" BorderThickness="1" CornerRadius="7" Padding="12,7">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#8A60C0"/><Setter TargetName="b" Property="Background" Value="#2A2040"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Icon" TargetType="Button">
+      <Setter Property="Foreground" Value="#B4A8C8"/><Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="13"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="Transparent" CornerRadius="6"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#2A2040"/><Setter Property="Foreground" Value="White"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#120D1C"/><Setter Property="Foreground" Value="{StaticResource Fg}"/><Setter Property="BorderBrush" Value="#33284A"/>
+      <Setter Property="CaretBrush" Value="White"/><Setter Property="SelectionBrush" Value="#A63CF0"/><Setter Property="Padding" Value="8,6"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
+        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="7">
+          <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"/>
+        </Border>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="8"/><Setter Property="MinWidth" Value="8"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track" IsDirectionReversed="True">
+          <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#4A3A66" CornerRadius="4" Margin="1"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+        </Track>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ListBox">
+      <Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Foreground" Value="{StaticResource Fg}"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#D8CFE8"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+        <Border x:Name="b" Background="Transparent" CornerRadius="5" Padding="8,4"><ContentPresenter/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1F1730"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter TargetName="b" Property="Background" Value="#3A1E52"/><Setter Property="Foreground" Value="White"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+  </Window.Resources>
+
+  <Viewbox x:Name="Scale" Stretch="Uniform">
+  <Border x:Name="Root" Width="1180" Height="720" CornerRadius="12" Background="#0D0A14" BorderBrush="#2A2040" BorderThickness="1" ClipToBounds="True">
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="230"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+
+      <Border Background="#110C1B" CornerRadius="12,0,0,12" BorderBrush="#21182F" BorderThickness="0,0,1,0">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <StackPanel Margin="0,14,0,10" x:Name="DragSide" Background="Transparent">
+            <Image x:Name="Logo" Height="96" HorizontalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
+            <TextBlock x:Name="LogoText" Text="Darner" FontSize="38" FontWeight="Bold" FontStyle="Italic" Foreground="#8BE04E" HorizontalAlignment="Center" Visibility="Collapsed"/>
+            <TextBlock Text="L A U N C H E R" FontSize="10" FontWeight="Bold" Foreground="#8BE04E" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+          </StackPanel>
+          <StackPanel Grid.Row="1" Margin="0,8,0,0">
+            <RadioButton x:Name="NavHome" Style="{StaticResource Nav}" Tag="&#xE80F;" Uid="nav.home"/>
+            <RadioButton x:Name="NavAuto" Style="{StaticResource Nav}" Tag="&#xE945;" Uid="nav.auto"/>
+            <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Uid="nav.settings"/>
+            <RadioButton x:Name="NavStats" Style="{StaticResource Nav}" Tag="&#xE9D2;" Uid="nav.stats"/>
+            <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F8;" Uid="nav.system"/>
+          </StackPanel>
+          <StackPanel Grid.Row="2" Margin="18,18,14,0">
+            <Rectangle Height="1" Fill="#21182F" Margin="0,0,0,14"/>
+            <TextBlock Uid="side.library" FontSize="12" FontWeight="Bold" Margin="0,0,0,10"/>
+            <Border x:Name="GameTile" Background="#1A1228" CornerRadius="8" Padding="8" Cursor="Hand">
+              <StackPanel Orientation="Horizontal">
+                <Border Width="38" Height="38" CornerRadius="7">
+                  <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#F0409A" Offset="0"/><GradientStop Color="#7A2CC8" Offset="1"/></LinearGradientBrush></Border.Background>
+                  <TextBlock Text="VI" FontWeight="Bold" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel Margin="10,0,0,0" VerticalAlignment="Center" Width="130">
+                  <TextBlock Uid="side.game" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock x:Name="GameState" FontSize="10.5" Foreground="#6FD36A" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+          <Border Grid.Row="4" Margin="14,0,14,14" Padding="4">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="34" Height="34" CornerRadius="17" Background="#2A2040">
+                <TextBlock x:Name="UserInitials" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                <TextBlock x:Name="UserName" FontSize="12" FontWeight="SemiBold"/>
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="6" Height="6" Fill="#6FD36A" Margin="0,1,5,0"/>
+                  <TextBlock x:Name="UserTier" FontSize="10.5" Foreground="{StaticResource Muted}" MaxWidth="140" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </Border>
+
+      <Grid Grid.Column="1">
+        <Grid.RowDefinitions><RowDefinition Height="48"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Grid x:Name="DragTop" Background="Transparent" Margin="24,0,10,0">
+          <StackPanel Orientation="Horizontal">
+            <RadioButton x:Name="TabHome" Style="{StaticResource Tab}" Uid="tab.home"/>
+            <RadioButton x:Name="TabAuto" Style="{StaticResource Tab}" Uid="tab.auto"/>
+            <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
+            <RadioButton x:Name="TabStats" Style="{StaticResource Tab}" Uid="tab.stats"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Button x:Name="TopFolder" Style="{StaticResource Icon}" Content="&#xE8B7;"/>
+            <Grid>
+              <Button x:Name="TopBell" Style="{StaticResource Icon}" Content="&#xEA8F;"/>
+              <Border x:Name="BellDot" Width="7" Height="7" CornerRadius="4" Background="#F0409A" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,6,8,0" IsHitTestVisible="False" Visibility="Collapsed"/>
+            </Grid>
+            <Rectangle Width="1" Height="16" Fill="#2A2040" Margin="6,0"/>
+            <Button x:Name="TopMin" Style="{StaticResource Icon}" Content="&#xE921;" FontSize="10"/>
+            <Button x:Name="TopClose" Style="{StaticResource Icon}" Content="&#xE8BB;" FontSize="10"/>
+          </StackPanel>
+        </Grid>
+
+        <Grid Grid.Row="1">
+          <Grid x:Name="PageHome">
+            <Border CornerRadius="0,0,12,0" ClipToBounds="True">
+              <Canvas x:Name="Hero" ClipToBounds="True"/>
+            </Border>
+            <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="30,0,0,26">
+              <StackPanel Orientation="Horizontal">
+                <Button x:Name="PlayButton" Style="{StaticResource Primary}" Width="290" Height="56">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="PlayGlyph" Text="&#xE768;" FontFamily="Segoe MDL2 Assets" FontSize="16" VerticalAlignment="Center" Margin="0,0,12,0" Foreground="White"/>
+                    <TextBlock x:Name="PlayText" FontSize="16" FontWeight="Bold" VerticalAlignment="Center" Foreground="White"/>
+                  </StackPanel>
+                </Button>
+                <Button x:Name="PlayGear" Style="{StaticResource Ghost}" Width="50" Height="50" Margin="14,0,0,0" FontFamily="Segoe MDL2 Assets" FontSize="17" Content="&#xE713;"/>
+              </StackPanel>
+              <TextBlock x:Name="HomeInfo" FontSize="11" Foreground="#B4A8C8" Margin="2,12,0,0"/>
+              <TextBlock x:Name="HomeStatus" FontSize="11.5" FontWeight="SemiBold" Foreground="#F05AA8" Margin="2,4,0,0" MaxWidth="420" HorizontalAlignment="Left" TextWrapping="Wrap"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,24,24">
+              <Border x:Name="CardRun" Width="190" Height="150" CornerRadius="10" Margin="0,0,12,0" BorderBrush="#3A2D55" BorderThickness="1" Background="#140E20" Cursor="Hand" ClipToBounds="True">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="70"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                  <Border CornerRadius="9,9,0,0">
+                    <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#3A1452" Offset="0"/><GradientStop Color="#B0306E" Offset="1"/></LinearGradientBrush></Border.Background>
+                    <TextBlock x:Name="RunBig" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                  <StackPanel Grid.Row="1" Margin="12,10,12,0">
+                    <TextBlock Uid="home.last_run" FontSize="12" FontWeight="Bold"/>
+                    <TextBlock x:Name="RunSub" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+              <Border x:Name="CardFg" Width="190" Height="150" CornerRadius="10" BorderBrush="#3A2D55" BorderThickness="1" Background="#140E20" Cursor="Hand" ClipToBounds="True">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="70"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                  <Border CornerRadius="9,9,0,0">
+                    <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#F3A05A" Offset="0"/><GradientStop Color="#E0407A" Offset="1"/></LinearGradientBrush></Border.Background>
+                    <TextBlock x:Name="FgBig" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                  <StackPanel Grid.Row="1" Margin="12,10,12,0">
+                    <TextBlock Uid="home.auto_card" FontSize="12" FontWeight="Bold" Foreground="#F05AA8"/>
+                    <TextBlock x:Name="FgSub" FontSize="10.5" Foreground="#D8CFE8" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </StackPanel>
+          </Grid>
+
+          <ScrollViewer x:Name="PageAuto" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+            <StackPanel Margin="24,6,24,24">
+              <Border CornerRadius="12" Padding="22,18" BorderBrush="#6A2A7A" BorderThickness="1">
+                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#2A1240" Offset="0"/><GradientStop Color="#5A1A5A" Offset="0.6"/><GradientStop Color="#B02A6A" Offset="1"/></LinearGradientBrush></Border.Background>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" FontSize="18" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                      <TextBlock Uid="auto.title" FontSize="20" FontWeight="Bold"/>
+                    </StackPanel>
+                    <TextBlock Uid="auto.desc" FontSize="12" Foreground="#E4D8F0" TextWrapping="Wrap" Margin="0,6,0,8" MaxWidth="470" HorizontalAlignment="Left"/>
+                    <CheckBox x:Name="AutoOnLaunch" Style="{StaticResource Check}" Uid="auto.on_launch"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <Button x:Name="AutoApply" Style="{StaticResource Ghost}" Height="44" MinWidth="210" Margin="0">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock Uid="auto.apply" FontWeight="Bold" FontSize="12.5"/>
+                      </StackPanel>
+                    </Button>
+                    <TextBlock x:Name="AutoApplied" FontSize="10.5" Foreground="#E4D8F0" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+              <Grid Margin="0,16,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <StackPanel>
+                  <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                      <TextBlock Uid="auto.pc_title" Style="{StaticResource Caption}"/>
+                      <Grid x:Name="PcTable"/>
+                    </StackPanel>
+                  </Border>
+                  <Border Style="{StaticResource Card}" Margin="0,16,0,0">
+                    <StackPanel>
+                      <TextBlock Uid="auto.todo_title" Style="{StaticResource Caption}"/>
+                      <StackPanel x:Name="TodoList"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                      <TextBlock Uid="auto.why_title" Style="{StaticResource Caption}"/>
+                      <StackPanel x:Name="ReasonList"/>
+                      <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <Button x:Name="AutoReset" Style="{StaticResource Ghost}" Uid="auto.reset_adjust"/>
+                        <Button x:Name="AutoDetails" Style="{StaticResource Ghost}" Uid="auto.details"/>
+                      </StackPanel>
+                      <TextBox x:Name="RigDetails" Margin="0,10,0,0" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11" Visibility="Collapsed" MaxHeight="240" VerticalScrollBarVisibility="Auto"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </Grid>
+            </StackPanel>
+          </ScrollViewer>
+
+          <ScrollViewer x:Name="PageSettings" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+            <StackPanel Margin="24,6,24,24">
+              <Border x:Name="AutoBanner" CornerRadius="9" Padding="14,10" BorderBrush="#C03A8A" BorderThickness="1" Background="#2A1030">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" Foreground="#F05AA8" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                  <TextBlock x:Name="AutoBannerText" Grid.Column="1" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                  <Button x:Name="AutoBannerButton" Grid.Column="2" Style="{StaticResource Ghost}" Uid="set.auto_again" Margin="10,0,0,0" Visibility="Collapsed"/>
+                </Grid>
+              </Border>
+              <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Border Style="{StaticResource Card}" VerticalAlignment="Top">
+                  <StackPanel>
+                    <TextBlock Uid="set.profile" Style="{StaticResource Caption}"/>
+                    <TextBlock Uid="set.console" FontSize="12.5" Margin="0,0,0,6"/>
+                    <WrapPanel x:Name="ConsoleRow"/>
+                    <StackPanel x:Name="ResBlock">
+                      <TextBlock Uid="set.res" FontSize="12.5" Margin="0,8,0,6"/>
+                      <WrapPanel x:Name="ResRow"/>
+                    </StackPanel>
+                    <TextBlock Uid="set.dlss" FontSize="12.5" Margin="0,8,0,6"/>
+                    <WrapPanel x:Name="DlssRow"/>
+                    <Grid x:Name="DlssHintRow" Margin="0,0,0,4">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock x:Name="DlssHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                      <ContentControl x:Name="DlssInstallSlot" Grid.Column="1" Margin="8,0,0,0"/>
+                    </Grid>
+                    <TextBlock x:Name="FgLabel" FontSize="12.5" Margin="0,8,0,6"/>
+                    <WrapPanel x:Name="FgRow"/>
+                    <WrapPanel x:Name="FgTypeRow"/>
+                    <TextBlock Uid="set.fps" FontSize="12.5" Margin="0,8,0,6"/>
+                    <WrapPanel x:Name="FpsRow"/>
+                    <TextBlock Uid="set.rt" FontSize="12.5" Margin="0,8,0,6"/>
+                    <WrapPanel x:Name="RtRow"/>
+                    <TextBlock x:Name="RtHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                    <Rectangle Height="1" Fill="#2A2040" Margin="0,10,0,8"/>
+                    <CheckBox x:Name="PreloadCheck" Style="{StaticResource Check}" Uid="set.preload"/>
+                    <CheckBox x:Name="CloseAppsCheck" Style="{StaticResource Check}"/>
+                    <CheckBox x:Name="CsvCheck" Style="{StaticResource Check}" Uid="set.csv"/>
+                  </StackPanel>
+                </Border>
+                <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+                  <StackPanel>
+                    <TextBlock Uid="set.configs" Style="{StaticResource Caption}"/>
+                    <WrapPanel x:Name="ConfigRow"/>
+                    <TextBlock x:Name="ConfigHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <Grid Margin="0,0,0,14">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBox x:Name="ConfigName"/>
+                      <Button x:Name="ConfigSave" Grid.Column="1" Style="{StaticResource Ghost}" Uid="set.config_save" Margin="8,0,0,0"/>
+                      <Button x:Name="ConfigDelete" Grid.Column="2" Style="{StaticResource Ghost}" Uid="set.config_delete" Margin="8,0,0,0"/>
+                    </Grid>
+                    <TextBlock Uid="set.packs_title" Style="{StaticResource Caption}"/>
+                    <StackPanel x:Name="PackList"/>
+                    <TextBlock Uid="set.extra" FontSize="12" Margin="0,12,0,6"/>
+                    <TextBox x:Name="ExtraBox" FontFamily="Consolas"/>
+                    <TextBlock Uid="set.command" FontSize="12" Margin="0,12,0,6"/>
+                    <TextBox x:Name="CommandBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="10.5" Foreground="#B4A8C8" MaxHeight="120" VerticalScrollBarVisibility="Auto"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                      <Button x:Name="CopyCommand" Style="{StaticResource Ghost}" Uid="set.copy"/>
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+              </Grid>
+            </StackPanel>
+          </ScrollViewer>
+
+          <Grid x:Name="PageStats" Margin="24,6,24,24" Visibility="Collapsed">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Border Style="{StaticResource Card}">
+              <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Uid="stats.runs" Style="{StaticResource Caption}"/>
+                <ListBox x:Name="RunList" Grid.Row="1" FontFamily="Consolas" FontSize="11.5"/>
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
+                  <Button x:Name="OpenLogs" Style="{StaticResource Ghost}" Uid="stats.open_logs"/>
+                  <Button x:Name="OpenGame" Style="{StaticResource Ghost}" Uid="stats.open_game"/>
+                  <Button x:Name="RefreshRuns" Style="{StaticResource Ghost}" FontFamily="Segoe MDL2 Assets" Content="&#xE72C;"/>
+                </StackPanel>
+              </Grid>
+            </Border>
+            <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+              <StackPanel>
+                <TextBlock Uid="stats.analysis_title" Style="{StaticResource Caption}"/>
+                <Border Background="#100B19" CornerRadius="7" Padding="12,10">
+                  <TextBlock x:Name="Analysis" FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap" Foreground="#D8CFE8"/>
+                </Border>
+              </StackPanel>
+            </Border>
+          </Grid>
+
+          <ScrollViewer x:Name="PageSystem" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+            <StackPanel Margin="24,6,24,24">
+              <Border Style="{StaticResource Card}">
+                <StackPanel>
+                  <TextBlock Uid="sys.paths" Style="{StaticResource Caption}"/>
+                  <TextBlock Uid="sys.game" FontSize="12"/>
+                  <Grid Margin="0,4,0,10">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="GamePath" IsReadOnly="True"/>
+                    <Button x:Name="BrowseGame" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                  </Grid>
+                  <TextBlock Uid="sys.darner" FontSize="12"/>
+                  <Grid Margin="0,4,0,10">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="DarnerPath" IsReadOnly="True"/>
+                    <Button x:Name="BrowseDarner" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                    <Button x:Name="GetDarner" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.get_darner" Margin="8,0,0,0" Visibility="Collapsed"/>
+                  </Grid>
+                  <Grid Margin="0,-4,0,10">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock x:Name="DarnerOrigin" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Button x:Name="UseSourceBuild" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_source" Margin="8,0,0,0" Visibility="Collapsed"/>
+                  </Grid>
+                  <Grid x:Name="NearbyRow" Margin="0,-4,0,10" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock x:Name="NearbyText" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6FD36A"/>
+                    <Button x:Name="UseNearby" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_nearby" Margin="8,0,0,0"/>
+                  </Grid>
+                  <TextBlock Uid="sys.saves" FontSize="12"/>
+                  <Grid Margin="0,4,0,4">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="SavesPath" IsReadOnly="True"/>
+                    <Button x:Name="BrowseSaves" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                    <Button x:Name="DefaultSaves" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.saves_reset" Margin="8,0,0,0" Visibility="Collapsed"/>
+                  </Grid>
+                  <TextBlock x:Name="SavesWhy" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                  <TextBlock x:Name="HomePath" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
+              <Grid Margin="0,16,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Border Style="{StaticResource Card}" VerticalAlignment="Top">
+                  <StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock Uid="sys.components" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                      <Button x:Name="DriverLink" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.driver" Margin="8,0,0,8" Visibility="Collapsed"/>
+                      <Button x:Name="InstallMissing" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.install_missing" Margin="8,0,0,8" Visibility="Collapsed"/>
+                    </Grid>
+                    <Border x:Name="InstallPanel" CornerRadius="8" Padding="10,8" Margin="0,0,0,8" Background="#24163A" BorderBrush="#6A2A7A" BorderThickness="1" Visibility="Collapsed">
+                      <StackPanel>
+                        <TextBlock x:Name="InstallText" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <ProgressBar x:Name="InstallBar" Height="6" Margin="0,6,0,4" Minimum="0" Maximum="100" Foreground="#F05AA8" Background="#1A1228" BorderThickness="0"/>
+                        <TextBlock x:Name="InstallLine" FontSize="10.5" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                      </StackPanel>
+                    </Border>
+                    <StackPanel x:Name="ComponentList"/>
+                  </StackPanel>
+                </Border>
+                <StackPanel Grid.Column="2">
+                  <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                      <TextBlock Uid="sys.processes" Style="{StaticResource Caption}"/>
+                      <TextBlock x:Name="ProcessText" FontSize="12" TextWrapping="Wrap" Foreground="#D8CFE8"/>
+                      <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <Button x:Name="EndLeftover" Style="{StaticResource Ghost}" Uid="sys.end_leftover"/>
+                        <Button x:Name="RefreshPc" Style="{StaticResource Ghost}" Uid="sys.refresh"/>
+                      </StackPanel>
+                    </StackPanel>
+                  </Border>
+                  <Border Style="{StaticResource Card}" Margin="0,16,0,0">
+                    <StackPanel>
+                      <TextBlock Uid="sys.maintenance" Style="{StaticResource Caption}"/>
+                      <WrapPanel>
+                        <Button x:Name="OpenHome" Style="{StaticResource Ghost}" Uid="sys.open_home" Margin="0,0,8,8"/>
+                        <Button x:Name="OpenSettingsFile" Style="{StaticResource Ghost}" Uid="sys.open_settings" Margin="0,0,8,8"/>
+                        <Button x:Name="ClearShaders" Style="{StaticResource Ghost}" Uid="sys.clear_shaders" Margin="0,0,8,8"/>
+                      </WrapPanel>
+                      <TextBlock Uid="sys.updates" FontSize="12" Margin="0,8,0,4"/>
+                      <TextBlock x:Name="VersionText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+                      <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <CheckBox x:Name="AutoUpdate" Style="{StaticResource Check}" Uid="sys.auto_update" VerticalAlignment="Center"/>
+                        <Button x:Name="UpdateNow" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.update_now" Margin="8,0,0,0"/>
+                      </Grid>
+                      <CheckBox x:Name="BetaChannel" Style="{StaticResource Check}" Uid="sys.beta" Margin="0,8,0,0"/>
+                      <TextBlock Uid="sys.beta_note" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
+                      <TextBlock Uid="sys.language" FontSize="12" Margin="0,8,0,6"/>
+                      <WrapPanel x:Name="LanguageRow"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </Grid>
+            </StackPanel>
+          </ScrollViewer>
+
+          <Border x:Name="Busy" Background="#C80D0A14" Visibility="Collapsed">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="&#xE895;" FontFamily="Segoe MDL2 Assets" FontSize="26" HorizontalAlignment="Center" Foreground="#F05AA8"/>
+              <TextBlock x:Name="BusyText" FontSize="13" Margin="0,10,0,0" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </Grid>
+    </Grid>
+  </Border>
+  </Viewbox>
+</Window>
+'@
+
+$win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$ui = @{}
+foreach ($n in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
+    $name = $n.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
+    if ($name) { $ui[$name] = $win.FindName($name) }
+}
+$bc = New-Object Windows.Media.BrushConverter
+function Get-Brush([string]$c) { $bc.ConvertFromString($c) }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------------------------------------------
+function Show-Message([string]$text, [string]$icon = 'Information') { [void][Windows.MessageBox]::Show($win, $text, 'Darner', 'OK', $icon) }
+
+function Invoke-Safe([scriptblock]$Block) {
+    try { & $Block } catch { Set-Busy ''; Show-Message (T 'common.error' $_.Exception.Message) 'Warning' }
+}
+
+# Lets WPF draw (the busy layer) before a slow step on this thread.
+function Update-Screen {
+    $frame = New-Object Windows.Threading.DispatcherFrame
+    [void][Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action] { $frame.Continue = $false })
+    [Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+function Set-Busy([string]$text) {
+    if ($text) { $ui.BusyText.Text = $text; $ui.Busy.Visibility = 'Visible'; $win.Cursor = [Windows.Input.Cursors]::Wait; Update-Screen }
+    else { $ui.Busy.Visibility = 'Collapsed'; $win.Cursor = $null }
+}
+
+function New-Text([string]$text, [double]$size = 12, [string]$color = '', [switch]$Bold, [switch]$Wrap) {
+    $t = New-Object Windows.Controls.TextBlock
+    $t.Text = $text; $t.FontSize = $size
+    if ($color) { $t.Foreground = Get-Brush $color }
+    if ($Bold) { $t.FontWeight = 'Bold' }
+    if ($Wrap) { $t.TextWrapping = 'Wrap' }
+    $t
+}
+
+function New-Pill([string]$text, [string]$group, $value, [bool]$checked, [bool]$enabled = $true) {
+    $p = New-Object Windows.Controls.RadioButton
+    $p.Style = $win.FindResource('Pill'); $p.GroupName = $group; $p.Content = $text; $p.Tag = $value
+    $p.IsChecked = $checked; $p.IsEnabled = $enabled
+    $p
+}
+
+function New-Line([string]$glyph, [string]$color, [string]$text, [string]$install = '') {
+    $g = New-Object Windows.Controls.Grid
+    $g.Margin = '0,3,0,3'
+    $c = New-Object Windows.Controls.ColumnDefinition; $c.Width = '22'
+    $g.ColumnDefinitions.Add($c); $g.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+    $i = New-Text $glyph 11 $color; $i.FontFamily = 'Segoe MDL2 Assets'; $i.Margin = '0,2,0,0'
+    $t = New-Text $text 12 '#E4DCF0' -Wrap
+    [Windows.Controls.Grid]::SetColumn($t, 1)
+    [void]$g.Children.Add($i); [void]$g.Children.Add($t)
+    if ($install) {
+        $c3 = New-Object Windows.Controls.ColumnDefinition; $c3.Width = 'Auto'; $g.ColumnDefinitions.Add($c3)
+        $b = if ($install -eq 'nvprofile') { New-NvProfileButton } else { New-InstallButton $install }
+        $b.Margin = '10,0,0,0'
+        [Windows.Controls.Grid]::SetColumn($b, 2)
+        [void]$g.Children.Add($b)
+    }
+    $g
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Installing NVIDIA's, AMD's and Microsoft's files from the window
+# ---------------------------------------------------------------------------------------------------------------
+# One fetcher at a time, hidden, its output in logs\install-<id>.log; curl's progress bar (on stderr) gives the
+# percentage. Whether it worked is read from the files afterwards, as darner.exe would find them, not from the
+# exit code alone.
+$script:InstallQueue = New-Object Collections.Generic.List[string]
+$script:Install = $null
+$script:InstallFailed = @{}
+$script:InstallDone = @()
+$script:InstallErrors = @()
+$psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+# `darner nv-profile` from the window: NVIDIA's shader heap at 2 GiB for darner.exe (Windows asks for the
+# administrator's consent; the driver profile is the only thing it changes, `darner nv-profile --remove` undoes it).
+function New-NvProfileButton {
+    $b = New-Object Windows.Controls.Button
+    $b.Style = $win.FindResource('Ghost'); $b.VerticalAlignment = 'Center'
+    $b.Content = T 'nvheap.button'
+    $b.IsEnabled = [bool]$script:DarnerExe
+    $b.Add_Click({ Invoke-Safe { Invoke-NvProfile } })
+    $b
+}
+
+function Invoke-NvProfile {
+    if (-not $script:DarnerExe) { return }
+    $mb = Get-NvHeapMB $script:Pc.Gpu
+    if ([Windows.MessageBox]::Show($win, (T 'nvheap.confirm' $mb), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return }
+    try {
+        $p = Start-Process -FilePath $script:DarnerExe -ArgumentList 'nv-profile', '--mb', ([string]$mb) -Verb RunAs -WindowStyle Hidden -PassThru -Wait
+        $code = $p.ExitCode
+    } catch {
+        # Windows' consent refused: nothing changed.
+        Show-Message (T 'nvheap.cancelled') 'Warning'
+        return
+    }
+    Update-Pc
+    Update-All
+    $h = $script:Pc.ShaderHeap
+    if ($h -and $h.MB -ge 1024) { Show-Message (T 'nvheap.done' $h.MB) }
+    else { Show-Message (T 'nvheap.failed' $code) 'Warning' }
+}
+
+function New-InstallButton([string]$id) {
+    $b = New-Object Windows.Controls.Button
+    $b.Style = $win.FindResource('Ghost'); $b.Tag = $id; $b.VerticalAlignment = 'Center'
+    $c = Get-Components $script:Pc | Where-Object Id -eq $id | Select-Object -First 1
+    $busy = [bool]($script:Install -and $script:Install.Id -eq $id)
+    $waiting = $script:InstallQueue.Contains($id)
+    $b.Content = if ($busy) { T 'sys.installing' } elseif ($waiting) { T 'sys.queued' } elseif ($c -and $c.Present) { T 'sys.reinstall' } else { T 'sys.install' }
+    $b.IsEnabled = [bool]($c -and $c.To -and -not $busy -and -not $waiting)
+    $b.Add_Click({ param($s, $e) Invoke-Safe { [void](Start-Install @([string]$s.Tag) -Confirm) } })
+    $b
+}
+
+function Start-Install([string[]]$ids, [switch]$Confirm) {
+    $comps = @(Get-Components $script:Pc | Where-Object { $_.Id -in $ids -and $_.To })
+    if (-not $comps.Count) { return $false }
+    if ($Confirm -and [Windows.MessageBox]::Show($win, ((T 'install.confirm') + "`n`n" + (Format-ComponentList $comps)), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return $false }
+    foreach ($c in $comps) {
+        if (-not $script:InstallQueue.Contains($c.Id) -and -not ($script:Install -and $script:Install.Id -eq $c.Id)) { $script:InstallQueue.Add($c.Id) }
+        $script:State.installSkip.Remove($c.Id)
+    }
+    Save-State
+    if (-not $script:Install) { Start-NextInstall }
+    Update-All
+    Update-InstallUi
+    $true
+}
+
+function Start-NextInstall {
+    $script:Install = $null
+    while ($script:InstallQueue.Count) {
+        $id = $script:InstallQueue[0]; $script:InstallQueue.RemoveAt(0)
+        $c = if ($id -eq 'update') { Get-UpdateJob } else { Get-Components $script:Pc | Where-Object Id -eq $id | Select-Object -First 1 }
+        if (-not $c -or -not $c.To) { continue }
+        Initialize-Home
+        New-Item -ItemType Directory -Force $logsDir | Out-Null
+        $log = Join-Path $logsDir "install-$id.log"
+        foreach ($f in $log, "$log.err") { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        # darner.exe asks again at a start while it is not there (play.rs offer_dlss / offer_fsr).
+        if ($c.Declined) { Remove-Item -LiteralPath $c.Declined -Force -ErrorAction SilentlyContinue }
+        $fetcher = Join-Path $PSScriptRoot $c.Script
+        $how = if (Test-Path -LiteralPath $fetcher -PathType Leaf) {
+            @{ File = $psExe; Args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fetcher`"", '-To', "`"$($c.To)`"") + @($c.Extra | Where-Object { $_ }) }
+        } elseif ($script:DarnerExe -and $c.Verb) { @{ File = $script:DarnerExe; Args = @($c.Verb) } } else { $null }
+        if (-not $how) { $script:InstallFailed[$id] = T 'sys.no_darner'; continue }
+        $proc = Start-Process -FilePath $how.File -ArgumentList $how.Args -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        $null = $proc.Handle   # keeps the exit code readable once it is gone
+        $script:InstallFailed.Remove($id)
+        $script:Install = @{ Id = $id; Name = $c.Name; Proc = $proc; Log = $log; Percent = $null; Line = '' }
+        $installTimer.Start()
+        return
+    }
+}
+
+function Read-Tail([string]$path, [int]$bytes = 4096) {
+    try {
+        $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+        try {
+            if ($fs.Length -gt $bytes) { [void]$fs.Seek(-$bytes, 'End') }
+            (New-Object IO.StreamReader($fs)).ReadToEnd()
+        } finally { $fs.Dispose() }
+    } catch { '' }
+}
+
+# What a fetcher's error said: its first line that is not curl's progress bar or PowerShell's position lines.
+function Get-InstallError([string]$text) {
+    $lines = @($text -split "[`r`n]+" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^[#\s.,0-9%O=-]+$' -and $_ -notmatch '^(\+|Au caract|At line|At C:|Ligne|CategoryInfo|FullyQualifiedErrorId)' })
+    if ($lines.Count) { $lines[0] } else { '' }
+}
+
+function Format-InstallStatus {
+    $i = $script:Install
+    if (-not $i) { return '' }
+    $s = if ($null -ne $i.Percent) { T 'install.progress_pct' $i.Name $i.Percent } else { T 'install.progress' $i.Name }
+    if ($script:InstallQueue.Count) { $s += ' ' + (T 'install.more' $script:InstallQueue.Count) }
+    $s
+}
+
+function Update-InstallUi {
+    $i = $script:Install
+    $ui.InstallPanel.Visibility = if ($i) { 'Visible' } else { 'Collapsed' }
+    if (-not $i) { return }
+    $ui.InstallText.Text = Format-InstallStatus
+    $ui.InstallLine.Text = $i.Line
+    $ui.InstallBar.IsIndeterminate = $null -eq $i.Percent
+    if ($null -ne $i.Percent) { $ui.InstallBar.Value = $i.Percent }
+    if (-not $script:Running) { $ui.HomeStatus.Text = $ui.InstallText.Text; $script:StatusHeld = $true }
+}
+
+function Watch-Install {
+    $i = $script:Install
+    if (-not $i) { $installTimer.Stop(); return }
+    $m = [regex]::Matches((Read-Tail "$($i.Log).err"), '(\d{1,3}(?:[.,]\d)?)\s*%')
+    if ($m.Count) { $i.Percent = [math]::Min(100, [double]::Parse(($m[$m.Count - 1].Groups[1].Value -replace ',', '.'), $inv)) }
+    $out = @((Read-Tail $i.Log) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($out.Count) { $i.Line = $out[-1] }
+    if (-not $i.Proc.HasExited) { Update-InstallUi; return }
+
+    $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+    if ($i.Id -eq 'update') {
+        $ok = $i.Proc.ExitCode -eq 0
+        if ($ok) { $script:Version = Read-Version; $script:Updated = $true }
+    } else {
+        $c = Get-Components $script:Pc | Where-Object Id -eq $i.Id | Select-Object -First 1
+        $ok = [bool]($c -and $c.Present)
+        if ($ok) { $script:InstallDone += @($i.Name) }
+    }
+    if (-not $ok) {
+        $why = Get-InstallError (Read-Tail "$($i.Log).err" 16384)
+        if (-not $why) { $why = T 'install.exit' $i.Proc.ExitCode }
+        $script:InstallFailed[$i.Id] = $why
+        $script:InstallErrors += @(T 'install.failed' $i.Name $why)
+    }
+    Start-NextInstall
+    if ($script:Install) { Update-All; Update-InstallUi; return }
+
+    $installTimer.Stop()
+    $failed = $script:InstallErrors.Count -gt 0
+    $after = $script:StartAfterInstall
+    # An update that changed this window's script or texts: it starts again from them (and says what it was).
+    if ($script:Updated -and -not $failed -and -not $after -and (Test-LauncherChanged)) { Restart-Launcher; return }
+    $notes = @()
+    if ($script:Updated) { $notes += Get-UpdateNote -Always; $script:Updated = $false }
+    if ($script:InstallDone.Count) { $notes += T 'install.done' ($script:InstallDone -join ', ') }
+    $notes += $script:InstallErrors
+    $script:InstallDone = @(); $script:InstallErrors = @()
+    Update-All
+    Update-InstallUi
+    $ui.HomeStatus.Text = $notes -join ' '
+    $script:StatusHeld = $true
+    $script:StartAfterInstall = $false
+    if ($failed -and $after) {
+        if ([Windows.MessageBox]::Show($win, (($notes -join "`n`n") + "`n`n" + (T 'install.start_anyway')), 'Darner', 'YesNo', 'Warning') -eq 'Yes') { Start-Game -NoAsk }
+    } elseif ($failed) { Show-Message ($notes -join "`n`n") 'Warning' }
+    elseif ($after) { Start-Game -NoAsk }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Updates from GitHub (scripts\update.ps1: github.com/freezouille/Darner-fix, branch main, or beta when chosen)
+# ---------------------------------------------------------------------------------------------------------------
+# At each start, unless turned off in SYSTEME: a hidden `update.ps1 -Check` (one question to GitHub's API). When
+# there is something new, the update runs like an install (one at a time, its progress in SYSTEME, PLAY waits for
+# it, rebuild included). Offline or GitHub down: nothing is said, the next start asks again.
+$script:Version = $null
+$script:UpdateCheck = $null
+$script:Updated = $false
+$launcherPath = $PSCommandPath
+
+function Read-Version { $v = Read-JsonFile $updateFile; if ($v -and $v.sha) { $v } else { $null } }
+
+function Get-UpdateJob {
+    [pscustomobject]@{ Id = 'update'; Name = (T 'update.name'); Script = 'update.ps1'; Verb = $null; To = $repo; Declined = $null
+        Extra = @('-Branch', (Get-Channel)) }
+}
+
+# Before the first move to beta, a copy of the saves (the folder Get-DataDir names) in save-backup\<time>\, so a
+# beta build that goes wrong cannot cost them. Nothing when there are none or they are over 2 GB (said in the log).
+function Backup-Saves {
+    $d = (Get-DataDir).Path
+    if (-not (Test-HasSaves $d)) { return '' }
+    $size = (Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    if ($size -gt 2GB) { Write-Host "saves not copied: $([int]($size / 1MB)) MB in $d"; return '' }
+    $to = Join-Path $vhome ('save-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Force $to | Out-Null
+    Copy-Item -LiteralPath $d -Destination $to -Recurse -Force
+    $to
+}
+
+# The Beta box: the channel changes, then the folder is brought to that branch (not while the game runs: at the
+# next start then).
+function Set-Channel([bool]$beta) {
+    $new = if ($beta) { 'beta' } else { 'main' }
+    if ($new -eq (Get-Channel)) { return }
+    if ($beta -and -not $script:State.savesBackedUp) { if (Backup-Saves) { $script:State.savesBackedUp = $true } }
+    $script:State.channel = $new
+    Save-State
+    if (-not $script:Running) { Start-Update } else { Update-All }
+}
+
+function Start-UpdateCheck {
+    $f = Join-Path $PSScriptRoot 'update.ps1'
+    if (-not $script:State.autoUpdate -or -not (Test-Path -LiteralPath $f -PathType Leaf)) { return }
+    $script:UpdateCheck = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$f`"", '-Check', '-Branch', (Get-Channel)) -WindowStyle Hidden -PassThru
+    $null = $script:UpdateCheck.Handle
+}
+
+function Watch-UpdateCheck {
+    $p = $script:UpdateCheck
+    if (-not $p -or -not $p.HasExited) { return }
+    $script:UpdateCheck = $null
+    # 2: something new. Not while the game runs: the rebuild could not replace its darner.exe.
+    if ($p.ExitCode -eq 2 -and -not $script:Running) { Start-Update }
+}
+
+function Start-Update {
+    if (($script:Install -and $script:Install.Id -eq 'update') -or $script:InstallQueue.Contains('update')) { return }
+    $script:InstallQueue.Insert(0, 'update')
+    if (-not $script:Install) { Start-NextInstall }
+    Update-All
+}
+
+# What the last update brought, once per commit (-Always: "already up to date" when nothing).
+function Get-UpdateNote([switch]$Always) {
+    $v = $script:Version
+    if (-not $v -or $v.sha -eq $script:State.seenUpdate) { if ($Always) { return T 'update.none' } else { return '' } }
+    $script:State.seenUpdate = $v.sha
+    Save-State
+    $s = T 'update.done' $v.sha.Substring(0, 7) $v.message
+    if ($v.kept) { $s += ' ' + (T 'update.kept' $v.kept $v.backup) }
+    $s
+}
+
+function Test-LauncherChanged {
+    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) |
+        Where-Object { $_.LastWriteTime -gt $launchedAt }).Count -gt 0
+}
+
+function Restart-Launcher {
+    $a = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$launcherPath`"")
+    if ($Language) { $a += @('-Language', $Language) }
+    Start-Process -FilePath $psExe -ArgumentList $a
+    $win.Close()
+}
+
+# Texts of the XAML: every element with a Uid takes the text of that key.
+function Set-StaticTexts([Windows.DependencyObject]$node) {
+    if ($node -is [Windows.UIElement] -and $node.Uid) {
+        if ($node -is [Windows.Controls.TextBlock]) { $node.Text = T $node.Uid }
+        elseif ($node -is [Windows.Controls.ContentControl]) { $node.Content = T $node.Uid }
+    }
+    foreach ($child in [Windows.LogicalTreeHelper]::GetChildren($node)) { if ($child -is [Windows.DependencyObject]) { Set-StaticTexts $child } }
+}
+
+function Open-Path([string]$p) { if ($p -and (Test-Path -LiteralPath $p)) { Start-Process explorer.exe -ArgumentList "`"$p`"" } }
+
+# ---------------------------------------------------------------------------------------------------------------
+# The picture on JEU: a synthwave town, drawn here (nothing from the game).
+# ---------------------------------------------------------------------------------------------------------------
+function New-Gradient([string[]]$colors, [double[]]$at) {
+    $g = New-Object Windows.Media.LinearGradientBrush
+    $g.StartPoint = '0,0'; $g.EndPoint = '0,1'
+    for ($i = 0; $i -lt $colors.Count; $i++) { $g.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString($colors[$i])), $at[$i])) }
+    $g
+}
+
+function Add-Shape($canvas, $shape, [double]$x, [double]$y) {
+    [Windows.Controls.Canvas]::SetLeft($shape, $x); [Windows.Controls.Canvas]::SetTop($shape, $y); [void]$canvas.Children.Add($shape)
+}
+
+function Add-Geometry($canvas, [string]$data, $brush) {
+    $p = New-Object Windows.Shapes.Path
+    $p.Data = [Windows.Media.Geometry]::Parse($data)
+    $p.Fill = $brush
+    [void]$canvas.Children.Add($p)
+}
+
+# Geometry text in the invariant culture ("12.5", not "12,5").
+function Format-Geo([string]$fmt, [double[]]$v) { [string]::Format($inv, $fmt, [object[]]$v) }
+
+function Add-Palm($canvas, [double]$x, [double]$base, [double]$height, [double]$lean, [double]$scale) {
+    $tx = $x + $lean; $ty = $base - $height
+    $fill = Get-Brush '#07040C'
+    Add-Geometry $canvas (Format-Geo 'M {0} {1} Q {2} {3} {4} {5} L {6} {5} Q {7} {8} {9} {1} Z' @(($x - 9 * $scale), $base, ($x + $lean * 0.15), ($base - $height * 0.55), ($tx - 3 * $scale), $ty, ($tx + 3 * $scale), ($x + $lean * 0.15 + 12 * $scale), ($base - $height * 0.5), ($x + 9 * $scale))) $fill
+    foreach ($a in -178, -152, -125, -100, -70, -40, -12, 15, 198) {
+        $len = (95 + (($a + 400) % 37)) * $scale
+        $r = $a * [math]::PI / 180
+        $ex = $tx + [math]::Cos($r) * $len; $ey = $ty + [math]::Sin($r) * $len * 0.5 + $len * 0.42
+        $mx = $tx + [math]::Cos($r) * $len * 0.55; $my = $ty + [math]::Sin($r) * $len * 0.45 - 16 * $scale
+        Add-Geometry $canvas (Format-Geo 'M {0} {1} Q {2} {3} {4} {5} Q {6} {7} {0} {1} Z' @($tx, $ty, $mx, ($my - 9 * $scale), $ex, $ey, ($mx + 5 * $scale), ($my + 12 * $scale))) $fill
+    }
+}
+
+function Draw-Hero($c) {
+    $c.Children.Clear()
+    $w = 950; $h = 672; $horizon = 430
+    $rnd = New-Object Random 7
+    $sky = New-Object Windows.Shapes.Rectangle
+    $sky.Width = $w; $sky.Height = $h
+    $sky.Fill = New-Gradient @('#0E0820', '#2A0F48', '#6A1E66', '#C2366B') @(0, 0.35, 0.56, 0.64)
+    Add-Shape $c $sky 0 0
+    for ($i = 0; $i -lt 90; $i++) {
+        $s = New-Object Windows.Shapes.Ellipse
+        $d = 1 + $rnd.NextDouble() * 1.8
+        $s.Width = $d; $s.Height = $d; $s.Fill = Get-Brush '#FFFFFF'; $s.Opacity = 0.3 + $rnd.NextDouble() * 0.6
+        Add-Shape $c $s ($rnd.NextDouble() * $w) ($rnd.NextDouble() * ($horizon - 160))
+    }
+    $glow = New-Object Windows.Shapes.Ellipse
+    $glow.Width = 480; $glow.Height = 480; $glow.Opacity = 0.4
+    $rg = New-Object Windows.Media.RadialGradientBrush
+    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#FFFF6A9A')), 0))
+    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#00FF6A9A')), 1))
+    $glow.Fill = $rg
+    Add-Shape $c $glow 500 150
+    # The sun, cut by bands towards the horizon.
+    $sun = New-Object Windows.Shapes.Ellipse
+    $sun.Width = 280; $sun.Height = 280
+    $sun.Fill = New-Gradient @('#FFE27A', '#FFA24A', '#FF4F86') @(0, 0.5, 1)
+    $sun.Clip = New-Object Windows.Media.RectangleGeometry (New-Object Windows.Rect 0, 0, 280, ($horizon - 250))
+    Add-Shape $c $sun 600 250
+    for ($i = 0; $i -lt 7; $i++) {
+        $band = New-Object Windows.Shapes.Rectangle
+        $band.Width = 300; $band.Height = 2 + $i * 1.6; $band.Fill = Get-Brush '#9A2C6C'
+        Add-Shape $c $band 590 (318 + $i * 16)
+    }
+    # The town.
+    $x = 150
+    while ($x -lt $w) {
+        $bw = 26 + $rnd.Next(48); $bh = 60 + $rnd.Next(190)
+        if ($x -gt 560 -and $x -lt 860) { $bh = 40 + $rnd.Next(120) }
+        $b = New-Object Windows.Shapes.Rectangle
+        $b.Width = $bw; $b.Height = $bh
+        $b.Fill = New-Gradient @('#2A1446', '#160A28') @(0, 1)
+        Add-Shape $c $b $x ($horizon - $bh)
+        for ($wy = $horizon - $bh + 8; $wy -lt $horizon - 8; $wy += 11) {
+            for ($wx = $x + 5; $wx -lt $x + $bw - 6; $wx += 9) {
+                if ($rnd.NextDouble() -lt 0.22) {
+                    $lw = New-Object Windows.Shapes.Rectangle
+                    $lw.Width = 3; $lw.Height = 4
+                    $lw.Fill = Get-Brush (@('#FF5FA2', '#FFD45A', '#6AD0FF', '#C77DFF')[$rnd.Next(4)]); $lw.Opacity = 0.85
+                    Add-Shape $c $lw $wx $wy
+                }
+            }
+        }
+        $x += $bw + 2 + $rnd.Next(6)
+    }
+    # The ground and its grid.
+    $ground = New-Object Windows.Shapes.Rectangle
+    $ground.Width = $w; $ground.Height = $h - $horizon
+    $ground.Fill = New-Gradient @('#1E0B2E', '#0D0A14') @(0, 1)
+    Add-Shape $c $ground 0 $horizon
+    $pink = Get-Brush '#C040A0'
+    for ($i = -14; $i -le 14; $i++) {
+        $l = New-Object Windows.Shapes.Line
+        $l.X1 = 475 + $i * 12; $l.Y1 = $horizon; $l.X2 = 475 + $i * 120; $l.Y2 = $h
+        $l.Stroke = $pink; $l.StrokeThickness = 1; $l.Opacity = 0.28
+        [void]$c.Children.Add($l)
+    }
+    $y = $horizon + 4; $step = 4
+    while ($y -lt $h) {
+        $l = New-Object Windows.Shapes.Line
+        $l.X1 = 0; $l.Y1 = $y; $l.X2 = $w; $l.Y2 = $y; $l.Stroke = $pink; $l.StrokeThickness = 1; $l.Opacity = 0.25
+        [void]$c.Children.Add($l)
+        $y += $step; $step *= 1.45
+    }
+    $line = New-Object Windows.Shapes.Rectangle
+    $line.Width = $w; $line.Height = 2; $line.Fill = Get-Brush '#FF6AB0'; $line.Opacity = 0.7
+    Add-Shape $c $line 0 ($horizon - 1)
+    Add-Palm $c 905 560 330 -40 1.25
+    Add-Palm $c 852 520 230 -25 0.9
+    Add-Palm $c 120 470 250 30 0.95
+    Add-Palm $c 40 520 300 22 1.1
+    $shade = New-Object Windows.Shapes.Rectangle
+    $shade.Width = $w; $shade.Height = 280
+    $shade.Fill = New-Gradient @('#000D0A14', '#E60D0A14') @(0, 1)
+    Add-Shape $c $shade 0 ($h - 280)
+    $logoPath = Join-Path $repo 'docs\darner-logo.png'
+    if (Test-Path -LiteralPath $logoPath) {
+        $img = New-Object Windows.Controls.Image
+        $img.Source = New-Object Windows.Media.Imaging.BitmapImage (New-Object Uri $logoPath)
+        $img.Width = 340
+        [Windows.Media.RenderOptions]::SetBitmapScalingMode($img, 'HighQuality')
+        Add-Shape $c $img 30 20
+    }
+    Add-Shape $c (New-Text 'X B O X   S E R I E S   O N   P C' 12 '#E8DDF5' -Bold) 118 232
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------------------------------------------
+$script:Pages = [ordered]@{ home = 'PageHome'; auto = 'PageAuto'; settings = 'PageSettings'; stats = 'PageStats'; system = 'PageSystem' }
+$script:NavFor = @{ home = 'NavHome'; auto = 'NavAuto'; settings = 'NavSettings'; stats = 'NavStats'; system = 'NavSystem' }
+$script:TabFor = @{ home = 'TabHome'; auto = 'TabAuto'; settings = 'TabSettings'; stats = 'TabStats' }
+$script:Switching = $false
+$script:Building = $false
+$script:Page = 'home'
+$script:Running = $null
+
+function Show-Page([string]$page) {
+    if ($script:Switching -or -not $page) { return }
+    $script:Switching = $true
+    try {
+        foreach ($k in $script:Pages.Keys) { $ui[$script:Pages[$k]].Visibility = if ($k -eq $page) { 'Visible' } else { 'Collapsed' } }
+        $ui[$script:NavFor[$page]].IsChecked = $true
+        foreach ($k in $script:TabFor.Keys) { $ui[$script:TabFor[$k]].IsChecked = ($k -eq $page) }
+        $script:Page = $page
+        if ($page -eq 'stats') { Update-Stats }
+    } finally { $script:Switching = $false }
+}
+
+function Update-Side {
+    $ui.GameState.Text = if ($script:GameExe) { T 'side.game_ready' } else { T 'side.game_missing' }
+    $ui.GameState.Foreground = Get-Brush $(if ($script:GameExe) { '#6FD36A' } else { '#F0A050' })
+    $name = [Environment]::UserName
+    $ui.UserName.Text = $name
+    $ui.UserInitials.Text = ($name.Substring(0, [math]::Min(2, $name.Length))).ToUpperInvariant()
+    $ui.UserTier.Text = T 'side.tier' $script:Pc.Tier $script:Pc.Gpu.Name
+    $todo = @(Get-Todo $script:Pc)
+    $ui.BellDot.Visibility = if (@($todo | Where-Object { $_.Level -eq 'fix' }).Count) { 'Visible' } else { 'Collapsed' }
+}
+
+function Update-Home {
+    $plan = $script:Plan
+    $p = $plan.Profile
+    $ui.PlayText.Text = if ($script:Running) { T 'play.running' } else { T 'play.play' }
+    $ui.PlayGlyph.Text = if ($script:Running) { [string][char]0xE916 } else { [string][char]0xE768 }
+    $ui.PlayButton.IsEnabled = -not $script:Running
+    $parts = @()
+    if ($script:GameSizeGB) { $parts += T 'home.info_size' $script:GameSizeGB }
+    if ($script:Pc.Disk) { $parts += T 'home.info_free' $script:Pc.Disk.FreeGB }
+    if ($script:GameExe) { $parts += (Split-Path $script:GameExe -Parent) } else { $parts += T 'home.info_nogame' }
+    $ui.HomeInfo.Text = [string]::Join('   |   ', $parts)
+    if (-not $script:Running -and -not $script:StatusHeld) {
+        $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
+    }
+    $ui.FgBig.Text = if ($p.fg -ge 2) { T 'home.fg_on' $p.fg } else { T 'home.fg_off' }
+    $console = if ($p.console -eq 'series-s') { 'Series S' } else { 'Series X' }
+    $on = @($plan.Packs | Where-Object On).Count
+    $ui.FgSub.Text = T 'home.fg_sub' $console (T "dlss.$($p.dlss)") $on $plan.Packs.Count
+    $last = $script:State.lastRun
+    $a = $script:LastAnalysis
+    if ($last -is [hashtable] -and $null -ne $last.fps) {
+        $ui.RunBig.Text = T 'home.run_fps' ([double]$last.fps)
+        $ui.RunSub.Text = T 'home.run_sub' ([double]$last.seconds / 60) $WorldDraws
+    } elseif ($a -and $a.World.Samples) {
+        $ui.RunBig.Text = T 'home.run_fps' $a.World.Fps
+        $ui.RunSub.Text = T 'home.run_sub' ($a.Seconds / 60) $WorldDraws
+    } else {
+        $ui.RunBig.Text = '-- fps'
+        $ui.RunSub.Text = if ($a) { T 'home.run_short' } else { T 'home.run_none' }
+    }
+}
+
+function Update-Auto {
+    $pc = $script:Pc
+    $ui.AutoOnLaunch.IsChecked = [bool]$script:State.autoOnLaunch
+    $ui.AutoApplied.Text = if ($script:State.appliedAt) { T 'auto.applied_at' ([datetime]::Parse($script:State.appliedAt, $inv)) } else { T 'auto.never' }
+    $t = $ui.PcTable
+    $t.Children.Clear(); $t.RowDefinitions.Clear(); $t.ColumnDefinitions.Clear()
+    $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = '118'
+    $t.ColumnDefinitions.Add($c1); $t.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+    $i = 0
+    foreach ($row in (Get-PcRows $pc)) {
+        $t.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition))
+        $a = New-Text $row[0] 12 '#9A8FB0'; $a.Margin = '0,3'
+        $b = New-Text $row[1] 12 '' -Wrap; $b.Margin = '0,3'
+        [Windows.Controls.Grid]::SetRow($a, $i); [Windows.Controls.Grid]::SetRow($b, $i); [Windows.Controls.Grid]::SetColumn($b, 1)
+        [void]$t.Children.Add($a); [void]$t.Children.Add($b)
+        $i++
+    }
+    $ui.ReasonList.Children.Clear()
+    foreach ($r in (Get-Reasons $pc $script:Plan)) { [void]$ui.ReasonList.Children.Add((New-Line ([string][char]0xE73E) '#F05AA8' $r)) }
+    $ui.TodoList.Children.Clear()
+    $todo = @(Get-Todo $pc)
+    if (-not $todo.Count) { [void]$ui.TodoList.Children.Add((New-Line ([string][char]0xE73E) '#6FD36A' (T 'todo.nothing'))) }
+    foreach ($x in $todo) {
+        $glyph, $color = switch ($x.Level) { 'fix' { [string][char]0xE783, '#FF6A6A' } 'warn' { [string][char]0xE7BA, '#F0B050' } default { [string][char]0xE946, '#7AB8FF' } }
+        [void]$ui.TodoList.Children.Add((New-Line $glyph $color $x.Text ([string]$x.Action)))
+    }
+    $ui.AutoReset.IsEnabled = $script:State.adjust.Count -gt 0
+    $d = New-Object Text.StringBuilder
+    if ($pc.Rig) {
+        foreach ($w in $pc.Rig.Why) { [void]$d.AppendLine("- $w") }
+        foreach ($n in $pc.Rig.Notes) { [void]$d.AppendLine("* $n") }
+        foreach ($k in $pc.Rig.Set.Keys) { [void]$d.AppendLine("$k=$($pc.Rig.Set[$k])   ($($pc.Rig.Origin[$k]))") }
+        foreach ($k in $pc.Rig.Start.Keys) { [void]$d.AppendLine("$k=$($pc.Rig.Start[$k])   ($($pc.Rig.StartWhy[$k]))") }
+    } else { [void]$d.AppendLine((T 'todo.old_darner')) }
+    $ui.RigDetails.Text = $d.ToString()
+}
+
+function Update-Settings {
+    $script:Building = $true
+    try {
+        $pc = $script:Pc; $p = $script:Plan.Profile
+        $ui.AutoBannerText.Text = if ($script:State.auto) { T 'set.banner_auto' } else { T 'set.banner_manual' }
+        $ui.AutoBannerButton.Visibility = if ($script:State.auto) { 'Collapsed' } else { 'Visible' }
+        $dlssOk = Test-DlssPossible $pc
+
+        $ui.ConsoleRow.Children.Clear()
+        [void]$ui.ConsoleRow.Children.Add((New-Pill (T 'set.series_s') 'console' 'series-s' ($p.console -eq 'series-s')))
+        [void]$ui.ConsoleRow.Children.Add((New-Pill (T 'set.series_x') 'console' 'series-x' ($p.console -eq 'series-x')))
+        $ui.ResBlock.Visibility = if ($p.console -eq 'series-x') { 'Visible' } else { 'Collapsed' }
+        $ui.ResRow.Children.Clear()
+        foreach ($r in '1440', '1080to1440', '4k') { [void]$ui.ResRow.Children.Add((New-Pill (T "res.$r") 'res' $r ($p.res -eq $r))) }
+
+        $ui.DlssRow.Children.Clear()
+        foreach ($d in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance') {
+            if ($d -eq 'dlaa' -and $p.console -eq 'series-s') { continue }
+            [void]$ui.DlssRow.Children.Add((New-Pill (T "dlss.$d") 'dlss' $d ($p.dlss -eq $d) ($d -eq 'off' -or $dlssOk)))
+        }
+        $ui.DlssHint.Text = if ($dlssOk) { '' } elseif ($pc.Rtx -ge 20) { T 'set.dlss_hint_files' } else { T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name }
+        $ui.DlssHintRow.Visibility = if ($ui.DlssHint.Text) { 'Visible' } else { 'Collapsed' }
+        # Beside the card's line: what would light the greyed rows up (NVIDIA's files, or AMD's on a card without RTX).
+        $fsrMissing = $pc.Rtx -lt 20 -and @(Get-MissingComponents $pc -all | Where-Object Id -eq 'fsr').Count
+        $ui.DlssInstallSlot.Content = if (-not $dlssOk -and $pc.Rtx -ge 20) { New-InstallButton 'dlss' } elseif ($fsrMissing) { New-InstallButton 'fsr' } else { $null }
+
+        $ui.FgLabel.Text = T 'set.fg' $(if ($pc.Rtx -ge 50) { 'DLSS, RTX 50' } elseif ($pc.Rtx -ge 40) { 'DLSS, RTX 40' } elseif ((Get-CardKind $pc) -eq 'amd_fsr4') { 'FSR 4' } else { 'FSR 3' })
+        $ui.FgRow.Children.Clear()
+        $fgOk = $p.dlss -ne 'off' -or $pc.FsrFiles
+        foreach ($n in 0, 2, 3, 4) {
+            $label = if ($n -eq 0) { T 'common.off' } else { "${n}X" }
+            $enabled = $n -eq 0 -or ($fgOk -and ($n -eq 2 -or $pc.Rtx -ge 50))
+            [void]$ui.FgRow.Children.Add((New-Pill $label 'fg' $n ($p.fg -eq $n) $enabled))
+        }
+        $ui.FgTypeRow.Children.Clear()
+        $ui.FgTypeRow.Visibility = if ($p.fg -ge 2) { 'Visible' } else { 'Collapsed' }
+        foreach ($f in 'auto', 'dlss', 'fsr', 'fsr4') { [void]$ui.FgTypeRow.Children.Add((New-Pill (T "fgtype.$f") 'fgtype' $f ($p.fgType -eq $f) ($f -ne 'dlss' -or $pc.Rtx -ge 40))) }
+
+        $ui.FpsRow.Children.Clear()
+        foreach ($f in 1000, 30, 60, 120) {
+            # The cap is on the frames the game computes (play.rs: DARNER_FRAME_INTERVAL_US); frame generation shows more.
+            $label = if ($f -eq 1000) { T 'set.fps_none' } elseif ($p.fg -ge 2) { T 'set.fps_fg' $f ($f * $p.fg) } else { "$f" }
+            [void]$ui.FpsRow.Children.Add((New-Pill $label 'fps' $f ($p.fps -eq $f)))
+        }
+
+        $ui.RtRow.Children.Clear()
+        foreach ($r in 'off', 'hardware', 'software') { [void]$ui.RtRow.Children.Add((New-Pill (T "rt.$r") 'rt' $r ($p.rt -eq $r) ($r -ne 'hardware' -or $pc.HwRt))) }
+        $ui.RtHint.Text = if (-not $pc.HwRt) { T 'set.rt_hint_nodxr' } elseif ($p.rt -eq 'hardware') { T 'set.rt_hint_hardware' } else { T 'set.rt_hint' }
+
+        $ui.PreloadCheck.IsChecked = [bool]$script:State.preloadAuto
+        $ui.CsvCheck.IsChecked = [bool]$script:State.csv
+
+        $ui.ConfigRow.Children.Clear()
+        $builtins = Get-BuiltinPresets
+        foreach ($name in @($builtins.Keys)) {
+            if ($script:State.configs.ContainsKey($name)) { continue }
+            $label = T "preset.$name"
+            if ($label -eq "preset.$name") { $label = $name }
+            $pill = New-Pill $label 'config' $name ((-not $script:State.auto) -and $script:State.config -eq $name)
+            $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { if (Use-NamedConfig ([string]$s.Tag)) { $ui.ConfigName.Text = [string]$s.Tag; Save-State; Update-Plan } } } })
+            [void]$ui.ConfigRow.Children.Add($pill)
+        }
+        foreach ($name in @($script:State.configs.Keys | Sort-Object)) {
+            $pill = New-Pill $name 'config' $name ((-not $script:State.auto) -and $script:State.config -eq $name)
+            $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { if (Use-NamedConfig ([string]$s.Tag)) { $ui.ConfigName.Text = [string]$s.Tag; Save-State; Update-Plan } } } })
+            [void]$ui.ConfigRow.Children.Add($pill)
+        }
+        $ui.ConfigHint.Text = if ($script:State.configs.Count) { T 'set.configs_hint' } else { T 'set.configs_none' }
+        if (-not $ui.ConfigName.IsKeyboardFocused -and -not $ui.ConfigName.Text -and $script:State.config) { $ui.ConfigName.Text = [string]$script:State.config }
+        $ui.ConfigDelete.IsEnabled = $script:State.configs.ContainsKey(([string]$ui.ConfigName.Text).Trim())
+        $heavy = @($pc.Heavy)
+        $gb = [double]($heavy | Measure-Object GB -Sum).Sum
+        $names = if ($heavy.Count) { ($heavy | Select-Object -First 4 | ForEach-Object { $_.Name }) -join ', ' } else { T 'set.close_none' }
+        $closeText = New-Object Windows.Controls.TextBlock
+        $closeText.Text = T 'set.close_apps' $names $gb
+        $closeText.TextWrapping = 'Wrap'
+        $ui.CloseAppsCheck.Content = $closeText
+        $ui.CloseAppsCheck.IsChecked = [bool]$script:State.closeApps
+
+        $ui.PackList.Children.Clear()
+        foreach ($pk in $script:Plan.Packs) {
+            $cb = New-Object Windows.Controls.CheckBox
+            $cb.Style = $win.FindResource('Check'); $cb.Tag = $pk.Id; $cb.IsChecked = $pk.On; $cb.Margin = '0,4,0,8'; $cb.IsEnabled = $pk.Usable
+            $sp = New-Object Windows.Controls.StackPanel
+            [void]$sp.Children.Add((New-Text $pk.Title 12.5 '' -Bold))
+            $sw = if ($pk.Set.Count) { ($pk.Set.Keys | ForEach-Object { $v = $pk.Set[$_]; $n = $_ -replace '^DARNER_', ''; if ($v -eq '1') { $n } else { "$n=$v" } }) -join ', ' } else { '' }
+            if ($pk.Missing.Count) { $sw = ($sw + "`n" + (T 'set.pack_missing' ((@($pk.Missing) | ForEach-Object { $_ -replace '^DARNER_', '' }) -join ', '))).Trim() }
+            $sub = if ($sw) { "$($pk.Sub)`n$sw" } else { $pk.Sub }
+            [void]$sp.Children.Add((New-Text $sub 10.5 '#9A8FB0' -Wrap))
+            $cb.Content = $sp
+            $cb.ToolTip = $pk.Why
+            $cb.Add_Click({ param($s, $e) Invoke-Safe { Set-Manual; $script:State.packs[$s.Tag] = [bool]$s.IsChecked; Save-State; Update-Plan } })
+            [void]$ui.PackList.Children.Add($cb)
+        }
+        if ($ui.ExtraBox.Text -ne [string]$script:State.extra) { $ui.ExtraBox.Text = [string]$script:State.extra }
+        $ui.CommandBox.Text = Format-Command $script:DarnerExe $script:Plan.Args
+        foreach ($row in 'ConsoleRow', 'ResRow', 'DlssRow', 'FgRow', 'FgTypeRow', 'FpsRow', 'RtRow') {
+            foreach ($pill in $ui[$row].Children) { $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { Set-ProfileValue $s.GroupName $s.Tag } } }) }
+        }
+    } finally { $script:Building = $false }
+}
+
+# A change made by hand: auto-config steps aside (as the banner says); the rest of the profile stays as it was.
+function Set-Manual {
+    # No longer the named configuration it was (its name stays in the box, to save it again).
+    $script:State.config = $null
+    if (-not $script:State.auto) { return }
+    $script:State.auto = $false
+    $script:State.profile = @{}
+    foreach ($k in $script:Plan.Profile.Keys) { $script:State.profile[$k] = $script:Plan.Profile[$k] }
+    $script:State.packs = @{}
+    foreach ($pk in $script:Plan.Packs) { $script:State.packs[$pk.Id] = [bool]$pk.On }
+}
+
+function Set-ProfileValue([string]$group, $value) {
+    Set-Manual
+    $key = switch ($group) { 'console' { 'console' } 'res' { 'res' } 'dlss' { 'dlss' } 'fg' { 'fg' } 'fgtype' { 'fgType' } 'fps' { 'fps' } 'rt' { 'rt' } }
+    if (-not $key) { return }
+    $prof = $script:State.profile
+    $prof[$key] = $value
+    if ($key -eq 'console' -and $value -eq 'series-s' -and $prof.dlss -eq 'dlaa') { $prof.dlss = 'quality' }
+    if ($key -eq 'dlss' -and $value -eq 'off' -and -not $script:Pc.FsrFiles) { $prof.fg = 0 }
+    # Frame generation without DLSS upscaling: only AMD's (play.rs: FSR 3 rides on DLSS's upscaling, fsr4 does not).
+    if ($key -eq 'fg' -and [int]$value -ge 2 -and $prof.dlss -eq 'off' -and $prof.fgType -in 'auto', 'dlss', 'fsr') { $prof.fgType = 'fsr4' }
+    Save-State
+    Update-Plan
+}
+
+function Update-Plan {
+    $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
+    Update-Home; Update-Settings
+    if ($script:Page -eq 'auto') { Update-Auto }
+}
+
+function Update-Stats {
+    $sel = if ($ui.RunList.SelectedItem) { $ui.RunList.SelectedItem.Tag } else { $null }
+    $ui.RunList.Items.Clear()
+    foreach ($f in Get-RunLogs) {
+        $it = New-Object Windows.Controls.ListBoxItem
+        $it.Content = '{0}  {1,8}  {2}' -f $f.LastWriteTime.ToString('dd/MM HH:mm'), (T 'unit.mb' ($f.Length / 1MB)), ($f.Name -replace '^darner-play-', 'play-' -replace '\.log$', '')
+        $it.Tag = $f.FullName
+        [void]$ui.RunList.Items.Add($it)
+        if ($sel -eq $f.FullName) { $ui.RunList.SelectedItem = $it }
+    }
+    if (-not $ui.RunList.Items.Count) { $ui.Analysis.Text = T 'stats.none' }
+    elseif (-not $ui.RunList.SelectedItem) { $ui.RunList.SelectedIndex = 0 }
+}
+
+function Update-System {
+    $pc = $script:Pc
+    $ui.GamePath.Text = if ($script:GameExe) { $script:GameExe } else { T 'pc.no_game' }
+    $ui.DarnerPath.Text = if ($script:DarnerExe) { $script:DarnerExe } else { T 'sys.no_darner' }
+    $origin = Get-DarnerOrigin $script:DarnerExe
+    $ui.DarnerOrigin.Text = Format-DarnerOrigin $origin
+    $ui.DarnerOrigin.Foreground = if ($origin -and $origin.Kind -eq 'source' -and -not $origin.Stale) { '#6FD36A' } else { '#F0B050' }
+    $ui.UseSourceBuild.Visibility = if ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { 'Visible' } else { 'Collapsed' }
+    # No darner.exe at all: the releases page, for a player who did not build this source, and the one the
+    # browser left in Downloads or on the Desktop, which the player takes with the button.
+    $ui.GetDarner.Visibility = if ($script:DarnerExe) { 'Collapsed' } else { 'Visible' }
+    $nearby = if ($script:DarnerExe) { $null } else { Get-DarnerNearby }
+    $ui.NearbyRow.Tag = $nearby
+    $ui.NearbyRow.Visibility = if ($nearby) { 'Visible' } else { 'Collapsed' }
+    if ($nearby) { $ui.NearbyText.Text = T 'sys.nearby' $nearby }
+    $data = Get-DataDir
+    $ui.SavesPath.Text = $data.Path
+    $ui.SavesWhy.Text = T "sys.saves_$($data.Why)" $data.Path
+    $ui.DefaultSaves.Visibility = if ($data.Why -eq 'picked') { 'Visible' } else { 'Collapsed' }
+    $ui.HomePath.Text = (T 'sys.home' $vhome) + "`n" + (T 'sys.cache_line' $cacheDir)
+    $ui.ComponentList.Children.Clear()
+    [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#7AB8FF' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))
+    foreach ($c in @(Get-Components $pc | Where-Object Show)) {
+        $g = New-Object Windows.Controls.Grid
+        $g.Margin = '0,4'
+        $g.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $col = New-Object Windows.Controls.ColumnDefinition; $col.Width = 'Auto'; $g.ColumnDefinitions.Add($col)
+        $sp = New-Object Windows.Controls.StackPanel
+        [void]$sp.Children.Add((New-Text $c.Name 12.5 '' -Bold))
+        $color = if ($c.Present) { '#6FD36A' } elseif ($script:InstallFailed[$c.Id]) { '#FF6A6A' } elseif ($c.Useful) { '#F0B050' } else { '#9A8FB0' }
+        [void]$sp.Children.Add((New-Text (Format-ComponentState $c) 10.5 $color -Wrap))
+        [void]$g.Children.Add($sp)
+        $b = New-InstallButton $c.Id
+        $b.Margin = '8,0,0,0'
+        [Windows.Controls.Grid]::SetColumn($b, 1)
+        [void]$g.Children.Add($b)
+        [void]$ui.ComponentList.Children.Add($g)
+    }
+    $ui.InstallMissing.Visibility = if (@(Get-MissingComponents $pc -all).Count -gt 1) { 'Visible' } else { 'Collapsed' }
+    $ui.DriverLink.Tag = $DriverPages[[string]$pc.Gpu.Vendor]
+    $ui.DriverLink.Visibility = if ($ui.DriverLink.Tag) { 'Visible' } else { 'Collapsed' }
+    $left = @($pc.Leftover)
+    $ui.ProcessText.Text = if ($left.Count) { ($left | ForEach-Object { T 'sys.process_line' $_.Id $_.Kind $_.CommitGB $(if ($_.LeftBehind) { T 'sys.left_behind' } else { T 'sys.in_use' }) }) -join "`n" } else { T 'sys.no_process' }
+    $ui.EndLeftover.IsEnabled = @($left | Where-Object LeftBehind).Count -gt 0
+    $v = $script:Version
+    $ui.VersionText.Text = if ($v) { T 'sys.version' $v.sha.Substring(0, 7) $(try { ([datetime]$v.date).ToString('d', $script:Culture) } catch { $v.date }) $v.message } else { T 'sys.version_unknown' }
+    if ($v -and $v.branch -eq 'beta') { $ui.VersionText.Text += ' ' + (T 'sys.channel_beta') }
+    $ui.AutoUpdate.IsChecked = [bool]$script:State.autoUpdate
+    $ui.BetaChannel.IsChecked = (Get-Channel) -eq 'beta'
+    $ui.UpdateNow.IsEnabled = -not (($script:Install -and $script:Install.Id -eq 'update') -or $script:InstallQueue.Contains('update'))
+    $ui.LanguageRow.Children.Clear()
+    $langs = @(, @('auto', (T 'sys.lang_auto'))) + @($script:Catalogs | ForEach-Object { , @([string]$_.tag, [string]$_.name) })
+    foreach ($l in $langs) {
+        $pill = New-Pill $l[1] 'lang' $l[0] ([string]$script:State.language -eq $l[0])
+        $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { Set-Language $s.Tag } } })
+        [void]$ui.LanguageRow.Children.Add($pill)
+    }
+}
+
+function Set-Language([string]$tag) {
+    $script:State.language = $tag
+    Save-State
+    Import-Messages $tag
+    Update-All
+}
+
+function Update-All {
+    $script:Building = $true
+    try { Set-StaticTexts $win } finally { $script:Building = $false }
+    $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
+    Update-Side; Update-Home; Update-Auto; Update-Settings
+    $script:Building = $true
+    try { Update-System } finally { $script:Building = $false }
+    if ($script:Page -eq 'stats') { Update-Stats }
+    Update-InstallUi
+}
+
+function Update-Pc {
+    Set-Busy (T 'busy.detect')
+    try {
+        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+        $script:PreloadKey = $null
+        Start-GameSize
+    } finally { Set-Busy '' }
+}
+
+# The game folder's size, counted on another thread (a big folder takes some seconds).
+function Start-GameSize {
+    $script:GameSizeGB = $null
+    if (-not $script:GameExe) { return }
+    $dir = Split-Path $script:GameExe -Parent
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript({ param($d) $sum = 0L; try { foreach ($f in [IO.Directory]::EnumerateFiles($d, '*', 'AllDirectories')) { try { $sum += (New-Object IO.FileInfo $f).Length } catch { } } } catch { }; $sum }).AddArgument($dir)
+    $script:SizeJob = @{ Ps = $ps; Handle = $ps.BeginInvoke() }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Auto-config and the start
+# ---------------------------------------------------------------------------------------------------------------
+function Invoke-AutoConfig {
+    if (-not $script:DarnerExe) { Show-Message (Get-NoDarnerText) 'Warning'; Show-Page 'system'; return }
+    Set-Busy (T 'busy.auto')
+    try {
+        $rig = Get-RigKeys $script:DarnerExe 'apply'
+        $script:State.auto = $true
+        $script:State.config = $null
+        $script:State.profile = $null
+        $script:State.packs = @{}
+        $script:State.appliedAt = (Get-Date).ToString('o', $inv)
+        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+        $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
+        Write-SettingsRows (Get-ProfileRows $script:Plan.Profile)
+        Save-State
+        $note = if (-not $rig) { T 'todo.old_darner' } elseif ($rig.Changed.Count) { T 'auto.applied_rows' $rig.Changed.Count } else { T 'auto.applied_same' }
+    } finally { Set-Busy '' }
+    Update-All
+    $ui.HomeStatus.Text = $note
+    $script:StatusHeld = $true
+}
+
+function Close-HeavyApps {
+    $apps = @(Get-HeavyApps)
+    if (-not $apps.Count) { return }
+    Set-Busy (T 'busy.close_apps')
+    foreach ($a in $apps) { foreach ($id in $a.Ids) { try { [void](Get-Process -Id $id -ErrorAction Stop).CloseMainWindow() } catch { } } }
+    Start-Sleep -Seconds 3
+    foreach ($a in $apps) { foreach ($id in $a.Ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
+    Start-Sleep -Milliseconds 800
+}
+
+function Start-Game([switch]$NoAsk) {
+    if ($script:Running) { return }
+    if (-not $script:GameExe) { Show-Message (T 'home.status_nogame') 'Warning'; Show-Page 'system'; return }
+    $now = Find-Darner $script:GameExe
+    if ($now -and $now -ne $script:DarnerExe) { $script:DarnerExe = $now; $script:PreloadKey = $null }
+    if (-not $script:DarnerExe) { Show-Message (Get-NoDarnerText) 'Warning'; Show-Page 'system'; return }
+    if (@(Get-DarnerProcesses | Where-Object { $_.Kind -eq 'game' -and -not $_.LeftBehind }).Count) { Show-Message (T 'play.already') 'Warning'; return }
+    # An install under way: the game starts once it is done (Watch-Install).
+    if ($script:Install) { $script:StartAfterInstall = $true; return }
+    # What this card would use and is missing, asked here rather than in darner.exe's console (play.rs offer_*);
+    # No is remembered (installSkip) until the player installs it from SYSTEME.
+    $miss = if ($NoAsk) { @() } else { @(Get-MissingComponents $script:Pc) }
+    if ($miss.Count) {
+        $answer = [Windows.MessageBox]::Show($win, ((T 'play.ask_install') + "`n`n" + (Format-ComponentList $miss)), 'Darner', 'YesNoCancel', 'Question')
+        if ($answer -eq 'Cancel') { return }
+        if ($answer -eq 'Yes') { $script:StartAfterInstall = [bool](Start-Install @($miss | ForEach-Object Id)); return }
+        foreach ($c in $miss) { $script:State.installSkip[$c.Id] = $true }
+        Save-State
+    }
+    try {
+        if ($script:State.closeApps) { Close-HeavyApps }
+        if ($script:State.auto -and $script:State.autoOnLaunch) {
+            Set-Busy (T 'busy.auto')
+            [void](Get-RigKeys $script:DarnerExe 'apply')
+            $script:State.appliedAt = (Get-Date).ToString('o', $inv)
+        }
+        Set-Busy (T 'busy.detect')
+        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+        $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
+        $script:ForcePreload = $false
+        $rows = Get-ProfileRows $script:Plan.Profile
+        # A row this build's F1 menu does not have, or a value it does not take: said here rather than written
+        # and silently ignored (Test-MenuRows). The rows are still written: the menu keeps what it knows.
+        $script:RowNotes = @(Test-MenuRows $rows (Get-MenuItems $script:DarnerExe))
+        Write-SettingsRows $rows
+        Save-State
+        Set-Busy (T 'busy.start')
+        Set-StartEnvironment (Get-DataDir) $script:Pc
+        # The F1 menu's restarts come back to this window instead of a console of their own, but only with a
+        # darner.exe that writes the file: without it those rows would end the game and nothing would start.
+        $restartFile = Get-RestartFile
+        Remove-Item -LiteralPath $restartFile -Force -ErrorAction SilentlyContinue
+        Set-EnvValue 'DARNER_MENU_RESTART_FILE' $(if ((Get-KnownSwitches $script:DarnerExe @('DARNER_MENU_RESTART_FILE'))['DARNER_MENU_RESTART_FILE']) { $restartFile } else { '' })
+        $startArgs = @($script:Plan.Args)
+        # The frame-by-frame CSV of this run (DARNER_BENCH_CSV, bench.rs; it never writes over a file), for A/B
+        # comparisons outside the window.
+        if ($script:State.csv -and (Get-KnownSwitches $script:DarnerExe @('DARNER_BENCH_CSV'))['DARNER_BENCH_CSV']) {
+            New-Item -ItemType Directory -Force $logsDir | Out-Null
+            $startArgs += @('--set', ('DARNER_BENCH_CSV=' + (Join-Path $logsDir ('bench-launcher-{0}.csv' -f (Get-Date -Format 'yyyyMMdd-HHmmss')))))
+        }
+        $argLine = ($startArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+        $proc = Start-Process -FilePath $script:DarnerExe -ArgumentList $argLine -WorkingDirectory (Split-Path $script:GameExe -Parent) -PassThru
+        $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $script:Plan.Preload; Key = $script:Plan.PreloadKey; Gone = 0 }
+        $ui.HomeStatus.Text = if ($script:Plan.Preload) { T 'play.started_preload' } else { T 'play.started' }
+        $script:StatusHeld = $true
+    } finally { Set-Busy '' }
+    Update-Home
+}
+
+# Every 2 s while the game runs: is any darner.exe of this start still there (the preload, the game, a restart
+# from the F1 menu)? Once none has been for two ticks, the run's log is read.
+function Watch-Game {
+    $r = $script:Running
+    if (-not $r) { return }
+    $mine = @(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $script:DarnerExe -and $_.StartTime -ge $r.Started.AddSeconds(-2) } catch { $false } })
+    if ($mine.Count) { $r.Gone = 0; return }
+    $r.Gone++
+    if ($r.Gone -lt 2) { return }
+    # The F1 menu asked this window for the restart: do what it asked and start again. The run goes on, so no
+    # log is read and nothing is counted (what follows is for a run that ended).
+    $word = Read-RestartWord (Get-RestartFile)
+    if ($word) {
+        $script:Running = $null
+        if ($word -eq 'clear') {
+            foreach ($x in (Get-ShaderCacheParts $cacheDir)) { Remove-Item -LiteralPath $x -Recurse -Force -ErrorAction SilentlyContinue }
+            $script:State.preloaded = $null
+        }
+        $script:ForcePreload = ($word -eq 'preload')
+        $ui.HomeStatus.Text = T "play.restart_$word"
+        $script:StatusHeld = $true
+        Start-Game -NoAsk
+        return
+    }
+    $script:Running = $null
+    $log = Get-RunLogs | Where-Object { $_.LastWriteTime -ge $r.Started } | Select-Object -First 1
+    $a = if ($log) { Get-RunAnalysis $log.FullName } else { $null }
+    $notes = @(Update-FromRun $a $r.Preload $r.Key)
+    $script:LastAnalysis = $a
+    $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+    $script:PreloadKey = $null
+    Update-All
+    $ui.HomeStatus.Text = if (-not $a) { T 'play.no_log' } elseif ($notes.Count) { (T 'play.done_adjusted') + ' ' + ($notes -join ' ') } else { T 'play.done' }
+    $script:StatusHeld = $true
+    try { [void]$win.Activate() } catch { }
+}
+
+function Select-File([string]$filter, [string]$start) {
+    $d = New-Object Microsoft.Win32.OpenFileDialog
+    $d.Filter = $filter
+    if ($start -and (Test-Path -LiteralPath $start)) { $d.InitialDirectory = $start }
+    if ($d.ShowDialog($win)) { return $d.FileName }
+    $null
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Events
+# ---------------------------------------------------------------------------------------------------------------
+foreach ($k in $script:NavFor.Keys) { $ui[$script:NavFor[$k]].Add_Checked({ param($s, $e) Show-Page ($script:NavFor.Keys | Where-Object { $script:NavFor[$_] -eq $s.Name } | Select-Object -First 1) }) }
+foreach ($k in $script:TabFor.Keys) { $ui[$script:TabFor[$k]].Add_Checked({ param($s, $e) Show-Page ($script:TabFor.Keys | Where-Object { $script:TabFor[$_] -eq $s.Name } | Select-Object -First 1) }) }
+foreach ($n in 'DragTop', 'DragSide') { $ui[$n].Add_MouseLeftButtonDown({ try { $win.DragMove() } catch { } }) }
+$ui.TopFolder.Add_Click({ Open-Path $vhome })
+$ui.TopBell.Add_Click({ Show-Page 'auto' })
+$ui.TopMin.Add_Click({ $win.WindowState = 'Minimized' })
+$ui.TopClose.Add_Click({ $win.Close() })
+$ui.GameTile.Add_MouseLeftButtonUp({ Show-Page 'system' })
+$ui.CardRun.Add_MouseLeftButtonUp({ Show-Page 'stats' })
+$ui.CardFg.Add_MouseLeftButtonUp({ Show-Page 'auto' })
+$ui.PlayButton.Add_Click({ Invoke-Safe { Start-Game } })
+$ui.PlayGear.Add_Click({ Show-Page 'settings' })
+$ui.AutoApply.Add_Click({ Invoke-Safe { Invoke-AutoConfig } })
+$ui.AutoBannerButton.Add_Click({ Invoke-Safe { Invoke-AutoConfig } })
+$ui.AutoOnLaunch.Add_Click({ $script:State.autoOnLaunch = [bool]$ui.AutoOnLaunch.IsChecked; Save-State })
+$ui.AutoReset.Add_Click({ Invoke-Safe { $script:State.adjust = @{}; Save-State; Update-Plan; Update-Auto } })
+$ui.AutoDetails.Add_Click({ $ui.RigDetails.Visibility = if ($ui.RigDetails.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' } })
+$ui.PreloadCheck.Add_Click({ Invoke-Safe { $script:State.preloadAuto = [bool]$ui.PreloadCheck.IsChecked; Save-State; Update-Plan } })
+$ui.CloseAppsCheck.Add_Click({ $script:State.closeApps = [bool]$ui.CloseAppsCheck.IsChecked; Save-State })
+$ui.ExtraBox.Add_LostFocus({ Invoke-Safe { if ($script:State.extra -ne $ui.ExtraBox.Text) { $script:State.extra = $ui.ExtraBox.Text; $script:State.config = $null; Save-State; Update-Plan } } })
+$ui.CsvCheck.Add_Click({ $script:State.csv = [bool]$ui.CsvCheck.IsChecked; Save-State })
+$ui.ConfigName.Add_TextChanged({ $ui.ConfigDelete.IsEnabled = $script:State.configs.ContainsKey(([string]$ui.ConfigName.Text).Trim()) })
+$ui.ConfigSave.Add_Click({
+    Invoke-Safe {
+        # The extra switches as typed, even before the box lost focus.
+        if ($script:State.extra -ne $ui.ExtraBox.Text) { $script:State.extra = $ui.ExtraBox.Text; Update-Plan }
+        $name = ([string]$ui.ConfigName.Text).Trim()
+        if (-not $name) { Show-Message (T 'set.config_noname') 'Warning'; return }
+        if ($script:State.configs.ContainsKey($name) -and [Windows.MessageBox]::Show($win, (T 'set.config_replace' $name), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return }
+        Set-Manual
+        [void](Save-NamedConfig $name $script:Plan.Profile $script:Plan.Packs ([string]$script:State.extra))
+        Save-State; Update-Plan
+        $ui.HomeStatus.Text = T 'set.config_saved' $name
+        $script:StatusHeld = $true
+    }
+})
+$ui.ConfigDelete.Add_Click({
+    Invoke-Safe {
+        $name = ([string]$ui.ConfigName.Text).Trim()
+        if ($script:State.configs.ContainsKey($name) -and [Windows.MessageBox]::Show($win, (T 'set.config_delete_confirm' $name), 'Darner', 'YesNo', 'Question') -eq 'Yes') {
+            [void](Remove-NamedConfig $name)
+            $ui.ConfigName.Text = ''
+            Save-State; Update-Plan
+        }
+    }
+})
+$ui.BrowseSaves.Add_Click({
+    Invoke-Safe {
+        $d = New-Object Windows.Forms.FolderBrowserDialog
+        $d.Description = T 'sys.saves_pick'
+        $now = (Get-DataDir).Path
+        if ($now -and (Test-Path -LiteralPath $now)) { $d.SelectedPath = $now }
+        if ($d.ShowDialog() -eq 'OK' -and $d.SelectedPath) { $script:State.dataDir = $d.SelectedPath; Save-State; Update-All }
+    }
+})
+$ui.DefaultSaves.Add_Click({ Invoke-Safe { $script:State.dataDir = $null; Save-State; Update-All } })
+$ui.CopyCommand.Add_Click({ try { [Windows.Clipboard]::SetText($ui.CommandBox.Text) } catch { } })
+$ui.RunList.Add_SelectionChanged({
+    Invoke-Safe {
+        $it = $ui.RunList.SelectedItem
+        if ($it) {
+            $ui.Analysis.Text = T 'busy.read_log'
+            Update-Screen
+            $ui.Analysis.Text = Format-Analysis (Get-RunAnalysis $it.Tag)
+        }
+    }
+})
+$ui.OpenLogs.Add_Click({ Open-Path $logsDir })
+$ui.OpenGame.Add_Click({ if ($script:GameExe) { Open-Path (Split-Path $script:GameExe -Parent) } })
+$ui.RefreshRuns.Add_Click({ Invoke-Safe { Update-Stats } })
+$ui.BrowseGame.Add_Click({
+    Invoke-Safe {
+        $f = Select-File 'game_scarlett_master.exe|game_scarlett_master.exe|*.exe|*.exe' $(if ($script:GameExe) { Split-Path $script:GameExe -Parent })
+        if ($f) {
+            $script:GameExe = Resolve-GameExe $f
+            $script:State.exe = $script:GameExe
+            if (-not $script:DarnerExe) { $script:DarnerExe = Find-Darner $script:GameExe }
+            Save-State; Update-Pc; Update-All
+        }
+    }
+})
+$ui.BrowseDarner.Add_Click({
+    Invoke-Safe {
+        $f = Select-File 'darner.exe|darner.exe|*.exe|*.exe' $(if ($script:DarnerExe) { Split-Path $script:DarnerExe -Parent })
+        if ($f) {
+            $own = @(Get-SourceBuilds | Where-Object { $_.FullName -eq (Get-Item -LiteralPath $f).FullName }).Count -gt 0
+            $script:State.darnerManual = -not $own
+            $script:State.darner = if ($own) { $null } else { $f }
+            $script:DarnerExe = Find-Darner $script:GameExe
+            $script:PreloadKey = $null
+            Save-State; Update-Pc; Update-All
+        }
+    }
+})
+$ui.UseNearby.Add_Click({
+    Invoke-Safe {
+        $f = [string]$ui.NearbyRow.Tag
+        if (-not $f -or -not (Test-Path -LiteralPath $f -PathType Leaf)) { return }
+        $script:State.darnerManual = $true
+        $script:State.darner = $f
+        $script:DarnerExe = Find-Darner $script:GameExe
+        $script:PreloadKey = $null
+        Save-State; Update-Pc; Update-All
+    }
+})
+$ui.UseSourceBuild.Add_Click({
+    Invoke-Safe {
+        $script:State.darnerManual = $false
+        $script:State.darner = $null
+        $script:DarnerExe = Find-Darner $script:GameExe
+        $script:PreloadKey = $null
+        Save-State; Update-Pc; Update-All
+    }
+})
+$ui.EndLeftover.Add_Click({
+    Invoke-Safe {
+        $stale = @(Get-DarnerProcesses | Where-Object LeftBehind)
+        if ($stale.Count -and [Windows.MessageBox]::Show($win, (T 'sys.end_confirm' $stale.Count), 'Darner', 'YesNo', 'Question') -eq 'Yes') {
+            foreach ($v in $stale) { & taskkill.exe /PID $v.Id /T /F 2>&1 | Out-Null }
+            Start-Sleep -Seconds 2
+            Update-Pc; Update-All
+        }
+    }
+})
+$ui.RefreshPc.Add_Click({ Invoke-Safe { Update-Pc; Update-All } })
+$ui.OpenHome.Add_Click({ Open-Path $vhome })
+$ui.OpenSettingsFile.Add_Click({ if (Test-Path -LiteralPath $settingsFile) { Start-Process notepad.exe -ArgumentList "`"$settingsFile`"" } })
+$ui.ClearShaders.Add_Click({
+    Invoke-Safe {
+        $cache = $cacheDir
+        $parts = @(Get-ShaderCacheParts $cache)
+        if ($parts.Count -and [Windows.MessageBox]::Show($win, (T 'sys.clear_confirm' $cache), 'Darner', 'YesNo', 'Warning') -eq 'Yes') {
+            Set-Busy (T 'busy.clear')
+            try { foreach ($x in $parts) { Remove-Item -LiteralPath $x -Recurse -Force -ErrorAction SilentlyContinue } } finally { Set-Busy '' }
+            $script:State.preloaded = $null; Save-State; Update-Plan
+            Show-Message (T 'sys.cleared')
+        }
+    }
+})
+
+$ui.DriverLink.Add_Click({ if ($ui.DriverLink.Tag) { Start-Process ([string]$ui.DriverLink.Tag) } })
+# darner.exe comes from this repository's own build (the update installs GitHub's darner.exe of the channel; README:
+# only these sources, clones with an installer are lures). Without update.ps1: that release's page.
+$ui.GetDarner.Add_Click({ Invoke-Safe {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'update.ps1') -PathType Leaf) { Start-Update }
+    else { Start-Process "https://github.com/freezouille/Darner-fix/releases/tag/latest-$(Get-Channel)" } } })
+$ui.InstallMissing.Add_Click({ Invoke-Safe { [void](Start-Install @(Get-MissingComponents $script:Pc -all | ForEach-Object Id) -Confirm) } })
+$ui.AutoUpdate.Add_Click({ $script:State.autoUpdate = [bool]$ui.AutoUpdate.IsChecked; Save-State })
+$ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update } })
+$ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
+
+$installTimer = New-Object Windows.Threading.DispatcherTimer
+$installTimer.Interval = [TimeSpan]::FromMilliseconds(700)
+$installTimer.Add_Tick({ try { Watch-Install } catch { $installTimer.Stop(); $script:Install = $null; Show-Message (T 'common.error' $_.Exception.Message) 'Warning' } })
+
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromSeconds(2)
+$timer.Add_Tick({
+    try {
+        Watch-Game
+        Watch-UpdateCheck
+        $j = $script:SizeJob
+        if ($j -and $j.Handle.IsCompleted) {
+            $script:SizeJob = $null
+            $sum = @($j.Ps.EndInvoke($j.Handle)) | Select-Object -Last 1
+            $j.Ps.Dispose()
+            if ($sum) { $script:GameSizeGB = [double]$sum / 1GB; Update-Home }
+        }
+    } catch { }
+})
+
+# ---------------------------------------------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------------------------------------------
+$ico = Join-Path $repo 'apps\darner\darner.ico'
+if (Test-Path -LiteralPath $ico) { try { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $ico)) } catch { } }
+$logoPath = Join-Path $repo 'docs\darner-logo.png'
+if (Test-Path -LiteralPath $logoPath) { $ui.Logo.Source = New-Object Windows.Media.Imaging.BitmapImage (New-Object Uri $logoPath) }
+else { $ui.Logo.Visibility = 'Collapsed'; $ui.LogoText.Visibility = 'Visible' }
+# Smaller screens: the whole window scaled down to fit (the Viewbox keeps the layout).
+$wa = [Windows.SystemParameters]::WorkArea
+$fit = [math]::Min(1.0, [math]::Min(($wa.Width - 40) / 1180, ($wa.Height - 40) / 720))
+$win.Width = 1180 * $fit; $win.Height = 720 * $fit
+Draw-Hero $ui.Hero
+Set-StaticTexts $win
+
+$script:Started = $false
+$win.Add_ContentRendered({
+    if ($script:Started) { return }
+    $script:Started = $true
+    # The console the .cmd started this from: hidden only once the window is drawn (the game opens a console of its
+    # own). Hidden earlier, a window that failed to open left its error and the .cmd's pause in a hidden console.
+    if ($env:LAUNCHER_HIDE_CONSOLE -eq '1') {
+        try {
+            Add-Type -Namespace LauncherNative -Name Console -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
+            [void][LauncherNative.Console]::ShowWindow([LauncherNative.Console]::GetConsoleWindow(), 0)
+        } catch { }
+    }
+    try {
+        Update-Pc
+        $script:Version = Read-Version
+        $runs = Get-RunLogs
+        if ($runs.Count) { $script:LastAnalysis = Get-RunAnalysis $runs[0].FullName }
+        Update-All
+        Show-Page 'home'
+        $timer.Start()
+        if ($Snapshot) { Save-Snapshots $Snapshot; $win.Close(); return }
+        $note = Get-UpdateNote
+        if ($script:ConfigNote) { $note = (@($script:ConfigNote, $note) | Where-Object { $_ }) -join ' ' }
+        if ($note) { $ui.HomeStatus.Text = $note; $script:StatusHeld = $true }
+        Start-UpdateCheck
+    } catch {
+        Set-Busy ''
+        if ($Snapshot) {
+            # No message box here: -Snapshot runs unattended, and a dialog would keep it open.
+            [Console]::Error.WriteLine((T 'common.error' $_.Exception.Message))
+            $script:ExitCode = 1
+            $win.Close()
+        } else { Show-Message (T 'common.error' $_.Exception.Message) 'Warning' }
+    }
+})
+
+# -Snapshot: each page as a PNG (for docs and checks; never inside this repository: game-free, but text-only tree).
+function Save-Snapshots([string]$dir) {
+    $full = [IO.Path]::GetFullPath($dir)
+    if ($full -eq $repo -or $full.StartsWith($repo.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "snapshots go outside the repository: $full" }
+    New-Item -ItemType Directory -Force $full | Out-Null
+    foreach ($page in @($script:Pages.Keys)) {
+        Show-Page $page
+        Update-Screen
+        if ($page -eq 'stats') { Start-Sleep -Milliseconds 200; Update-Screen }
+        $root = $ui.Root
+        $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap 1180, 720, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+        $bmp.Render($root)
+        $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+        $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+        $fs = [IO.File]::Create((Join-Path $full "launcher-$($script:LangTag)-$page.png"))
+        try { $enc.Save($fs) } finally { $fs.Dispose() }
+    }
+    Show-Page 'home'
+}
+
+[void]$win.ShowDialog()
+$timer.Stop()
+if ($script:ExitCode) { exit $script:ExitCode }

@@ -161,6 +161,19 @@ build: the newest of `target\release` and `target\fast`, with `cargo build --rel
 them. JEU then says which commit it is; SYSTEM shows the version, "Update at each start" (on by default) and
 "Update now". Offline, nothing is said and the next start asks again.
 
+A folder without a build of its own (a player without Rust) gets darner.exe the same way: at each push that
+changes what darner.exe is built from, GitHub Actions builds it (`.github\workflows\darner-exe.yml`) and
+publishes it as the release `latest-main` or `latest-beta` (assets `darner.exe` and `build.json`: the commit
+and the exe's SHA-256). The update downloads it when it is not the darner.exe already beside the launcher,
+checks the SHA-256, keeps a darner.exe that was there before in `update-backup`, and puts it at
+`<folder>\darner.exe`, the one the launcher takes when there is no build. While the game runs, the exe is
+replaced at the next update. The "Get it" button of SYSTEM starts that update.
+
+**Beta version** (SYSTEM): the box switches the channel to the branch `beta` (the rebar host and the newest
+fixes, less tested; it can crash after 15 to 20 minutes) and updates the folder to it; unticked, back to `main`.
+Before the first switch the saves (the folder the start uses) are copied to `%LOCALAPPDATA%\darner\save-backup\`.
+On beta the "Beta fixes" pack (`DARNER_HW_RT_INPLACE_BARRIERS=full`, `DARNER_REBAR_POOLS=0`) is ticked by default.
+
 - Only files of the repository are written or removed (removed: those the previous update wrote that the
   new commit no longer has). `target\`, `darner.toml`, your own files are never touched.
 - A file changed on this PC since the last update (before the first one: any file that differs from the

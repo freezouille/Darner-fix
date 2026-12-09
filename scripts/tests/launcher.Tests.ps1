@@ -13,7 +13,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-Plan',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
-    'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows'
+    'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -196,6 +196,33 @@ Describe 'what adapts to the PC, the build and the player' {
         [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_POOL_SMALL."))
         (Get-Item -LiteralPath $exe).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(1)
         (Get-Packs $pc @{ fg = 0; rt = 'software' } | Where-Object Id -eq 'rtsafe').Usable | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'shows the beta fixes on the beta channel only, ticked there, greyed where the build lacks them' {
+        $exe = Join-Path $tmp 'beta.exe'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_HW_RT_INPLACE_BARRIERS.DARNER_REBAR_POOLS.DARNER_POOL_SMALL."))
+        $script:DarnerExe = $exe; $script:KnownCache = $null
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc.Gpu.BudgetMB = 15280
+        $script:State = @{ auto = $true; installSkip = @{}; packs = @{}; adjust = @{} }
+        Get-Channel | Should Be 'main'
+        @(Get-Packs $pc @{ fg = 2; rt = 'hardware' } | Where-Object Id -eq 'beta').Count | Should Be 0
+        $script:State.channel = 'feat/x'
+        Get-Channel | Should Be 'main'
+        $script:State.channel = 'beta'
+        $b = Get-Packs $pc @{ fg = 2; rt = 'hardware' } | Where-Object Id -eq 'beta'
+        $b.On | Should Be $true
+        $b.Set['DARNER_HW_RT_INPLACE_BARRIERS'] | Should Be 'full'
+        $b.Set['DARNER_REBAR_POOLS'] | Should Be '0'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes("MZ.DARNER_POOL_SMALL."))
+        (Get-Item -LiteralPath $exe).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(1)
+        $b = Get-Packs $pc @{ fg = 2; rt = 'hardware' } | Where-Object Id -eq 'beta'
+        $b.Usable | Should Be $false
+        $b.On | Should Be $false
         $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null
         $script:State = @{ auto = $true; installSkip = @{} }
     }

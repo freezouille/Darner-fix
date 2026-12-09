@@ -5,6 +5,14 @@
 #
 #   .\scripts\update.ps1           update now
 #   .\scripts\update.ps1 -Check    only say whether there is something new (exit 0: up to date, 2: new, 1: error)
+#   .\scripts\update.ps1 -Branch beta   the beta channel (newer fixes, less tested); -Branch main goes back
+#
+# Without -Branch, the channel of the last update is kept (main before the first one). Only main and beta exist.
+#
+# A folder without a build of its own gets darner.exe from GitHub too: the exe GitHub's Actions built from the
+# branch (.github\workflows\darner-exe.yml, release latest-<branch>), checked against the SHA-256 that release
+# names and put beside the launcher (the darner.exe the launcher takes when there is no build). A darner.exe that
+# was there before is kept in update-backup first; one in use (the game running) is replaced at the next update.
 #
 # Only from that repository, over HTTPS: the zip of the exact commit GitHub's API names. Files that are not in the
 # repository (target\, darner.toml, your own) are never touched. A file changed here since the last update (before
@@ -15,12 +23,23 @@
 param(
     [string]$To = '',
     [switch]$Check,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [string]$Branch = ''
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Repo = 'freezouille/Darner-fix'
-$Branch = 'main'
+
+# The channel to install: the one asked for (main or beta only), else the last update's, else main.
+function Resolve-Branch([string]$asked, $old) {
+    $channels = @('main', 'beta')
+    if ($asked) {
+        if ($channels -notcontains $asked) { throw "unknown branch '$asked' (main or beta)" }
+        return $asked
+    }
+    if ($old -and $channels -contains [string]$old.branch) { return [string]$old.branch }
+    'main'
+}
 # What darner.exe is built from: a change there needs a rebuild (locales\launcher\ is the launcher's only).
 $BuildInputs = '^(apps|crates|\.cargo)\\|^locales\\[^\\]+\.json$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'
 
@@ -32,7 +51,8 @@ function Read-Manifest([string]$path) {
     try { $o = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
     $files = @{}
     if ($o.files) { foreach ($p in $o.files.PSObject.Properties) { $files[$p.Name] = [string]$p.Value } }
-    @{ sha = [string]$o.sha; built = [bool]$o.built; files = $files }
+    $exe = if ($o.exe -and [string]$o.exe.sha256) { @{ sha = [string]$o.exe.sha; sha256 = [string]$o.exe.sha256 } } else { $null }
+    @{ sha = [string]$o.sha; branch = [string]$o.branch; built = [bool]$o.built; files = $files; exe = $exe }
 }
 
 # Copies the tree $from over $to. $old: the files of the last update (path -> SHA-256), $null before the first.
@@ -102,6 +122,33 @@ function Get-Latest([string]$tmp) {
     @{ sha = [string]$c.sha; date = [string]$c.commit.committer.date; message = ([string]$c.commit.message -split "`r?`n")[0] }
 }
 
+# The darner.exe GitHub built for the branch (.github\workflows\darner-exe.yml): the release latest-<branch> and
+# its assets darner.exe and build.json (the commit it was built from, the exe's SHA-256). $null while there is none
+# (no build yet, offline, or anything that does not look right).
+function Get-ReleaseBuild([string]$tmp) {
+    $f = Join-Path $tmp 'release.json'
+    # No release yet is a 404: not an error worth a line.
+    & curl.exe --location --fail --silent -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $f "https://api.github.com/repos/$Repo/releases/tags/latest-$Branch" 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $rel = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
+    $exe = @($rel.assets | Where-Object { $_.name -eq 'darner.exe' }) | Select-Object -First 1
+    $info = @($rel.assets | Where-Object { $_.name -eq 'build.json' }) | Select-Object -First 1
+    if (-not $exe -or -not $info) { return $null }
+    $from = "https://github.com/$Repo/releases/download/"
+    if (-not ([string]$exe.browser_download_url).StartsWith($from) -or -not ([string]$info.browser_download_url).StartsWith($from)) { return $null }
+    $g = Join-Path $tmp 'build.json'
+    try { Save-Url ([string]$info.browser_download_url) $g -Quiet } catch { return $null }
+    $b = Get-Content -LiteralPath $g -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$b.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$b.sha -notmatch '^[0-9a-f]{40}$') { return $null }
+    @{ sha = [string]$b.sha; sha256 = ([string]$b.sha256).ToUpperInvariant(); url = [string]$exe.browser_download_url }
+}
+
+# Whether the folder's darner.exe should be the release's: only in a folder without a build of its own (no
+# target\release or target\fast), and when the release's exe is not the one already there.
+function Test-ExeOwed($rb, [string]$prof, [string]$have) {
+    [bool]($rb -and -not $prof -and $rb.sha256 -ne $have)
+}
+
 function Invoke-Update {
     if (-not $To) { $To = Split-Path $PSScriptRoot -Parent }
     $To = (Resolve-Path -LiteralPath $To).Path
@@ -113,14 +160,20 @@ function Invoke-Update {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('darner-update-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
-        $latest = Get-Latest $tmp
         $old = Read-Manifest $manifest
+        $script:Branch = Resolve-Branch $Branch $old
+        $latest = Get-Latest $tmp
         $prof = Get-BuildProfile $To
         $short = $latest.sha.Substring(0, 7)
         $newFiles = -not $old -or $old.sha -ne $latest.sha
         $owed = [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
-        if (-not $newFiles -and -not $owed) { Write-Host "Up to date: $short ($($latest.message))"; return 0 }
-        if ($Check) { Write-Host "New: $short ($($latest.message))"; return 2 }
+        # Without a build here, darner.exe comes from GitHub's own build of the branch, beside the launcher.
+        $exePath = Join-Path $To 'darner.exe'
+        $have = if (Test-Path -LiteralPath $exePath -PathType Leaf) { Get-Sha256 $exePath } else { '' }
+        $rb = if (-not $prof -and -not $NoBuild) { Get-ReleaseBuild $tmp } else { $null }
+        $exeNew = Test-ExeOwed $rb $prof $have
+        if (-not $newFiles -and -not $owed -and -not $exeNew) { Write-Host "Up to date: $short ($($latest.message))"; return 0 }
+        if ($Check) { Write-Host "New: $short ($($latest.message))$(if ($exeNew) { ', darner.exe ' + $rb.sha.Substring(0, 7) })"; return 2 }
 
         $r = @{ Files = $(if ($old) { $old.files } else { @{} }); Changed = @(); Kept = @() }
         $backup = Join-Path $vhome ('update-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -156,8 +209,26 @@ function Invoke-Update {
                 if ($code -eq 0) { $built = $true } else { $failed = "cargo build failed (exit $code); darner.exe is still the previous build" }
             }
         }
+        $exeInfo = if ($old) { $old.exe } else { $null }
+        if ($exeNew) {
+            Write-Host "Downloading darner.exe built from $($rb.sha.Substring(0, 7))"
+            $dl = Join-Path $tmp 'darner.exe'
+            Save-Url $rb.url $dl
+            if ((Get-Sha256 $dl) -ne $rb.sha256) { throw 'the downloaded darner.exe does not match its SHA-256: nothing was replaced' }
+            # A darner.exe that is not the last one this script put there (one the player unpacked here) is kept aside.
+            if ($have -and -not ($exeInfo -and $exeInfo.sha256 -eq $have)) {
+                New-Item -ItemType Directory -Force $backup | Out-Null
+                Copy-Item -LiteralPath $exePath -Destination (Join-Path $backup 'darner.exe') -Force
+                Write-Host "The previous darner.exe was kept in $backup"
+            }
+            try {
+                Copy-Item -LiteralPath $dl -Destination $exePath -Force
+                $exeInfo = @{ sha = $rb.sha; sha256 = $rb.sha256 }
+                Write-Host "darner.exe: $($rb.sha.Substring(0, 7))"
+            } catch { $failed = 'darner.exe is in use (is the game running?): it is replaced at the next update' }
+        }
         $m = [ordered]@{ repo = $Repo; branch = $Branch; sha = $latest.sha; date = $latest.date; message = $latest.message; built = $built
-            kept = $r.Kept.Count; backup = $(if ($r.Kept.Count) { $backup } else { '' }); files = $r.Files }
+            kept = $r.Kept.Count; backup = $(if ($r.Kept.Count) { $backup } else { '' }); exe = $exeInfo; files = $r.Files }
         $m | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifest -Encoding UTF8
         if ($failed) { throw $failed }
         Write-Host "Done: $short ($($latest.message))"

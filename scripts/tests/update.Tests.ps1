@@ -9,7 +9,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script = Join-Path (Split-Path -Parent $here) 'update.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree') -or
+foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-ExeOwed') -or
             ($n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$BuildInputs') }, $false)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
@@ -70,5 +70,33 @@ Describe 'a commit over a Darner folder' {
     It 'rebuilds darner.exe only for what it is built from' {
         @('crates\a\src\lib.rs', 'apps\darner\build.rs', 'Cargo.lock', 'locales\fr.json', 'rust-toolchain.toml') | Where-Object { $_ -notmatch $BuildInputs } | Should BeNullOrEmpty
         @('scripts\launcher.ps1', 'locales\launcher\fr.json', 'docs\launcher.md', 'README.md') | Where-Object { $_ -match $BuildInputs } | Should BeNullOrEmpty
+    }
+}
+
+Describe 'the channel (main or beta)' {
+    It 'takes the one asked for, main or beta only' {
+        Resolve-Branch 'beta' $null | Should Be 'beta'
+        Resolve-Branch 'main' @{ branch = 'beta' } | Should Be 'main'
+        { Resolve-Branch 'feat/anything' $null } | Should Throw
+    }
+    It 'keeps the last update''s channel, main before the first one or for an unknown one' {
+        Resolve-Branch '' @{ branch = 'beta' } | Should Be 'beta'
+        Resolve-Branch '' $null | Should Be 'main'
+        Resolve-Branch '' @{ branch = '' } | Should Be 'main'
+        Resolve-Branch '' @{ branch = 'feat/x' } | Should Be 'main'
+    }
+}
+
+Describe 'darner.exe from GitHub''s build' {
+    $rb = @{ sha = ('a' * 40); sha256 = ('B' * 64); url = 'https://github.com/freezouille/Darner-fix/releases/download/latest-main/darner.exe' }
+    It 'is taken in a folder without a build of its own, when it is not the one already there' {
+        Test-ExeOwed $rb '' '' | Should Be $true
+        Test-ExeOwed $rb '' ('C' * 64) | Should Be $true
+        Test-ExeOwed $rb '' ('B' * 64) | Should Be $false
+    }
+    It 'never replaces a build of this source, and nothing happens without a release' {
+        Test-ExeOwed $rb 'release' '' | Should Be $false
+        Test-ExeOwed $rb 'fast' ('C' * 64) | Should Be $false
+        Test-ExeOwed $null '' '' | Should Be $false
     }
 }

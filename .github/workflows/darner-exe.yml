@@ -1,0 +1,68 @@
+# darner.exe for players: built by GitHub at each push to main or beta that changes what it is built from, and
+# published as the release latest-<branch> (assets darner.exe and build.json: the commit and the exe's SHA-256).
+# scripts\update.ps1, which the launcher runs at each start, installs it in folders without a build of their own,
+# so nobody has to come here for a new darner.exe. beta is the "Beta version" box of the launcher (SYSTEME).
+name: darner.exe
+
+on:
+  push:
+    branches: [main, beta]
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'locales/*.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/darner-exe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: darner-exe-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref_name == 'main' || github.ref_name == 'beta'
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (the version rust-toolchain.toml pins)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build darner.exe
+        run: cargo build --release --locked -p darner
+
+      - name: Publish latest-${{ github.ref_name }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          $exe = 'target/release/darner.exe'
+          $tag = "latest-$env:BRANCH"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [ordered]@{ sha = $env:SHA; branch = $env:BRANCH; sha256 = $hash; built = (Get-Date).ToUniversalTime().ToString('o') } |
+            ConvertTo-Json | Set-Content build.json -Encoding ascii
+          $msg = git log -1 --format=%s
+          $notes = "darner.exe built by GitHub Actions from branch $env:BRANCH, commit $env:SHA ($msg).`n`nSHA-256: $hash`n`n" +
+            "No need to download it by hand: Darner-Launcher.cmd installs it at its next start (SYSTEME, updates)."
+          if ($env:BRANCH -eq 'beta') { $notes += "`n`nBeta: the newest fixes, less tested. It can crash after 15 to 20 minutes." }
+          gh release delete $tag --yes --cleanup-tag 2>$null
+          $flags = if ($env:BRANCH -eq 'beta') { @('--prerelease') } else { @('--latest') }
+          gh release create $tag $exe build.json --target $env:SHA --title "darner.exe $env:BRANCH ($($env:SHA.Substring(0, 7)))" --notes $notes @flags

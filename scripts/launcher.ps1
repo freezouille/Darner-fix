@@ -136,11 +136,15 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true; channel = 'main' }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
 }
+
+# The update channel: main (stable), or beta (SYSTEME, "Beta version": the newest fixes, less tested; github.com
+# branch beta). Anything else in launcher.json counts as main.
+function Get-Channel { if ([string]$script:State.channel -eq 'beta') { 'beta' } else { 'main' } }
 
 # The Darner folder is made on the first write, not before: while %LOCALAPPDATA%\darner does not exist, darner.exe
 # moves a %LOCALAPPDATA%\victory from before the rename there (darner-core renamed.rs move_home: renamed, the old
@@ -1044,6 +1048,15 @@ function Get-Packs($pc, $profile) {
     if ($pc.HwRt -and $profile.rt -ne 'off') {
         $packs.Add([pscustomobject]@{ Id = 'rtsafe'; Title = T 'pack.rtsafe.title'; Sub = T 'pack.rtsafe.sub'; Why = T 'pack.rtsafe.why'; Recommended = $false
             Set = [ordered]@{ DARNER_HW_RT_REFIT_BUILT = '1' } })
+    }
+
+    # Beta channel only (branch beta, the rebar host): the fixes played on a 4080 on 2026-12-09. Full barriers around
+    # the in-place ray tracing updates (87 min without a loss, cost within noise; not a cure: 1 loss in about 100 min)
+    # and rebar's buffer pools off (water that went missing came back). Ticked by default on beta, greyed on a
+    # darner.exe that does not have them.
+    if ((Get-Channel) -eq 'beta') {
+        $packs.Add([pscustomobject]@{ Id = 'beta'; Title = T 'pack.beta.title'; Sub = T 'pack.beta.sub'; Why = T 'pack.beta.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_HW_RT_INPLACE_BARRIERS = 'full'; DARNER_REBAR_POOLS = '0' } })
     }
 
     # The console's own mip levels for the compute programs (sky, reflections, occlusion; foxhound #591): closer to the
@@ -2040,6 +2053,8 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         <CheckBox x:Name="AutoUpdate" Style="{StaticResource Check}" Uid="sys.auto_update" VerticalAlignment="Center"/>
                         <Button x:Name="UpdateNow" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.update_now" Margin="8,0,0,0"/>
                       </Grid>
+                      <CheckBox x:Name="BetaChannel" Style="{StaticResource Check}" Uid="sys.beta" Margin="0,8,0,0"/>
+                      <TextBlock Uid="sys.beta_note" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
                       <TextBlock Uid="sys.language" FontSize="12" Margin="0,8,0,6"/>
                       <WrapPanel x:Name="LanguageRow"/>
                     </StackPanel>
@@ -2212,7 +2227,7 @@ function Start-NextInstall {
         if ($c.Declined) { Remove-Item -LiteralPath $c.Declined -Force -ErrorAction SilentlyContinue }
         $fetcher = Join-Path $PSScriptRoot $c.Script
         $how = if (Test-Path -LiteralPath $fetcher -PathType Leaf) {
-            @{ File = $psExe; Args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fetcher`"", '-To', "`"$($c.To)`"") }
+            @{ File = $psExe; Args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fetcher`"", '-To', "`"$($c.To)`"") + @($c.Extra | Where-Object { $_ }) }
         } elseif ($script:DarnerExe -and $c.Verb) { @{ File = $script:DarnerExe; Args = @($c.Verb) } } else { $null }
         if (-not $how) { $script:InstallFailed[$id] = T 'sys.no_darner'; continue }
         $proc = Start-Process -FilePath $how.File -ArgumentList $how.Args -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -2308,7 +2323,7 @@ function Watch-Install {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-# Updates from GitHub (scripts\update.ps1: github.com/freezouille/Darner-fix, main)
+# Updates from GitHub (scripts\update.ps1: github.com/freezouille/Darner-fix, branch main, or beta when chosen)
 # ---------------------------------------------------------------------------------------------------------------
 # At each start, unless turned off in SYSTEME: a hidden `update.ps1 -Check` (one question to GitHub's API). When
 # there is something new, the update runs like an install (one at a time, its progress in SYSTEME, PLAY waits for
@@ -2321,13 +2336,38 @@ $launcherPath = $PSCommandPath
 function Read-Version { $v = Read-JsonFile $updateFile; if ($v -and $v.sha) { $v } else { $null } }
 
 function Get-UpdateJob {
-    [pscustomobject]@{ Id = 'update'; Name = (T 'update.name'); Script = 'update.ps1'; Verb = $null; To = $repo; Declined = $null }
+    [pscustomobject]@{ Id = 'update'; Name = (T 'update.name'); Script = 'update.ps1'; Verb = $null; To = $repo; Declined = $null
+        Extra = @('-Branch', (Get-Channel)) }
+}
+
+# Before the first move to beta, a copy of the saves (the folder Get-DataDir names) in save-backup\<time>\, so a
+# beta build that goes wrong cannot cost them. Nothing when there are none or they are over 2 GB (said in the log).
+function Backup-Saves {
+    $d = (Get-DataDir).Path
+    if (-not (Test-HasSaves $d)) { return '' }
+    $size = (Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    if ($size -gt 2GB) { Write-Host "saves not copied: $([int]($size / 1MB)) MB in $d"; return '' }
+    $to = Join-Path $vhome ('save-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Force $to | Out-Null
+    Copy-Item -LiteralPath $d -Destination $to -Recurse -Force
+    $to
+}
+
+# The Beta box: the channel changes, then the folder is brought to that branch (not while the game runs: at the
+# next start then).
+function Set-Channel([bool]$beta) {
+    $new = if ($beta) { 'beta' } else { 'main' }
+    if ($new -eq (Get-Channel)) { return }
+    if ($beta -and -not $script:State.savesBackedUp) { if (Backup-Saves) { $script:State.savesBackedUp = $true } }
+    $script:State.channel = $new
+    Save-State
+    if (-not $script:Running) { Start-Update } else { Update-All }
 }
 
 function Start-UpdateCheck {
     $f = Join-Path $PSScriptRoot 'update.ps1'
     if (-not $script:State.autoUpdate -or -not (Test-Path -LiteralPath $f -PathType Leaf)) { return }
-    $script:UpdateCheck = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$f`"", '-Check') -WindowStyle Hidden -PassThru
+    $script:UpdateCheck = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$f`"", '-Check', '-Branch', (Get-Channel)) -WindowStyle Hidden -PassThru
     $null = $script:UpdateCheck.Handle
 }
 
@@ -2808,7 +2848,9 @@ function Update-System {
     $ui.EndLeftover.IsEnabled = @($left | Where-Object LeftBehind).Count -gt 0
     $v = $script:Version
     $ui.VersionText.Text = if ($v) { T 'sys.version' $v.sha.Substring(0, 7) $(try { ([datetime]$v.date).ToString('d', $script:Culture) } catch { $v.date }) $v.message } else { T 'sys.version_unknown' }
+    if ($v -and $v.branch -eq 'beta') { $ui.VersionText.Text += ' ' + (T 'sys.channel_beta') }
     $ui.AutoUpdate.IsChecked = [bool]$script:State.autoUpdate
+    $ui.BetaChannel.IsChecked = (Get-Channel) -eq 'beta'
     $ui.UpdateNow.IsEnabled = -not (($script:Install -and $script:Install.Id -eq 'update') -or $script:InstallQueue.Contains('update'))
     $ui.LanguageRow.Children.Clear()
     $langs = @(, @('auto', (T 'sys.lang_auto'))) + @($script:Catalogs | ForEach-Object { , @([string]$_.tag, [string]$_.name) })
@@ -3138,11 +3180,15 @@ $ui.ClearShaders.Add_Click({
 })
 
 $ui.DriverLink.Add_Click({ if ($ui.DriverLink.Tag) { Start-Process ([string]$ui.DriverLink.Tag) } })
-# darner.exe comes from the project's own releases (README: only these sources; clones with an installer are lures).
-$ui.GetDarner.Add_Click({ Start-Process 'https://git.gtahub.st/TrustNo1/Darner/releases/latest' })
+# darner.exe comes from this repository's own build (the update installs GitHub's darner.exe of the channel; README:
+# only these sources, clones with an installer are lures). Without update.ps1: that release's page.
+$ui.GetDarner.Add_Click({ Invoke-Safe {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'update.ps1') -PathType Leaf) { Start-Update }
+    else { Start-Process "https://github.com/freezouille/Darner-fix/releases/tag/latest-$(Get-Channel)" } } })
 $ui.InstallMissing.Add_Click({ Invoke-Safe { [void](Start-Install @(Get-MissingComponents $script:Pc -all | ForEach-Object Id) -Confirm) } })
 $ui.AutoUpdate.Add_Click({ $script:State.autoUpdate = [bool]$ui.AutoUpdate.IsChecked; Save-State })
 $ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update } })
+$ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
 
 $installTimer = New-Object Windows.Threading.DispatcherTimer
 $installTimer.Interval = [TimeSpan]::FromMilliseconds(700)

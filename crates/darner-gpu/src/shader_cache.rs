@@ -1492,6 +1492,8 @@ mod tests {
             "DARNER_HWRT_SHADER",
         ];
         let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
+            // (the own-lane test's, from upstream 75577da4: where the title's programs are)
+            "DARNER_PORTED_RT_SHADERS",
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
         let unkeyed: Vec<&str> = read
             .iter()

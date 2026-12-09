@@ -836,3 +836,17 @@ fn a_hit_vertex_is_read_from_the_pool_where_there_is_a_copy() {
         );
     }
 }
+
+/// The folders holding the title's programs for the ignored tests that read them
+/// (`DARNER_PORTED_RT_SHADERS`, a path list; else `DARNER_EXACT64_SHADERS` or the bench's).
+/// From upstream 75577da4, whose own-lane test reads them.
+fn ported_rt_dirs() -> Vec<std::path::PathBuf> {
+    if let Some(list) = std::env::var_os("DARNER_PORTED_RT_SHADERS") {
+        return std::env::split_paths(&list).collect();
+    }
+    vec![
+        std::env::var_os("DARNER_EXACT64_SHADERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders"))),
+    ]
+}

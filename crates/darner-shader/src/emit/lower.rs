@@ -725,6 +725,8 @@ struct Lower<'a> {
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// The console instruction being lowered: its block and index there (`DARNER_HW_RT_OWN_LANE`).
+    cur_site: (usize, usize),
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -2273,6 +2275,7 @@ impl<'a> Lower<'a> {
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
+            cur_site: (0, 0),
             counters: HashMap::new(),
             latch_next: HashMap::new(),
             trips: HashMap::new(),
@@ -7513,6 +7516,7 @@ impl<'a> Lower<'a> {
                 if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
                     self.vals.insert(w, Val::I32(k));
                 }
+        self.cur_site = (b, i);
             }
             return Ok(());
         }

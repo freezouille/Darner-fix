@@ -14066,17 +14066,18 @@ impl<'a> Lower<'a> {
                 }
             }
             // `DARNER_POINT_ROUND=1` (larp #4426, open on 2026-12-09): a point sampler of the
-            // console with its truncation bit clear (word 0, bit 27) rounds the scaled coordinate
-            // to its sub-texel grid before it takes the texel; the host's (D3D's) truncates. A
-            // coordinate on a texel's edge but for a float error then reads the texel after the
-            // edge there and the one before it here: on NVIDIA, u = n * (1 / w) reads texel n - 1
-            // for most n when w is no power of two. The title's shadow min/max mips read their
-            // 2x2 blocks so, at the blocks' corners (`CS_MinMaxGenerateMipMaps`): the host's levels
-            // 4 to 7 took blocks one texel up and left, and the sun shadow's tile classifier,
-            // reading them, called whole 16x16 tiles of lit ground shadowed. So, at a named level,
-            // the coordinates move up by half a 1/256 step of a texel of that level (D3D's least
-            // sub-texel precision): rounding to that grid, then truncating. Texel centres, and
-            // every coordinate further than that from an edge, read what they read before.
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27)
+            // rounds the scaled coordinate to nearest-even on a 1/64 grid of a texel, then drops
+            // the fraction (Mesa 58f25098, `TRUNC_COORD`); the host's (D3D's) truncates. So a
+            // coordinate up to 1/128 of a texel below an edge reads the texel after the edge there
+            // and the one before it here, and on NVIDIA so does u = n * (1 / w), a few ULPs above
+            // it, for most n when w is no power of two. The title's shadow min/max mips read their
+            // 2x2 blocks at such corners (`CS_MinMaxGenerateMipMaps`): the host's levels 4 to 7
+            // took blocks one texel up and left, and the sun shadow's tile classifier, reading
+            // them, called whole 16x16 tiles of lit ground shadowed. So the coordinates move up by
+            // half that grid step, 1/128 of a texel of the level the host reads: rounding, then
+            // truncating. A coordinate further than that below an edge reads what it read before.
+            // (larp #4426 with its review's step and level, `DARNER_POINT_ROUND`.)
             if op == 62
                 && super::point_round()
                 && !*unorm
@@ -14088,18 +14089,31 @@ impl<'a> Lower<'a> {
                 let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                 let z = self.s.m.i32(0);
-                // The level: the named one, whole, within the view's (a sampler without a mip
-                // filter, word 2 bits 26-27, reads level 0).
-                let mip = if name == "image_sample_l" && w[2] >> 26 & 3 != 0 {
+                let smp = super::sampler::StaticSampler::from_words([w[0], w[1], w[2], w[3]]);
+                let bias = smp.mip_lod_bias_for_host();
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. A sampler without a mip filter has levels 0 to 0.
+                let mip = if name == "image_sample_l" || bias != 0.0 || smp.min_lod != 0.0 {
+                    let named = if name == "image_sample_l" {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        to_float(self, lod)
+                    } else {
+                        self.s.m.f32(0)
+                    };
+                    let f = |l: &mut Self, x: f32| l.s.m.f32(x.to_bits());
+                    let bias = f(self, bias);
+                    let (lo, hi) = (f(self, smp.min_lod), f(self, smp.max_lod));
+                    let (half, zero, one) = (f(self, 0.5), f(self, 0.0), f(self, 1.0));
+                    let lod = self.s.m.bin(c, Bin::Add, named, bias);
+                    let lod = self.binary(36, lod, hi); // minimum
+                    let lod = self.binary(35, lod, lo); // maximum
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let lod = self.unary(27, lod); // round down
                     let d0 = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
-                    let lod = addr_packed(self, coord_base, coords)?;
-                    let lod = to_float(self, lod);
-                    let zero = self.s.m.f32(0);
-                    let one = self.s.m.f32(1.0f32.to_bits());
                     let levels = self.s.m.extract(c, d0, 3);
                     let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
                     let last = self.s.m.bin(c, Bin::Sub, levels, one);
-                    let lod = self.unary(26, lod); // round to nearest
                     let lod = self.binary(36, lod, last); // minimum
                     let lod = self.binary(35, lod, zero); // maximum
                     self.s.m.cast(c, Cast::FpToUi, lod, i32t)
@@ -14107,7 +14121,7 @@ impl<'a> Lower<'a> {
                     z
                 };
                 let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                let step = self.s.m.f32((1.0f32 / 128.0).to_bits());
                 for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                     let n = self.s.m.extract(c, d, k as u32);
                     let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);

@@ -469,8 +469,9 @@ thread_local! {
 }
 
 /// `DARNER_POINT_ROUND` (off unless `1`, larp #4426): a sample at a named level through a
-/// console point sampler whose truncation bit is clear moves its coordinates up by half a
-/// 1/256 step of a texel of that level, so the host's truncation reads the texel the console's
+/// console point sampler whose truncation bit is clear moves its coordinates up by half the
+/// console's 1/64 grid step, 1/128 of a texel of the level the host reads (with the sampler's
+/// bias and levels, larp #4426's review), so the host's truncation reads the texel the console's
 /// rounding read (the sun shadow's min/max mips, `CS_MinMaxGenerateMipMaps`, built one texel
 /// off: 16x16 tiles of lit ground shadowed). Part of the translation: the shader cache keys on it.
 pub fn point_round() -> bool {

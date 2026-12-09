@@ -73,5 +73,6 @@ jobs:
           } > notes.md
           if [ "$BRANCH" = beta ]; then flag=--prerelease; else flag=--latest; fi
           if gh release view "$tag" > /dev/null 2>&1; then gh release delete "$tag" --yes --cleanup-tag; fi
-          gh release create "$tag" "$exe" build.json --target "$SHA" --title "darner.exe $BRANCH (${SHA:0:7})" \n            --notes-file notes.md "$flag"
+          gh release create "$tag" "$exe" build.json --target "$SHA" --title "darner.exe $BRANCH (${SHA:0:7})" --notes-file notes.md "$flag"
           gh release view "$tag" --json assets --jq '.assets[].name'
+

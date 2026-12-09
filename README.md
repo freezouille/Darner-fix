@@ -21,11 +21,16 @@ c'est le seul fichier à lancer pour jouer.
 
 1. On this page, **Code > Download ZIP** (or `git clone`), then extract the folder anywhere.
    / Sur cette page, **Code > Download ZIP** (ou `git clone`), puis extrayez le dossier où vous voulez.
-2. Have a `darner.exe`: next to your `game_scarlett_master.exe`, in this folder, or built here
-   (`cargo build --release --locked -p darner`). The launcher finds it; otherwise pick it on the
-   **SYSTEM** page.
-   / Ayez un `darner.exe` : à côté de votre `game_scarlett_master.exe`, dans ce dossier, ou compilé
-   ici. Le launcher le trouve ; sinon choisissez-le dans la page **SYSTÈME**.
+2. `darner.exe`: nothing to do. At its first start the launcher downloads the one GitHub built
+   from this repository (release [`latest-main`](https://github.com/freezouille/Darner-fix/releases/tag/latest-main),
+   checked against its SHA-256) and puts it in this folder. To get it by hand instead:
+   **[download darner.exe](https://github.com/freezouille/Darner-fix/releases/download/latest-main/darner.exe)**
+   and put it in this folder. A `darner.exe` you built yourself (`cargo build --release --locked -p darner`)
+   or picked on the **SYSTEM** page is used instead.
+   / `darner.exe` : rien à faire. Au premier démarrage, le launcher télécharge celui que GitHub a
+   compilé depuis ce dépôt (release `latest-main`, vérifié par son SHA-256) et le met dans ce dossier.
+   Pour le prendre à la main : **[télécharger darner.exe](https://github.com/freezouille/Darner-fix/releases/download/latest-main/darner.exe)**,
+   puis mettez-le dans ce dossier. Un `darner.exe` compilé par vous ou choisi dans **SYSTÈME** passe avant.
 3. Double-click `Darner-Launcher.cmd`. If it does not find the game, pick `game_scarlett_master.exe`
    on the **SYSTEM** page, then press **PLAY**. The window speaks English or French
    ([docs/launcher.md](docs/launcher.md)).

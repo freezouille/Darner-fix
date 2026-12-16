@@ -110,7 +110,7 @@ function Get-BuildProfile([string]$to) {
 
 function Save-Url([string]$url, [string]$file, [switch]$Quiet) {
     $bar = if ($Quiet) { '--silent' } else { '--progress-bar' }
-    & curl.exe --location --fail --show-error $bar -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $file $url
+    & curl.exe --location --fail --show-error --connect-timeout 10 --retry 2 --retry-delay 2 $bar -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $file $url
     if ($LASTEXITCODE -ne 0) { throw "could not get $url (curl exit $LASTEXITCODE)" }
 }
 
@@ -126,7 +126,7 @@ function Get-Latest([string]$tmp, [string]$br) {
 # Official Darner releases on git.gtahub.st/TrustNo1/Darner (e.g. v2026.12.16.01+).
 function Get-OfficialDarnerRelease([string]$tmp, [string]$ch) {
     $f = Join-Path $tmp 'gtahub-releases.json'
-    & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' --output $f $OfficialApi 2>$null
+    & curl.exe --location --fail --silent --connect-timeout 10 --max-time 25 --retry 2 --retry-delay 2 -H 'User-Agent: darner-update' --output $f $OfficialApi 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     try { $rels = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
     if ($null -eq $rels) { return $null }
@@ -197,6 +197,7 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
         }
         return $true
     }
+    if ($oldExe -and $oldExe.source -eq 'gtahub') { return $false }
     if ($oldExe -and $oldExe.sha256 -eq $have) { return $true }
     if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         $item = Get-Item -LiteralPath $exePath

@@ -128,7 +128,8 @@ function Get-OfficialDarnerRelease([string]$tmp, [string]$ch) {
     $f = Join-Path $tmp 'gtahub-releases.json'
     & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' --output $f $OfficialApi 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
-    try { $rels = @(Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+    try { $rels = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+    if ($null -eq $rels) { return $null }
     foreach ($rel in $rels) {
         if ($rel.draft) { continue }
         if ($rel.prerelease -and $ch -ne 'beta') { continue }

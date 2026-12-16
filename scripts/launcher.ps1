@@ -136,7 +136,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true; channel = 'main' }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30 }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -192,7 +192,7 @@ function Get-BuiltinPresets {
             extra = 'DARNER_TEXTURE_QUALITY=full DARNER_TEX_PARK=1 DARNER_TEX_COMPACT=1 DARNER_TEXTURE_ROOM_PERCENT=80 DARNER_KEEP_SHOWN=3 DARNER_PIPELINE_WORKERS=6'
         }
         'rtx4080-1440-rt' = @{
-            profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 30; rt = 'hardware' }
+            profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 60; rt = 'hardware' }
             packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $true; rr = $false; sharpener = $false; fidelity = $false }
             extra = ''
         }
@@ -407,15 +407,31 @@ function Get-RigKeys([string]$darner, [string]$mode) {
 
 function Get-IntOr($v, [int]$or) { $n = 0; if ([int]::TryParse("$v", [ref]$n)) { $n } else { $or } }
 
-function Get-RtxGeneration([string]$name) {
+function Get-VendorFromPciId([string]$pnpId) {
+    if ($pnpId -match '(?i)VEN_10DE') { return 'NVIDIA' }
+    if ($pnpId -match '(?i)VEN_1002') { return 'AMD' }
+    if ($pnpId -match '(?i)VEN_8086') { return 'Intel' }
+    ''
+}
+
+function Get-RtxGeneration([string]$name, [string]$pnpId = '') {
     $n = ' ' + ($name -creplace '[^A-Za-z0-9]+', ' ').ToUpperInvariant() + ' '
-    if ($n -cnotmatch ' RTX') { return 0 }
-    if ($n -cmatch ' BLACKWELL | RTX\S* PRO ') { return 50 }
-    if ($n -cmatch ' ADA ') { return 40 }
-    if ($n -cmatch ' RTX\S* A[0-9]') { return 30 }
-    if ($n -cnotmatch 'RTX ?(?:TM )?(?:R )?([0-9]{2})[0-9]{2}(?![0-9])') { return 0 }
-    if ($n.Contains(' QUADRO ')) { return 20 }
-    [int]$Matches[1]
+    if ($n -cmatch ' RTX') {
+        if ($n -cmatch ' BLACKWELL | RTX\S* PRO ') { return 50 }
+        if ($n -cmatch ' ADA ') { return 40 }
+        if ($n -cmatch ' RTX\S* A[0-9]') { return 30 }
+        if ($n -cmatch 'RTX ?(?:TM )?(?:R )?([0-9]{2})[0-9]{2}(?![0-9])') {
+            if ($n.Contains(' QUADRO ')) { return 20 }
+            return [int]$Matches[1]
+        }
+    }
+    if (-not $pnpId -or $pnpId -notmatch '(?i)VEN_10DE&DEV_([0-9A-F]{4})' -or $n -cmatch ' GTX | GT ') { return 0 }
+    $dev = [Convert]::ToInt32($Matches[1], 16)
+    if (($dev -ge 0x2B80 -and $dev -le 0x2DFF) -or ($dev -ge 0x2F00 -and $dev -le 0x2F7F)) { return 50 }
+    if ($dev -ge 0x2680 -and $dev -le 0x28FF) { return 40 }
+    if (($dev -ge 0x2200 -and $dev -le 0x227F) -or ($dev -ge 0x2400 -and $dev -le 0x25FF)) { return 30 }
+    if ($dev -ge 0x1E00 -and $dev -le 0x1F7F) { return 20 }
+    0
 }
 
 # Every darner.exe and whether it was left behind (play-rig.ps1 Get-DarnerProcesses: a game without a window,
@@ -521,10 +537,13 @@ function Get-Pc([string]$game, [string]$darner) {
             if ($p.DriverDesc -eq $card.Name -and $p.'HardwareInformation.qwMemorySize') { $gpu.VramMB = [int]([int64]$p.'HardwareInformation.qwMemorySize' / 1MB) }
         }
     }
-    if (-not $gpu.Vendor) { $gpu.Vendor = if ($gpu.Name -match 'NVIDIA') { 'NVIDIA' } elseif ($gpu.Name -match 'AMD|Radeon') { 'AMD' } elseif ($gpu.Name -match 'Intel|Arc') { 'Intel' } else { '' } }
+    $pnpId = if ($card) { [string]$card.PNPDeviceID } else { '' }
+    if (-not $gpu.Vendor) {
+        $gpu.Vendor = if ($gpu.Name -match 'NVIDIA') { 'NVIDIA' } elseif ($gpu.Name -match 'AMD|Radeon') { 'AMD' } elseif ($gpu.Name -match 'Intel|Arc') { 'Intel' } else { Get-VendorFromPciId $pnpId }
+    }
     # What Windows gives as the budget of a card of this size (rig.rs on an 8147 MB RX 6600: 7379 MB).
     if (-not $gpu.BudgetMB -and $gpu.VramMB) { $gpu.BudgetMB = [int]($gpu.VramMB * 0.906) }
-    $rtx = if ($rig -and $rig.Keys['gpu.rtx']) { Get-IntOr $rig.Keys['gpu.rtx'] 0 } else { Get-RtxGeneration $gpu.Name }
+    $rtx = if ($rig -and $rig.Keys['gpu.rtx']) { Get-IntOr $rig.Keys['gpu.rtx'] 0 } else { Get-RtxGeneration $gpu.Name $pnpId }
 
     $hagsMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
     $hags = if ($rig -and $rig.Keys.ContainsKey('hags')) { $rig.Keys['hags'] -eq 'on' } else { ($hagsMode -eq 2) -or ($null -eq $hagsMode -and $build -ge 22000) }
@@ -681,10 +700,21 @@ function Get-DataDir {
     if ($picked -and (Test-Path -LiteralPath $picked -PathType Container)) { return [pscustomobject]@{ Path = $picked; Why = 'picked' } }
     if ($script:EnvDataDir) { return [pscustomobject]@{ Path = $script:EnvDataDir; Why = 'env' } }
     $own = Join-Path $vhome 'data'
-    if (Test-HasSaves $own) { return [pscustomobject]@{ Path = $own; Why = 'default' } }
     $oldHome = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'victory') -Force -ErrorAction SilentlyContinue
     $old = Join-Path $env:LOCALAPPDATA 'victory\data'
-    if ($oldHome -and -not ($oldHome.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-HasSaves $old)) { return [pscustomobject]@{ Path = $old; Why = 'victory' } }
+    $oldValid = [bool]($oldHome -and -not ($oldHome.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-HasSaves $old))
+    if (Test-HasSaves $own) {
+        # An unpopulated darner\data stub (e.g. created by preload or settings.ini alone, with 0 SARC save slots)
+        # must never shadow real SARC saves still living in %LOCALAPPDATA%\victory\data.
+        if ($oldValid) {
+            $oldSlots = @(Get-ChildItem -LiteralPath $old -Recurse -Filter 'SARC*' -ErrorAction SilentlyContinue | Select-Object -First 1).Count
+            if ($oldSlots -gt 0 -and @(Get-ChildItem -LiteralPath $own -Recurse -Filter 'SARC*' -ErrorAction SilentlyContinue | Select-Object -First 1).Count -eq 0) {
+                return [pscustomobject]@{ Path = $old; Why = 'victory' }
+            }
+        }
+        return [pscustomobject]@{ Path = $own; Why = 'default' }
+    }
+    if ($oldValid) { return [pscustomobject]@{ Path = $old; Why = 'victory' } }
     [pscustomobject]@{ Path = $own; Why = 'default' }
 }
 
@@ -948,7 +978,7 @@ if ($Test) {
         Confirm-That 'presets: four built-in presets exist' ($builtins.Count -eq 4) ("count=$($builtins.Count)")
         $script:State = @{ auto = $true; configs = @{}; packs = @{}; extra = '' }
         Confirm-That 'presets: Use-NamedConfig loads eco-8gb' ((Use-NamedConfig 'eco-8gb') -and (-not $script:State.auto) -and $script:State.config -eq 'eco-8gb')
-        Confirm-That 'presets: Use-NamedConfig loads rtx4080-1440-rt' ((Use-NamedConfig 'rtx4080-1440-rt') -and $script:State.profile.rt -eq 'hardware' -and $script:State.profile.fps -eq 30)
+        Confirm-That 'presets: Use-NamedConfig loads rtx4080-1440-rt' ((Use-NamedConfig 'rtx4080-1440-rt') -and $script:State.profile.rt -eq 'hardware' -and $script:State.profile.fps -eq 60)
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host ''
@@ -1048,6 +1078,8 @@ function Get-Profile($pc) {
     if ($p.rt -eq 'hardware' -and -not $pc.HwRt) { $p.rt = 'off' }
     if ($p.dlss -ne 'off' -and -not (Test-DlssPossible $pc) -and -not ($p.fgType -eq 'fsr4' -and $pc.FsrUpscaler)) { $p.dlss = 'off' }
     if ($p.fg -ge 3 -and $pc.Rtx -lt 50) { $p.fg = 2 }
+    # Naming DARNER_FRAME_GENERATOR=dlss on an RTX 20/30 or AMD card kills FG for the whole run instead of falling back to FSR (Mandy #3833).
+    if ($p.fgType -eq 'dlss' -and $pc.Rtx -lt 40) { $p.fgType = 'auto' }
     if ($p.fg -ge 2 -and $p.dlss -eq 'off' -and -not $pc.FsrFiles) { $p.fg = 0 }
     $p
 }
@@ -1111,7 +1143,7 @@ function Get-Packs($pc, $profile) {
             Set = [ordered]@{ DARNER_NO_SCREEN_GRADIENT = '0'; DARNER_NO_SCREEN_OVERLAY = '0' } })
 
         # RTX 40+ DLSS Frame Generation: Streamline backend uses NVIDIA's swapchain proxy + hardware Flip Metering + Reflex
-        # for smooth 2x pacing (the default ngx backend uses a software pacer that can feel juddery).
+        # for smooth 2x pacing (default on Windows in v2026.12.15+, explicit override for v2026.12.14.x).
         if ($pc.Rtx -ge 40 -and $profile.fg -ge 2 -and $profile.fgType -in 'auto', 'dlss') {
             $packs.Add([pscustomobject]@{ Id = 'fg_streamline'; Title = T 'pack.fg_streamline.title'; Sub = T 'pack.fg_streamline.sub'
                 Why = T 'pack.fg_streamline.why'; Recommended = [bool]($pc.DlssFiles -and $pc.DlssFg)
@@ -1129,11 +1161,11 @@ function Get-Packs($pc, $profile) {
                 Set = [ordered]@{ DARNER_PANEL_GPU_TEMP = '1' } })
         }
 
-        # Quality-of-life: auto-skip start screen until world loads (never while F1 is open) + 5 FPS idle power saver
-        # after 30 s on pause/map/F1 (instant wake on any input).
+        # Quality-of-life: auto-skip start screen until world loads (never while F1 is open) + gentle 20 FPS idle power saver
+        # after 60 s on pause/map/F1 (keeps Map at full 60 FPS while active; instant wake on any input).
         $packs.Add([pscustomobject]@{ Id = 'qol_start'; Title = T 'pack.qol_start.title'; Sub = T 'pack.qol_start.sub'
             Why = T 'pack.qol_start.why'; Recommended = $true
-            Set = [ordered]@{ DARNER_SKIP_START = '1'; DARNER_PAUSE_IDLE_SECS = '30' } })
+            Set = [ordered]@{ DARNER_SKIP_START = '1'; DARNER_PAUSE_IDLE_SECS = '60'; DARNER_PAUSE_IDLE_FPS = '20' } })
 
         # DLSS Ray Reconstruction (Sobol + adaptive sparse reflections, NGX Auto preset F). Opt-in; needs nvngx_dlssd.dll.
         if ($pc.Rtx -ge 20 -and $profile.rt -ne 'off' -and $profile.dlss -ne 'off') {
@@ -1200,7 +1232,7 @@ function Get-ExtraSwitches {
 # Switches in the shader cache's key (crates\darner-gpu\src\shader_cache.rs: KEYED, and what its key adds): a change
 # of one translates again. Whole names first, then families; a name only some builds have does no harm here. The
 # ray tracing switches other than HW_RT and HW_RT_LIFT change no shader (hwrt.rs): they ask for no preload.
-$ShaderKeySwitches = '^DARNER_((HOST_FLOAT|SAMPLE_GRAD|SAMPLED_MARKS|HW_RT|HW_RT_LIFT|HW_RT_OWN_LANE|POINT_ROUND|USER_ZERO|RR|RR_PRESET|NO_SCREEN_GRADIENT|NO_SCREEN_OVERLAY|NO_VIGNETTE|NO_DOF|POSTFX_GRID|EXACT64|RDNA_FLOAT|NAN_SCRUB|PORT_CBV|FILTER_3D|EARLY_DEPTH|VIEW_START_REMAINDER|WATER_VOLUME_PORTALS|HELPER_OWN|FIRST_HALF|STRICT_JOINS|UNIFORM_LOADS|SHADOW_RAYS_LIT|MEMORY_NEAR|THREAD_TICKET|RAW_HIGH|LOOPS_WAVE|HDR_CLAMP|DEFRAG|SAFE_SINGLE_WAVE|CODE_TABLE_AFTER|VMEM_ALIGN4|PAIR_FIRST|MOVREL_WATERFALL|LICM_CBUF|CB_ROWS|CBV_SLOT_GUARD|PARTICLE_KNEE|MASK_RECIPES|FOLD_MOVREL)$|(HWRT_|BVH_|SHADER_|WAVE_|LDS_|LEGACY_|MED3_|MINMAX_|F16_|MESH_|FIRSTLANE_|GUARD_|QUAD_))'
+$ShaderKeySwitches = '^DARNER_((HOST_FLOAT|FAST_FP|OPT_MORE|SMEM_VEC|SHADER_NONUNIFORM_HELPER|SAMPLE_GRAD|SAMPLED_MARKS|HW_RT|HW_RT_LIFT|HW_RT_OWN_LANE|POINT_ROUND|USER_ZERO|RR|RR_PRESET|NO_SCREEN_GRADIENT|NO_SCREEN_OVERLAY|NO_VIGNETTE|NO_DOF|POSTFX_GRID|EXACT64|RDNA_FLOAT|NAN_SCRUB|PORT_CBV|FILTER_3D|EARLY_DEPTH|VIEW_START_REMAINDER|WATER_VOLUME_PORTALS|HELPER_OWN|FIRST_HALF|STRICT_JOINS|UNIFORM_LOADS|SHADOW_RAYS_LIT|MEMORY_NEAR|THREAD_TICKET|RAW_HIGH|LOOPS_WAVE|HDR_CLAMP|DEFRAG|SAFE_SINGLE_WAVE|CODE_TABLE_AFTER|VMEM_ALIGN4|PAIR_FIRST|MOVREL_WATERFALL|LICM_CBUF|CB_ROWS|CBV_SLOT_GUARD|PARTICLE_KNEE|MASK_RECIPES|FOLD_MOVREL)$|(HWRT_|BVH_|SHADER_|WAVE_|LDS_|LEGACY_|MED3_|MINMAX_|F16_|MESH_|FIRSTLANE_|GUARD_|QUAD_))'
 
 # A preload for each darner.exe (its bytes), graphics driver and processor: each changes what the pipelines are.
 function Get-PreloadKey($pc, [string]$darner) {
@@ -1753,33 +1785,63 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Darner Launcher" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="Launcher GTA VI" WindowStyle="None" Background="#080A11"
         ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen" Width="1180" Height="720"
-        FontFamily="Segoe UI" UseLayoutRounding="True">
+        FontFamily="Segoe UI" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <shell:WindowChrome.WindowChrome>
+    <shell:WindowChrome CaptionHeight="0" ResizeBorderThickness="0" GlassFrameThickness="0" CornerRadius="0"/>
+  </shell:WindowChrome.WindowChrome>
   <Window.Resources>
-    <LinearGradientBrush x:Key="Accent" StartPoint="0,0" EndPoint="1,0">
-      <GradientStop Color="#A63CF0" Offset="0"/><GradientStop Color="#F0409A" Offset="1"/>
+    <LinearGradientBrush x:Key="Accent" StartPoint="0,0" EndPoint="1,0.35">
+      <GradientStop Color="#F43F7A" Offset="0"/><GradientStop Color="#FF7A59" Offset="1"/>
     </LinearGradientBrush>
-    <SolidColorBrush x:Key="Fg" Color="#ECE6F5"/>
-    <SolidColorBrush x:Key="Muted" Color="#9A8FB0"/>
-    <SolidColorBrush x:Key="CardBg" Color="#171024"/>
-    <SolidColorBrush x:Key="CardLine" Color="#2A2040"/>
+    <LinearGradientBrush x:Key="AccentHover" StartPoint="0,0" EndPoint="1,0.35">
+      <GradientStop Color="#FF548D" Offset="0"/><GradientStop Color="#FF8F6B" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassRim" StartPoint="0,0" EndPoint="1,1">
+      <GradientStop Color="#66FFFFFF" Offset="0"/>
+      <GradientStop Color="#22FFFFFF" Offset="0.38"/>
+      <GradientStop Color="#12FFFFFF" Offset="0.72"/>
+      <GradientStop Color="#30FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassRimStrong" StartPoint="0,0" EndPoint="1,1">
+      <GradientStop Color="#9EFFFFFF" Offset="0"/>
+      <GradientStop Color="#3AFFFFFF" Offset="0.45"/>
+      <GradientStop Color="#56FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassTopSheen" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#22FFFFFF" Offset="0"/>
+      <GradientStop Color="#08FFFFFF" Offset="0.28"/>
+      <GradientStop Color="#00FFFFFF" Offset="0.65"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="PlayGloss" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#5CFFFFFF" Offset="0"/>
+      <GradientStop Color="#14FFFFFF" Offset="0.48"/>
+      <GradientStop Color="#00FFFFFF" Offset="0.52"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="Fg" Color="#F4F7FC"/>
+    <SolidColorBrush x:Key="Muted" Color="#9AA6BE"/>
+    <SolidColorBrush x:Key="CardBg" Color="#8C101522"/>
+    <SolidColorBrush x:Key="CardLine" Color="#2CFFFFFF"/>
     <Style TargetType="TextBlock"><Setter Property="Foreground" Value="{StaticResource Fg}"/></Style>
     <Style x:Key="Caption" TargetType="TextBlock">
-      <Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontSize" Value="10.5"/>
-      <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,0,0,10"/>
+      <Setter Property="Foreground" Value="#8E9AB4"/><Setter Property="FontSize" Value="10"/>
+      <Setter Property="FontWeight" Value="Bold"/><Setter Property="Margin" Value="0,0,0,12"/>
     </Style>
     <Style x:Key="Card" TargetType="Border">
-      <Setter Property="Background" Value="{StaticResource CardBg}"/><Setter Property="BorderBrush" Value="{StaticResource CardLine}"/>
-      <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="10"/><Setter Property="Padding" Value="18,14"/>
+      <Setter Property="Background" Value="{StaticResource CardBg}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource GlassRim}"/>
+      <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="16"/>
+      <Setter Property="Padding" Value="20,16"/>
     </Style>
     <Style x:Key="Nav" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="#C9BEDC"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Margin" Value="10,1"/><Setter Property="GroupName" Value="nav"/>
+      <Setter Property="Foreground" Value="#CBD4E6"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="10,2"/><Setter Property="GroupName" Value="nav"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Border x:Name="b" Background="Transparent" CornerRadius="7" Height="38">
+        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="11" Height="38">
           <Grid>
-            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="0,8" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
+            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="2,9,0,9" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
               <TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="14" Width="26" Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
               <ContentPresenter VerticalAlignment="Center"/>
@@ -1787,36 +1849,60 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           </Grid>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1C1430"/></Trigger>
-          <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="#2A1640"/><Setter TargetName="bar" Property="Visibility" Value="Visible"/><Setter Property="Foreground" Value="White"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="b" Property="Background" Value="#1CFFFFFF"/>
+            <Setter Property="Foreground" Value="White"/>
+          </Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="b" Property="Background" Value="#2AFFFFFF"/>
+            <Setter TargetName="b" Property="BorderBrush" Value="#52FFFFFF"/>
+            <Setter TargetName="bar" Property="Visibility" Value="Visible"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+          </Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="Tab" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="#B4A8C8"/><Setter Property="FontSize" Value="11.5"/><Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,26,0"/><Setter Property="GroupName" Value="tabs"/>
+      <Setter Property="Foreground" Value="#C4CEE0"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="2,0"/><Setter Property="GroupName" Value="tabs"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Grid Background="Transparent">
-          <ContentPresenter VerticalAlignment="Center"/>
-          <Rectangle x:Name="line" Height="2" VerticalAlignment="Bottom" Fill="{StaticResource Accent}" Visibility="Hidden"/>
-        </Grid>
+        <Border x:Name="pill" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="14" Padding="14,6">
+          <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+        </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="White"/></Trigger>
-          <Trigger Property="IsChecked" Value="True"><Setter TargetName="line" Property="Visibility" Value="Visible"/><Setter Property="Foreground" Value="White"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="pill" Property="Background" Value="#1AFFFFFF"/>
+            <Setter Property="Foreground" Value="White"/>
+          </Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="pill" Property="Background" Value="#30FFFFFF"/>
+            <Setter TargetName="pill" Property="BorderBrush" Value="#5EFFFFFF"/>
+            <Setter Property="Foreground" Value="White"/>
+          </Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="Pill" TargetType="ToggleButton">
-      <Setter Property="Foreground" Value="#D8CFE8"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Foreground" Value="#DCE3F0"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,7,7"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
-        <Border x:Name="b" Background="#221A33" BorderBrush="#33284A" BorderThickness="1" CornerRadius="6" Padding="12,6">
+        <Border x:Name="b" Background="#281E273B" BorderBrush="#2EFFFFFF" BorderThickness="1" CornerRadius="10" Padding="13,6.5">
           <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#7A55B0"/></Trigger>
-          <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="{StaticResource Accent}"/><Setter TargetName="b" Property="BorderBrush" Value="#F27CC8"/><Setter Property="Foreground" Value="White"/></Trigger>
-          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.35"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="b" Property="Background" Value="#3C2D3B56"/>
+            <Setter TargetName="b" Property="BorderBrush" Value="#66FFFFFF"/>
+            <Setter Property="Foreground" Value="White"/>
+          </Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="b" Property="Background" Value="{StaticResource Accent}"/>
+            <Setter TargetName="b" Property="BorderBrush" Value="#88FFFFFF"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+          </Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.32"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
@@ -1826,26 +1912,74 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
         <Grid Background="Transparent">
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-          <Border x:Name="box" Width="16" Height="16" CornerRadius="4" Background="#221A33" BorderBrush="#4A3C66" BorderThickness="1" VerticalAlignment="Top" Margin="0,1,10,0">
-            <TextBlock x:Name="mark" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"/>
+          <Border x:Name="box" Width="18" Height="18" CornerRadius="6" Background="#261D263A" BorderBrush="#48FFFFFF" BorderThickness="1" VerticalAlignment="Top" Margin="0,1,11,0">
+            <TextBlock x:Name="mark" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"/>
           </Border>
           <ContentPresenter Grid.Column="1" VerticalAlignment="Top"/>
         </Grid>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsChecked" Value="True"><Setter TargetName="box" Property="Background" Value="{StaticResource Accent}"/><Setter TargetName="box" Property="BorderBrush" Value="#F27CC8"/><Setter TargetName="mark" Property="Visibility" Value="Visible"/></Trigger>
-          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="#88FFFFFF"/></Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="box" Property="Background" Value="{StaticResource Accent}"/>
+            <Setter TargetName="box" Property="BorderBrush" Value="#99FFFFFF"/>
+            <Setter TargetName="mark" Property="Visibility" Value="Visible"/>
+          </Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="Primary" TargetType="Button">
       <Setter Property="Foreground" Value="White"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="b" Background="{StaticResource Accent}" CornerRadius="9" Padding="18,8">
-          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        <Border x:Name="b" Background="{StaticResource Accent}" BorderBrush="#88FFFFFF" BorderThickness="1" CornerRadius="27" Padding="22,8" RenderTransformOrigin="0.5,0.5">
+          <Border.RenderTransform><ScaleTransform x:Name="sc" ScaleX="1" ScaleY="1"/></Border.RenderTransform>
+          <Border.Effect>
+            <DropShadowEffect x:Name="sh" Color="#F43F7A" BlurRadius="26" ShadowDepth="0" Opacity="0.48"/>
+          </Border.Effect>
+          <Grid>
+            <Border CornerRadius="26" Margin="-21,-7,-21,0" Height="26" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" IsHitTestVisible="False"/>
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Grid>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.88"/></Trigger>
-          <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.75"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="b" Property="Background" Value="{StaticResource AccentHover}"/>
+            <Setter TargetName="b" Property="BorderBrush" Value="#E0FFFFFF"/>
+            <Trigger.EnterActions>
+              <BeginStoryboard>
+                <Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleX" To="1.038" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleY" To="1.038" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                </Storyboard>
+              </BeginStoryboard>
+            </Trigger.EnterActions>
+            <Trigger.ExitActions>
+              <BeginStoryboard>
+                <Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.20"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.20"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                </Storyboard>
+              </BeginStoryboard>
+            </Trigger.ExitActions>
+          </Trigger>
+          <Trigger Property="IsPressed" Value="True">
+            <Trigger.EnterActions>
+              <BeginStoryboard>
+                <Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleX" To="0.97" Duration="0:0:0.08"/>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleY" To="0.97" Duration="0:0:0.08"/>
+                </Storyboard>
+              </BeginStoryboard>
+            </Trigger.EnterActions>
+            <Trigger.ExitActions>
+              <BeginStoryboard>
+                <Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleX" To="1.03" Duration="0:0:0.14"/>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleY" To="1.03" Duration="0:0:0.14"/>
+                </Storyboard>
+              </BeginStoryboard>
+            </Trigger.ExitActions>
+          </Trigger>
           <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
@@ -1854,39 +1988,93 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
       <Setter Property="Foreground" Value="{StaticResource Fg}"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Margin" Value="0,0,8,0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="b" Background="#221A33" BorderBrush="#3A2D55" BorderThickness="1" CornerRadius="7" Padding="12,7">
+        <Border x:Name="b" Background="#3A1A2236" BorderBrush="#38FFFFFF" BorderThickness="1" CornerRadius="10" Padding="13,7">
           <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#8A60C0"/><Setter TargetName="b" Property="Background" Value="#2A2040"/></Trigger>
-          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.4"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="b" Property="Background" Value="#5428344E"/>
+            <Setter TargetName="b" Property="BorderBrush" Value="#7AFFFFFF"/>
+          </Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.82"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="GlassCircle" TargetType="Button">
+      <Setter Property="Foreground" Value="#F4F7FC"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="#78121726" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" CornerRadius="27" RenderTransformOrigin="0.5,0.5">
+          <Border.RenderTransform><ScaleTransform x:Name="sc" ScaleX="1" ScaleY="1"/></Border.RenderTransform>
+          <Grid>
+            <Border CornerRadius="26" Height="24" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.45" IsHitTestVisible="False"/>
+            <ContentPresenter x:Name="cp" HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+              <ContentPresenter.RenderTransform><RotateTransform x:Name="rot" Angle="0"/></ContentPresenter.RenderTransform>
+            </ContentPresenter>
+          </Grid>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="b" Property="Background" Value="#9C202840"/>
+            <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource GlassRimStrong}"/>
+            <Trigger.EnterActions>
+              <BeginStoryboard>
+                <Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleX" To="1.07" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleY" To="1.07" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="rot" Storyboard.TargetProperty="Angle" To="45" Duration="0:0:0.26"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                </Storyboard>
+              </BeginStoryboard>
+            </Trigger.EnterActions>
+            <Trigger.ExitActions>
+              <BeginStoryboard>
+                <Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="sc" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="rot" Storyboard.TargetProperty="Angle" To="0" Duration="0:0:0.24"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                </Storyboard>
+              </BeginStoryboard>
+            </Trigger.ExitActions>
+          </Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.82"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="Icon" TargetType="Button">
-      <Setter Property="Foreground" Value="#B4A8C8"/><Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="13"/>
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/>
+      <Setter Property="Foreground" Value="#D4DCEE"/><Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="13"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="32"/><Setter Property="Height" Value="30"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="b" Background="Transparent" CornerRadius="6"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <Border x:Name="b" Background="Transparent" CornerRadius="14"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#2A2040"/><Setter Property="Foreground" Value="White"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#2AFFFFFF"/><Setter Property="Foreground" Value="White"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="IconClose" TargetType="Button" BasedOn="{StaticResource Icon}">
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="Transparent" CornerRadius="14"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#C8E11D48"/><Setter Property="Foreground" Value="White"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style TargetType="TextBox">
-      <Setter Property="Background" Value="#120D1C"/><Setter Property="Foreground" Value="{StaticResource Fg}"/><Setter Property="BorderBrush" Value="#33284A"/>
-      <Setter Property="CaretBrush" Value="White"/><Setter Property="SelectionBrush" Value="#A63CF0"/><Setter Property="Padding" Value="8,6"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Background" Value="#A00B0F1A"/><Setter Property="Foreground" Value="{StaticResource Fg}"/><Setter Property="BorderBrush" Value="#34FFFFFF"/>
+      <Setter Property="CaretBrush" Value="White"/><Setter Property="SelectionBrush" Value="#F43F7A"/><Setter Property="Padding" Value="10,7"/><Setter Property="FontSize" Value="12"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
-        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="7">
+        <Border x:Name="tb" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="10">
           <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"/>
         </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsFocused" Value="True"><Setter TargetName="tb" Property="BorderBrush" Value="#88FF6B95"/></Trigger>
+        </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style TargetType="ScrollBar">
-      <Setter Property="Width" Value="8"/><Setter Property="MinWidth" Value="8"/>
+      <Setter Property="Width" Value="7"/><Setter Property="MinWidth" Value="7"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
         <Track x:Name="PART_Track" IsDirectionReversed="True">
-          <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#4A3A66" CornerRadius="4" Margin="1"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+          <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#4CFFFFFF" CornerRadius="3.5" Margin="1"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
         </Track>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
@@ -1895,392 +2083,835 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
       <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
     </Style>
     <Style TargetType="ListBoxItem">
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#D8CFE8"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#DCE3F0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
-        <Border x:Name="b" Background="Transparent" CornerRadius="5" Padding="8,4"><ContentPresenter/></Border>
+        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="8" Padding="10,6" Margin="0,1"><ContentPresenter/></Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1F1730"/></Trigger>
-          <Trigger Property="IsSelected" Value="True"><Setter TargetName="b" Property="Background" Value="#3A1E52"/><Setter Property="Foreground" Value="White"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1EFFFFFF"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter TargetName="b" Property="Background" Value="#34F43F7A"/><Setter TargetName="b" Property="BorderBrush" Value="#70FF7A59"/><Setter Property="Foreground" Value="White"/></Trigger>
         </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="GlassSlider" TargetType="Slider">
+      <Setter Property="IsMoveToPointEnabled" Value="True"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
+        <Grid VerticalAlignment="Center" Height="22" Background="Transparent">
+          <Border Height="4" CornerRadius="2" Background="#34FFFFFF" VerticalAlignment="Center"/>
+          <Track x:Name="PART_Track" VerticalAlignment="Center">
+            <Track.DecreaseRepeatButton>
+              <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                <RepeatButton.Template><ControlTemplate TargetType="RepeatButton">
+                  <Border Height="4" CornerRadius="2,0,0,2" Background="{StaticResource Accent}" VerticalAlignment="Center"/>
+                </ControlTemplate></RepeatButton.Template>
+              </RepeatButton>
+            </Track.DecreaseRepeatButton>
+            <Track.IncreaseRepeatButton>
+              <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                <RepeatButton.Template><ControlTemplate TargetType="RepeatButton">
+                  <Border Height="4" Background="Transparent" VerticalAlignment="Center"/>
+                </ControlTemplate></RepeatButton.Template>
+              </RepeatButton>
+            </Track.IncreaseRepeatButton>
+            <Track.Thumb>
+              <Thumb>
+                <Thumb.Template><ControlTemplate TargetType="Thumb">
+                  <Border x:Name="th" Width="12" Height="12" CornerRadius="6" Background="White" BorderBrush="#99FFFFFF" BorderThickness="1">
+                    <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="6" ShadowDepth="1" Opacity="0.45"/></Border.Effect>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="th" Property="Width" Value="14"/><Setter TargetName="th" Property="Height" Value="14"/><Setter TargetName="th" Property="CornerRadius" Value="7"/></Trigger>
+                    <Trigger Property="IsDragging" Value="True"><Setter TargetName="th" Property="Width" Value="15"/><Setter TargetName="th" Property="Height" Value="15"/><Setter TargetName="th" Property="CornerRadius" Value="7.5"/><Setter TargetName="th" Property="Background" Value="#FFFFB8C8"/></Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate></Thumb.Template>
+              </Thumb>
+            </Track.Thumb>
+          </Track>
+        </Grid>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
   </Window.Resources>
 
   <Viewbox x:Name="Scale" Stretch="Uniform">
-  <Border x:Name="Root" Width="1180" Height="720" CornerRadius="12" Background="#0D0A14" BorderBrush="#2A2040" BorderThickness="1" ClipToBounds="True">
+  <Border x:Name="Root" Width="1180" Height="720" CornerRadius="0" Background="#080A11" BorderThickness="0" RenderTransformOrigin="0.5,0.5">
+    <Border.RenderTransform><ScaleTransform x:Name="RootScale" ScaleX="1" ScaleY="1"/></Border.RenderTransform>
     <Grid>
-      <Grid.ColumnDefinitions><ColumnDefinition Width="230"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Grid.Clip><RectangleGeometry Rect="0,0,1180,720"/></Grid.Clip>
 
-      <Border Background="#110C1B" CornerRadius="12,0,0,12" BorderBrush="#21182F" BorderThickness="0,0,1,0">
-        <Grid>
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <StackPanel Margin="0,14,0,10" x:Name="DragSide" Background="Transparent">
-            <Image x:Name="Logo" Height="96" HorizontalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
-            <TextBlock x:Name="LogoText" Text="Darner" FontSize="38" FontWeight="Bold" FontStyle="Italic" Foreground="#8BE04E" HorizontalAlignment="Center" Visibility="Collapsed"/>
-            <TextBlock Text="L A U N C H E R" FontSize="10" FontWeight="Bold" Foreground="#8BE04E" HorizontalAlignment="Center" Margin="0,2,0,0"/>
-          </StackPanel>
-          <StackPanel Grid.Row="1" Margin="0,8,0,0">
-            <RadioButton x:Name="NavHome" Style="{StaticResource Nav}" Tag="&#xE80F;" Uid="nav.home"/>
-            <RadioButton x:Name="NavAuto" Style="{StaticResource Nav}" Tag="&#xE945;" Uid="nav.auto"/>
-            <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Uid="nav.settings"/>
-            <RadioButton x:Name="NavStats" Style="{StaticResource Nav}" Tag="&#xE9D2;" Uid="nav.stats"/>
-            <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F8;" Uid="nav.system"/>
-          </StackPanel>
-          <StackPanel Grid.Row="2" Margin="18,18,14,0">
-            <Rectangle Height="1" Fill="#21182F" Margin="0,0,0,14"/>
-            <TextBlock Uid="side.library" FontSize="12" FontWeight="Bold" Margin="0,0,0,10"/>
-            <Border x:Name="GameTile" Background="#1A1228" CornerRadius="8" Padding="8" Cursor="Hand">
-              <StackPanel Orientation="Horizontal">
-                <Border Width="38" Height="38" CornerRadius="7">
-                  <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#F0409A" Offset="0"/><GradientStop Color="#7A2CC8" Offset="1"/></LinearGradientBrush></Border.Background>
-                  <TextBlock Text="VI" FontWeight="Bold" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <!-- Layer 0: Full-bleed living media backdrop (unified GPU parallax stage for 60 FPS video + artwork) -->
+      <Grid x:Name="BackdropHost" IsHitTestVisible="False">
+        <Canvas x:Name="Hero" Width="1180" Height="720"/>
+        <Grid x:Name="HeroStage" RenderTransformOrigin="0.5,0.5">
+          <Grid.RenderTransform>
+            <TransformGroup>
+              <ScaleTransform x:Name="HeroScale" ScaleX="1.03" ScaleY="1.03"/>
+              <TranslateTransform x:Name="HeroPan" X="0" Y="0"/>
+            </TransformGroup>
+          </Grid.RenderTransform>
+          <Image x:Name="HeroImageA" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+          <MediaElement x:Name="HeroVideo" LoadedBehavior="Manual" UnloadedBehavior="Manual" IsMuted="True" Stretch="UniformToFill" Visibility="Collapsed"/>
+          <Image x:Name="HeroImageB" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality" Opacity="0"/>
+        </Grid>
+
+        <!-- Cinematic dark readability scrim (leaves Lucia & headlights luminous on the right) -->
+        <Grid x:Name="HeroScrim">
+          <Rectangle>
+            <Rectangle.Fill>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.15">
+                <GradientStop Color="#9806080F" Offset="0"/>
+                <GradientStop Color="#5606080F" Offset="0.34"/>
+                <GradientStop Color="#1806080F" Offset="0.68"/>
+                <GradientStop Color="#3806080F" Offset="1"/>
+              </LinearGradientBrush>
+            </Rectangle.Fill>
+          </Rectangle>
+          <Rectangle>
+            <Rectangle.Fill>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#5206080F" Offset="0"/>
+                <GradientStop Color="#0606080F" Offset="0.28"/>
+                <GradientStop Color="#1406080F" Offset="0.58"/>
+                <GradientStop Color="#D606080F" Offset="1"/>
+              </LinearGradientBrush>
+            </Rectangle.Fill>
+          </Rectangle>
+        </Grid>
+      </Grid>
+
+      <!-- Layer 1: Smooth real frosted Liquid Glass veil for non-home pages (GPU cached + crossfade layer) -->
+      <Grid x:Name="PageGlassVeil" Opacity="0" IsHitTestVisible="False">
+        <Image x:Name="PageBlur" Margin="-24" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
+          <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+          <Image.Effect><BlurEffect Radius="38" RenderingBias="Performance"/></Image.Effect>
+        </Image>
+        <Image x:Name="PageBlurB" Margin="-24" Stretch="UniformToFill" Opacity="0" RenderOptions.BitmapScalingMode="LowQuality">
+          <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+          <Image.Effect><BlurEffect Radius="38" RenderingBias="Performance"/></Image.Effect>
+        </Image>
+        <Rectangle Fill="#BA070A12"/>
+        <Rectangle>
+          <Rectangle.Fill>
+            <RadialGradientBrush Center="0.82,0.18" RadiusX="0.6" RadiusY="0.6">
+              <GradientStop Color="#1EFF7A59" Offset="0"/>
+              <GradientStop Color="#00000000" Offset="1"/>
+            </RadialGradientBrush>
+          </Rectangle.Fill>
+        </Rectangle>
+      </Grid>
+
+      <!-- Layer 2: Floating Liquid Glass layout -->
+      <Grid x:Name="UiLayer" RenderTransformOrigin="0.5,0.5">
+        <Grid.RenderTransform><ScaleTransform x:Name="UiLayerScale" ScaleX="1" ScaleY="1"/></Grid.RenderTransform>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="244"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+
+        <!-- Floating Liquid Glass Sidebar (GPU-cached pixel-aligned blur + cursor specular sheen + ambient aura) -->
+        <Grid x:Name="SidebarGlass" Margin="14,14,0,14" Width="230" Height="692">
+          <Grid.RenderTransform><TranslateTransform x:Name="SidebarSlide" X="0"/></Grid.RenderTransform>
+          <Grid.Clip><RectangleGeometry Rect="0,0,230,692" RadiusX="18" RadiusY="18"/></Grid.Clip>
+          <Canvas IsHitTestVisible="False">
+            <Image x:Name="SidebarBlur" Width="1180" Height="720" Canvas.Left="-14" Canvas.Top="-14" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
+              <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+              <Image.Effect><BlurEffect Radius="32" RenderingBias="Performance"/></Image.Effect>
+            </Image>
+            <Image x:Name="SidebarBlurB" Width="1180" Height="720" Canvas.Left="-14" Canvas.Top="-14" Stretch="UniformToFill" Opacity="0" RenderOptions.BitmapScalingMode="LowQuality">
+              <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+              <Image.Effect><BlurEffect Radius="32" RenderingBias="Performance"/></Image.Effect>
+            </Image>
+          </Canvas>
+          <Rectangle Fill="#840B0F1A" IsHitTestVisible="False"/>
+          <Ellipse Width="240" Height="190" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-55,-65,0,0" Opacity="0.24" IsHitTestVisible="False">
+            <Ellipse.Fill>
+              <RadialGradientBrush>
+                <GradientStop x:Name="SidebarAuraStop" Color="#FF5E88" Offset="0"/>
+                <GradientStop Color="#00000000" Offset="1"/>
+              </RadialGradientBrush>
+            </Ellipse.Fill>
+          </Ellipse>
+          <Rectangle Fill="{StaticResource GlassTopSheen}" IsHitTestVisible="False"/>
+          <Rectangle x:Name="SidebarSheen" Opacity="0" IsHitTestVisible="False">
+            <Rectangle.Fill>
+              <RadialGradientBrush x:Name="SidebarSheenBrush" Center="0.5,0.5" GradientOrigin="0.5,0.5" RadiusX="0.72" RadiusY="0.28">
+                <GradientStop Color="#22FFFFFF" Offset="0"/>
+                <GradientStop Color="#00FFFFFF" Offset="1"/>
+              </RadialGradientBrush>
+            </Rectangle.Fill>
+          </Rectangle>
+          <Border CornerRadius="18" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
+            <Grid>
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+
+              <!-- Clean GTA VI Launcher Brand Header -->
+              <Grid x:Name="DragSide" Background="Transparent" Margin="16,18,16,12">
+                <Image x:Name="Logo" Height="1" Visibility="Collapsed"/>
+                <TextBlock x:Name="LogoText" Visibility="Collapsed"/>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <Border Width="40" Height="40" CornerRadius="12" Background="{StaticResource Accent}" BorderBrush="#88FFFFFF" BorderThickness="1">
+                    <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="14" ShadowDepth="0" Opacity="0.4"/></Border.Effect>
+                    <Grid>
+                      <Border CornerRadius="11" Height="19" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.7" IsHitTestVisible="False"/>
+                      <TextBlock Text="VI" FontSize="17" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Grid>
+                  </Border>
+                  <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                    <TextBlock Text="GTA VI" FontSize="19" FontWeight="Bold" Foreground="White" LineHeight="20"/>
+                    <TextBlock Text="L A U N C H E R" FontSize="9" FontWeight="Bold" Foreground="#A8B5CC" Margin="1,1,0,0"/>
+                  </StackPanel>
+                </StackPanel>
+              </Grid>
+
+              <StackPanel Grid.Row="1" Margin="0,6,0,0">
+                <RadioButton x:Name="NavHome" Style="{StaticResource Nav}" Tag="&#xE80F;" Uid="nav.home"/>
+                <RadioButton x:Name="NavAuto" Style="{StaticResource Nav}" Tag="&#xE945;" Uid="nav.auto"/>
+                <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Uid="nav.settings"/>
+                <RadioButton x:Name="NavStats" Style="{StaticResource Nav}" Tag="&#xE9D2;" Uid="nav.stats"/>
+                <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F8;" Uid="nav.system"/>
+              </StackPanel>
+
+              <StackPanel Grid.Row="2" Margin="14,18,14,0">
+                <Rectangle Height="1" Fill="#22FFFFFF" Margin="2,0,2,14"/>
+                <TextBlock Uid="side.library" FontSize="10" FontWeight="Bold" Foreground="#8E9AB4" Margin="4,0,0,9"/>
+                <Border x:Name="GameTile" Background="#24FFFFFF" BorderBrush="#36FFFFFF" BorderThickness="1" CornerRadius="13" Padding="8" Cursor="Hand" RenderTransformOrigin="0.5,0.5">
+                  <Border.RenderTransform><TransformGroup><ScaleTransform ScaleX="1" ScaleY="1"/><TranslateTransform X="0" Y="0"/></TransformGroup></Border.RenderTransform>
+                  <StackPanel Orientation="Horizontal">
+                    <Grid Width="42" Height="42">
+                      <Border CornerRadius="10" Background="{StaticResource Accent}">
+                        <TextBlock Text="VI" FontWeight="Bold" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      </Border>
+                      <Image x:Name="GameCardArt" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality">
+                        <Image.Clip><RectangleGeometry Rect="0,0,42,42" RadiusX="10" RadiusY="10"/></Image.Clip>
+                      </Image>
+                      <Border CornerRadius="10" BorderBrush="#55FFFFFF" BorderThickness="1" IsHitTestVisible="False"/>
+                    </Grid>
+                    <StackPanel Margin="10,0,0,0" VerticalAlignment="Center" Width="128">
+                      <TextBlock Uid="side.game" FontSize="12" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis"/>
+                      <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                        <Ellipse x:Name="GameDot" Width="6" Height="6" Fill="#34D399" Margin="0,1,5,0"/>
+                        <TextBlock x:Name="GameState" FontSize="10.5" Foreground="#34D399" TextTrimming="CharacterEllipsis"/>
+                      </StackPanel>
+                    </StackPanel>
+                  </StackPanel>
                 </Border>
-                <StackPanel Margin="10,0,0,0" VerticalAlignment="Center" Width="130">
-                  <TextBlock Uid="side.game" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                  <TextBlock x:Name="GameState" FontSize="10.5" Foreground="#6FD36A" TextTrimming="CharacterEllipsis"/>
-                </StackPanel>
+                <Border Margin="0,8,0,0" Padding="10,6" CornerRadius="10" Background="#1AFFFFFF" BorderBrush="#24FFFFFF" BorderThickness="1">
+                  <TextBlock x:Name="SideMetaText" FontSize="10" FontWeight="SemiBold" Foreground="#C4D0E6" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </Border>
               </StackPanel>
-            </Border>
-          </StackPanel>
-          <Border Grid.Row="4" Margin="14,0,14,14" Padding="4">
-            <StackPanel Orientation="Horizontal">
-              <Border Width="34" Height="34" CornerRadius="17" Background="#2A2040">
-                <TextBlock x:Name="UserInitials" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-              </Border>
-              <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
-                <TextBlock x:Name="UserName" FontSize="12" FontWeight="SemiBold"/>
+
+              <Border Grid.Row="4" Margin="12,0,12,12" Padding="10,8" CornerRadius="13" Background="#1CFFFFFF" BorderBrush="#2AFFFFFF" BorderThickness="1">
                 <StackPanel Orientation="Horizontal">
-                  <Ellipse Width="6" Height="6" Fill="#6FD36A" Margin="0,1,5,0"/>
-                  <TextBlock x:Name="UserTier" FontSize="10.5" Foreground="{StaticResource Muted}" MaxWidth="140" TextTrimming="CharacterEllipsis"/>
+                  <Border Width="34" Height="34" CornerRadius="17" Background="#32FFFFFF" BorderBrush="#52FFFFFF" BorderThickness="1">
+                    <TextBlock x:Name="UserInitials" FontSize="12" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                  <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                    <TextBlock x:Name="UserName" FontSize="12" FontWeight="SemiBold" Foreground="White"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,1,0,0">
+                      <Ellipse Width="6" Height="6" Fill="#34D399" Margin="0,1,5,0"/>
+                      <TextBlock x:Name="UserTier" FontSize="10.5" Foreground="#B4C0D6" MaxWidth="136" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                  </StackPanel>
                 </StackPanel>
-              </StackPanel>
-            </StackPanel>
+              </Border>
+            </Grid>
           </Border>
         </Grid>
-      </Border>
 
-      <Grid Grid.Column="1">
-        <Grid.RowDefinitions><RowDefinition Height="48"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <Grid x:Name="DragTop" Background="Transparent" Margin="24,0,10,0">
-          <StackPanel Orientation="Horizontal">
-            <RadioButton x:Name="TabHome" Style="{StaticResource Tab}" Uid="tab.home"/>
-            <RadioButton x:Name="TabAuto" Style="{StaticResource Tab}" Uid="tab.auto"/>
-            <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
-            <RadioButton x:Name="TabStats" Style="{StaticResource Tab}" Uid="tab.stats"/>
-          </StackPanel>
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-            <Button x:Name="TopFolder" Style="{StaticResource Icon}" Content="&#xE8B7;"/>
-            <Grid>
-              <Button x:Name="TopBell" Style="{StaticResource Icon}" Content="&#xEA8F;"/>
-              <Border x:Name="BellDot" Width="7" Height="7" CornerRadius="4" Background="#F0409A" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,6,8,0" IsHitTestVisible="False" Visibility="Collapsed"/>
-            </Grid>
-            <Rectangle Width="1" Height="16" Fill="#2A2040" Margin="6,0"/>
-            <Button x:Name="TopMin" Style="{StaticResource Icon}" Content="&#xE921;" FontSize="10"/>
-            <Button x:Name="TopClose" Style="{StaticResource Icon}" Content="&#xE8BB;" FontSize="10"/>
-          </StackPanel>
-        </Grid>
+        <!-- Main Right Column -->
+        <Grid Grid.Column="1">
+          <Grid.RowDefinitions><RowDefinition Height="62"/><RowDefinition Height="*"/></Grid.RowDefinitions>
 
-        <Grid Grid.Row="1">
-          <Grid x:Name="PageHome">
-            <Border CornerRadius="0,0,12,0" ClipToBounds="True">
-              <Canvas x:Name="Hero" ClipToBounds="True"/>
-            </Border>
-            <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="30,0,0,26">
-              <StackPanel Orientation="Horizontal">
-                <Button x:Name="PlayButton" Style="{StaticResource Primary}" Width="290" Height="56">
-                  <StackPanel Orientation="Horizontal">
-                    <TextBlock x:Name="PlayGlyph" Text="&#xE768;" FontFamily="Segoe MDL2 Assets" FontSize="16" VerticalAlignment="Center" Margin="0,0,12,0" Foreground="White"/>
-                    <TextBlock x:Name="PlayText" FontSize="16" FontWeight="Bold" VerticalAlignment="Center" Foreground="White"/>
-                  </StackPanel>
-                </Button>
-                <Button x:Name="PlayGear" Style="{StaticResource Ghost}" Width="50" Height="50" Margin="14,0,0,0" FontFamily="Segoe MDL2 Assets" FontSize="17" Content="&#xE713;"/>
+          <!-- Floating Liquid Glass Top Bar -->
+          <Grid x:Name="DragTop" Background="Transparent" Margin="20,14,16,0">
+            <Grid.RenderTransform><TranslateTransform x:Name="TopBarSlide" Y="0"/></Grid.RenderTransform>
+            <!-- Segmented Liquid Glass Nav Capsule -->
+            <Border HorizontalAlignment="Left" VerticalAlignment="Center" Height="38" CornerRadius="19" Padding="4" Background="#960B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <RadioButton x:Name="TabHome" Style="{StaticResource Tab}" Uid="tab.home"/>
+                <RadioButton x:Name="TabAuto" Style="{StaticResource Tab}" Uid="tab.auto"/>
+                <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
+                <RadioButton x:Name="TabStats" Style="{StaticResource Tab}" Uid="tab.stats"/>
               </StackPanel>
-              <TextBlock x:Name="HomeInfo" FontSize="11" Foreground="#B4A8C8" Margin="2,12,0,0"/>
-              <TextBlock x:Name="HomeStatus" FontSize="11.5" FontWeight="SemiBold" Foreground="#F05AA8" Margin="2,4,0,0" MaxWidth="420" HorizontalAlignment="Left" TextWrapping="Wrap"/>
-            </StackPanel>
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,24,24">
-              <Border x:Name="CardRun" Width="190" Height="150" CornerRadius="10" Margin="0,0,12,0" BorderBrush="#3A2D55" BorderThickness="1" Background="#140E20" Cursor="Hand" ClipToBounds="True">
+            </Border>
+
+            <!-- Action Capsule (Cinema, Preview Launch, Scene, Audio + Volume Slider, Theme Folder, Data Folder, Bell, Min, Close) -->
+            <Border HorizontalAlignment="Right" VerticalAlignment="Center" Height="38" CornerRadius="19" Padding="6,0" Background="#960B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="TopCinema" Style="{StaticResource Icon}" Content="&#xE740;"/>
+                <Button x:Name="TopPreview" Style="{StaticResource Icon}" Content="&#xE714;"/>
+                <Button x:Name="TopScene" Style="{StaticResource Icon}" Content="&#xE8B9;"/>
+                <Button x:Name="TopAudio" Style="{StaticResource Icon}" Content="&#xE767;"/>
+                <Slider x:Name="AudioSlider" Style="{StaticResource GlassSlider}" Width="66" Minimum="0" Maximum="100" Value="30" Margin="0,0,6,0"/>
+                <Button x:Name="TopTheme" Style="{StaticResource Icon}" Content="&#xEB9F;"/>
+                <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="4,0"/>
+                <Button x:Name="TopFolder" Style="{StaticResource Icon}" Content="&#xED25;"/>
                 <Grid>
-                  <Grid.RowDefinitions><RowDefinition Height="70"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                  <Border CornerRadius="9,9,0,0">
-                    <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#3A1452" Offset="0"/><GradientStop Color="#B0306E" Offset="1"/></LinearGradientBrush></Border.Background>
-                    <TextBlock x:Name="RunBig" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                  </Border>
-                  <StackPanel Grid.Row="1" Margin="12,10,12,0">
-                    <TextBlock Uid="home.last_run" FontSize="12" FontWeight="Bold"/>
-                    <TextBlock x:Name="RunSub" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,2,0,0"/>
-                  </StackPanel>
+                  <Button x:Name="TopBell" Style="{StaticResource Icon}" Content="&#xEA8F;"/>
+                  <Border x:Name="BellDot" Width="7" Height="7" CornerRadius="4" Background="#FF5E7E" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,7,0" IsHitTestVisible="False" Visibility="Collapsed"/>
                 </Grid>
-              </Border>
-              <Border x:Name="CardFg" Width="190" Height="150" CornerRadius="10" BorderBrush="#3A2D55" BorderThickness="1" Background="#140E20" Cursor="Hand" ClipToBounds="True">
-                <Grid>
-                  <Grid.RowDefinitions><RowDefinition Height="70"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                  <Border CornerRadius="9,9,0,0">
-                    <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#F3A05A" Offset="0"/><GradientStop Color="#E0407A" Offset="1"/></LinearGradientBrush></Border.Background>
-                    <TextBlock x:Name="FgBig" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                  </Border>
-                  <StackPanel Grid.Row="1" Margin="12,10,12,0">
-                    <TextBlock Uid="home.auto_card" FontSize="12" FontWeight="Bold" Foreground="#F05AA8"/>
-                    <TextBlock x:Name="FgSub" FontSize="10.5" Foreground="#D8CFE8" TextWrapping="Wrap" Margin="0,2,0,0"/>
-                  </StackPanel>
-                </Grid>
-              </Border>
-            </StackPanel>
+                <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="4,0"/>
+                <Button x:Name="TopMin" Style="{StaticResource Icon}" Content="&#xE921;" FontSize="10"/>
+                <Button x:Name="TopClose" Style="{StaticResource IconClose}" Content="&#xE8BB;" FontSize="10"/>
+              </StackPanel>
+            </Border>
           </Grid>
 
-          <ScrollViewer x:Name="PageAuto" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
-            <StackPanel Margin="24,6,24,24">
-              <Border CornerRadius="12" Padding="22,18" BorderBrush="#6A2A7A" BorderThickness="1">
-                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#2A1240" Offset="0"/><GradientStop Color="#5A1A5A" Offset="0.6"/><GradientStop Color="#B02A6A" Offset="1"/></LinearGradientBrush></Border.Background>
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel>
-                    <StackPanel Orientation="Horizontal">
-                      <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" FontSize="18" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                      <TextBlock Uid="auto.title" FontSize="20" FontWeight="Bold"/>
-                    </StackPanel>
-                    <TextBlock Uid="auto.desc" FontSize="12" Foreground="#E4D8F0" TextWrapping="Wrap" Margin="0,6,0,8" MaxWidth="470" HorizontalAlignment="Left"/>
-                    <CheckBox x:Name="AutoOnLaunch" Style="{StaticResource Check}" Uid="auto.on_launch"/>
+          <!-- Content Pages -->
+          <Grid Grid.Row="1">
+            <!-- PAGE: HOME -->
+            <Grid x:Name="PageHome">
+              <Grid.RenderTransform><TranslateTransform Y="0"/></Grid.RenderTransform>
+              <!-- Editorial Hero Title Top-Left (tucked cleanly left of artwork center) -->
+              <StackPanel x:Name="HeroTitleBlock" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="24,18,0,0">
+                <StackPanel.RenderTransform><TranslateTransform x:Name="HeroTitleSlide" Y="0"/></StackPanel.RenderTransform>
+                <Border HorizontalAlignment="Left" CornerRadius="11" Padding="10,4.5" Background="#800B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,0,10">
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="6" Height="6" Fill="#34D399" Margin="0,0,7,0"/>
+                    <TextBlock Text="XBOX SERIES ON PC  |  DARNER" FontSize="9.5" FontWeight="Bold" Foreground="#E4EBF8"/>
                   </StackPanel>
-                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <Button x:Name="AutoApply" Style="{StaticResource Ghost}" Height="44" MinWidth="210" Margin="0">
+                </Border>
+                <TextBlock Text="L A U N C H E R" FontSize="10.5" FontWeight="Bold" Foreground="#DCE4F4" Margin="2,0,0,-4"/>
+                <TextBlock Text="GTA VI" FontSize="44" FontWeight="ExtraBold" Foreground="White">
+                  <TextBlock.Effect>
+                    <DropShadowEffect Color="#000000" BlurRadius="20" ShadowDepth="3" Opacity="0.72"/>
+                  </TextBlock.Effect>
+                </TextBlock>
+              </StackPanel>
+
+              <!-- Top-Right Liquid Glass Scene Carousel, Live Name & Audio Visualizer Capsule -->
+              <Border x:Name="ScenePill" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,18,26,0" CornerRadius="17" Padding="12,6,12,5" Background="#8A0B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
+                <StackPanel>
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel x:Name="SceneDots" Orientation="Horizontal" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="SceneNameText" Text="Vice Sunset" MinWidth="84" FontSize="10" FontWeight="SemiBold" Foreground="#C4CFE4" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    <Rectangle Width="1" Height="13" Fill="#32FFFFFF" Margin="10,0"/>
+                    <StackPanel x:Name="EqPill" Orientation="Horizontal" VerticalAlignment="Center" Cursor="Hand">
+                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Height="12" Margin="0,0,7,0">
+                        <Border x:Name="EqBar1" Width="2.5" Height="12" CornerRadius="1.2" Background="#FF6B95" VerticalAlignment="Bottom" Margin="0,0,2,0" RenderTransformOrigin="0.5,1">
+                          <Border.RenderTransform><ScaleTransform x:Name="EqScale1" ScaleY="0.45"/></Border.RenderTransform>
+                        </Border>
+                        <Border x:Name="EqBar2" Width="2.5" Height="12" CornerRadius="1.2" Background="#FF8A54" VerticalAlignment="Bottom" Margin="0,0,2,0" RenderTransformOrigin="0.5,1">
+                          <Border.RenderTransform><ScaleTransform x:Name="EqScale2" ScaleY="0.90"/></Border.RenderTransform>
+                        </Border>
+                        <Border x:Name="EqBar3" Width="2.5" Height="12" CornerRadius="1.2" Background="#FFFFFF" VerticalAlignment="Bottom" RenderTransformOrigin="0.5,1">
+                          <Border.RenderTransform><ScaleTransform x:Name="EqScale3" ScaleY="0.60"/></Border.RenderTransform>
+                        </Border>
+                      </StackPanel>
+                      <TextBlock x:Name="NowPlayingText" Text="GTA VI - Drop" FontSize="10.5" FontWeight="SemiBold" Foreground="#E4ECF8" VerticalAlignment="Center"/>
+                    </StackPanel>
+                  </StackPanel>
+                  <Border x:Name="ReelProgressTrack" Height="2" CornerRadius="1" Background="#22FFFFFF" Margin="0,4,0,0">
+                    <Border x:Name="ReelProgressFill" Height="2" CornerRadius="1" HorizontalAlignment="Stretch" RenderTransformOrigin="0,0.5" Background="{StaticResource Accent}">
+                      <Border.RenderTransform><ScaleTransform x:Name="ReelProgressScale" ScaleX="0"/></Border.RenderTransform>
+                    </Border>
+                  </Border>
+                </StackPanel>
+              </Border>
+
+              <!-- Bottom-Left Liquid Glass Play Dock -->
+              <StackPanel x:Name="HeroPlayDock" VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="28,0,0,28">
+                <StackPanel.RenderTransform><TranslateTransform x:Name="HeroDockSlide" Y="0"/></StackPanel.RenderTransform>
+                <Border x:Name="HeroProfilePill" HorizontalAlignment="Left" CornerRadius="11" Padding="11,5" Background="#880B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,0,11" Cursor="Hand">
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="6" Height="6" Margin="0,0,8,0">
+                      <Ellipse.Fill><SolidColorBrush x:Name="HeroProfileDotBrush" Color="#FF6B95"/></Ellipse.Fill>
+                    </Ellipse>
+                    <TextBlock x:Name="HeroSummary" Text="Series X  |  1440p  |  DLSS  |  FG 2X" FontSize="11" FontWeight="SemiBold" Foreground="#EFF4FC"/>
+                    <TextBlock Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="9" Foreground="#A8B5CC" VerticalAlignment="Center" Margin="8,1,0,0"/>
+                  </StackPanel>
+                </Border>
+                <StackPanel Orientation="Horizontal">
+                  <Grid Width="264" Height="54">
+                    <Button x:Name="PlayButton" Style="{StaticResource Primary}" Width="264" Height="54">
                       <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                        <TextBlock Uid="auto.apply" FontWeight="Bold" FontSize="12.5"/>
+                        <TextBlock x:Name="PlayGlyph" Text="&#xE768;" FontFamily="Segoe MDL2 Assets" FontSize="16" VerticalAlignment="Center" Margin="0,0,12,0" Foreground="White"/>
+                        <TextBlock x:Name="PlayText" FontSize="16" FontWeight="Bold" VerticalAlignment="Center" Foreground="White"/>
                       </StackPanel>
                     </Button>
-                    <TextBlock x:Name="AutoApplied" FontSize="10.5" Foreground="#E4D8F0" HorizontalAlignment="Center" Margin="0,6,0,0"/>
-                  </StackPanel>
-                </Grid>
-              </Border>
-              <Grid Margin="0,16,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <StackPanel>
-                  <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                      <TextBlock Uid="auto.pc_title" Style="{StaticResource Caption}"/>
-                      <Grid x:Name="PcTable"/>
-                    </StackPanel>
-                  </Border>
-                  <Border Style="{StaticResource Card}" Margin="0,16,0,0">
-                    <StackPanel>
-                      <TextBlock Uid="auto.todo_title" Style="{StaticResource Caption}"/>
-                      <StackPanel x:Name="TodoList"/>
-                    </StackPanel>
-                  </Border>
-                </StackPanel>
-                <StackPanel Grid.Column="2">
-                  <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                      <TextBlock Uid="auto.why_title" Style="{StaticResource Caption}"/>
-                      <StackPanel x:Name="ReasonList"/>
-                      <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                        <Button x:Name="AutoReset" Style="{StaticResource Ghost}" Uid="auto.reset_adjust"/>
-                        <Button x:Name="AutoDetails" Style="{StaticResource Ghost}" Uid="auto.details"/>
-                      </StackPanel>
-                      <TextBox x:Name="RigDetails" Margin="0,10,0,0" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11" Visibility="Collapsed" MaxHeight="240" VerticalScrollBarVisibility="Auto"/>
-                    </StackPanel>
-                  </Border>
-                </StackPanel>
-              </Grid>
-            </StackPanel>
-          </ScrollViewer>
-
-          <ScrollViewer x:Name="PageSettings" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
-            <StackPanel Margin="24,6,24,24">
-              <Border x:Name="AutoBanner" CornerRadius="9" Padding="14,10" BorderBrush="#C03A8A" BorderThickness="1" Background="#2A1030">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" Foreground="#F05AA8" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                  <TextBlock x:Name="AutoBannerText" Grid.Column="1" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                  <Button x:Name="AutoBannerButton" Grid.Column="2" Style="{StaticResource Ghost}" Uid="set.auto_again" Margin="10,0,0,0" Visibility="Collapsed"/>
-                </Grid>
-              </Border>
-              <Grid Margin="0,14,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <Border Style="{StaticResource Card}" VerticalAlignment="Top">
-                  <StackPanel>
-                    <TextBlock Uid="set.profile" Style="{StaticResource Caption}"/>
-                    <TextBlock Uid="set.console" FontSize="12.5" Margin="0,0,0,6"/>
-                    <WrapPanel x:Name="ConsoleRow"/>
-                    <StackPanel x:Name="ResBlock">
-                      <TextBlock Uid="set.res" FontSize="12.5" Margin="0,8,0,6"/>
-                      <WrapPanel x:Name="ResRow"/>
-                    </StackPanel>
-                    <TextBlock Uid="set.dlss" FontSize="12.5" Margin="0,8,0,6"/>
-                    <WrapPanel x:Name="DlssRow"/>
-                    <Grid x:Name="DlssHintRow" Margin="0,0,0,4">
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                      <TextBlock x:Name="DlssHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                      <ContentControl x:Name="DlssInstallSlot" Grid.Column="1" Margin="8,0,0,0"/>
+                    <Grid IsHitTestVisible="False">
+                      <Grid.Clip><RectangleGeometry Rect="0,0,264,54" RadiusX="27" RadiusY="27"/></Grid.Clip>
+                      <Rectangle x:Name="PlayShimmer" Width="76" Height="84" Opacity="0" Margin="-110,-15,0,0" HorizontalAlignment="Left">
+                        <Rectangle.RenderTransform>
+                          <TransformGroup>
+                            <SkewTransform AngleX="-24"/>
+                            <TranslateTransform x:Name="PlayShimmerX" X="0"/>
+                          </TransformGroup>
+                        </Rectangle.RenderTransform>
+                        <Rectangle.Fill>
+                          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                            <GradientStop Color="#00FFFFFF" Offset="0"/>
+                            <GradientStop Color="#44FFFFFF" Offset="0.5"/>
+                            <GradientStop Color="#00FFFFFF" Offset="1"/>
+                          </LinearGradientBrush>
+                        </Rectangle.Fill>
+                      </Rectangle>
                     </Grid>
-                    <TextBlock x:Name="FgLabel" FontSize="12.5" Margin="0,8,0,6"/>
-                    <WrapPanel x:Name="FgRow"/>
-                    <WrapPanel x:Name="FgTypeRow"/>
-                    <TextBlock Uid="set.fps" FontSize="12.5" Margin="0,8,0,6"/>
-                    <WrapPanel x:Name="FpsRow"/>
-                    <TextBlock Uid="set.rt" FontSize="12.5" Margin="0,8,0,6"/>
-                    <WrapPanel x:Name="RtRow"/>
-                    <TextBlock x:Name="RtHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,4"/>
-                    <Rectangle Height="1" Fill="#2A2040" Margin="0,10,0,8"/>
-                    <CheckBox x:Name="PreloadCheck" Style="{StaticResource Check}" Uid="set.preload"/>
-                    <CheckBox x:Name="CloseAppsCheck" Style="{StaticResource Check}"/>
-                    <CheckBox x:Name="CsvCheck" Style="{StaticResource Check}" Uid="set.csv"/>
-                  </StackPanel>
-                </Border>
-                <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
-                  <StackPanel>
-                    <TextBlock Uid="set.configs" Style="{StaticResource Caption}"/>
-                    <WrapPanel x:Name="ConfigRow"/>
-                    <TextBlock x:Name="ConfigHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,6"/>
-                    <Grid Margin="0,0,0,14">
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                      <TextBox x:Name="ConfigName"/>
-                      <Button x:Name="ConfigSave" Grid.Column="1" Style="{StaticResource Ghost}" Uid="set.config_save" Margin="8,0,0,0"/>
-                      <Button x:Name="ConfigDelete" Grid.Column="2" Style="{StaticResource Ghost}" Uid="set.config_delete" Margin="8,0,0,0"/>
-                    </Grid>
-                    <TextBlock Uid="set.packs_title" Style="{StaticResource Caption}"/>
-                    <StackPanel x:Name="PackList"/>
-                    <TextBlock Uid="set.extra" FontSize="12" Margin="0,12,0,6"/>
-                    <TextBox x:Name="ExtraBox" FontFamily="Consolas"/>
-                    <TextBlock Uid="set.command" FontSize="12" Margin="0,12,0,6"/>
-                    <TextBox x:Name="CommandBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="10.5" Foreground="#B4A8C8" MaxHeight="120" VerticalScrollBarVisibility="Auto"/>
-                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                      <Button x:Name="CopyCommand" Style="{StaticResource Ghost}" Uid="set.copy"/>
-                    </StackPanel>
-                  </StackPanel>
-                </Border>
-              </Grid>
-            </StackPanel>
-          </ScrollViewer>
-
-          <Grid x:Name="PageStats" Margin="24,6,24,24" Visibility="Collapsed">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <Border Style="{StaticResource Card}">
-              <Grid>
-                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                <TextBlock Uid="stats.runs" Style="{StaticResource Caption}"/>
-                <ListBox x:Name="RunList" Grid.Row="1" FontFamily="Consolas" FontSize="11.5"/>
-                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
-                  <Button x:Name="OpenLogs" Style="{StaticResource Ghost}" Uid="stats.open_logs"/>
-                  <Button x:Name="OpenGame" Style="{StaticResource Ghost}" Uid="stats.open_game"/>
-                  <Button x:Name="RefreshRuns" Style="{StaticResource Ghost}" FontFamily="Segoe MDL2 Assets" Content="&#xE72C;"/>
+                  </Grid>
+                  <Button x:Name="PlayGear" Style="{StaticResource GlassCircle}" Width="54" Height="54" Margin="12,0,0,0" FontFamily="Segoe MDL2 Assets" FontSize="18" Content="&#xE713;"/>
                 </StackPanel>
-              </Grid>
-            </Border>
-            <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
-              <StackPanel>
-                <TextBlock Uid="stats.analysis_title" Style="{StaticResource Caption}"/>
-                <Border Background="#100B19" CornerRadius="7" Padding="12,10">
-                  <TextBlock x:Name="Analysis" FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap" Foreground="#D8CFE8"/>
+                <Border CornerRadius="12" Padding="12,8" Margin="0,12,0,0" Background="#8A0B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" MaxWidth="430" HorizontalAlignment="Left">
+                  <StackPanel>
+                    <TextBlock x:Name="HomeInfo" FontSize="11" Foreground="#CBD5E8"/>
+                    <TextBlock x:Name="HomeStatus" FontSize="11.5" FontWeight="SemiBold" Foreground="#FF9EB6" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
                 </Border>
               </StackPanel>
-            </Border>
-          </Grid>
 
-          <ScrollViewer x:Name="PageSystem" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
-            <StackPanel Margin="24,6,24,24">
-              <Border Style="{StaticResource Card}">
-                <StackPanel>
-                  <TextBlock Uid="sys.paths" Style="{StaticResource Caption}"/>
-                  <TextBlock Uid="sys.game" FontSize="12"/>
-                  <Grid Margin="0,4,0,10">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="GamePath" IsReadOnly="True"/>
-                    <Button x:Name="BrowseGame" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
-                  </Grid>
-                  <TextBlock Uid="sys.darner" FontSize="12"/>
-                  <Grid Margin="0,4,0,10">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="DarnerPath" IsReadOnly="True"/>
-                    <Button x:Name="BrowseDarner" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
-                    <Button x:Name="GetDarner" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.get_darner" Margin="8,0,0,0" Visibility="Collapsed"/>
-                  </Grid>
-                  <Grid Margin="0,-4,0,10">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock x:Name="DarnerOrigin" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center"/>
-                    <Button x:Name="UseSourceBuild" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_source" Margin="8,0,0,0" Visibility="Collapsed"/>
-                  </Grid>
-                  <Grid x:Name="NearbyRow" Margin="0,-4,0,10" Visibility="Collapsed">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock x:Name="NearbyText" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6FD36A"/>
-                    <Button x:Name="UseNearby" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_nearby" Margin="8,0,0,0"/>
-                  </Grid>
-                  <TextBlock Uid="sys.saves" FontSize="12"/>
-                  <Grid Margin="0,4,0,4">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SavesPath" IsReadOnly="True"/>
-                    <Button x:Name="BrowseSaves" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
-                    <Button x:Name="DefaultSaves" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.saves_reset" Margin="8,0,0,0" Visibility="Collapsed"/>
-                  </Grid>
-                  <TextBlock x:Name="SavesWhy" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,10"/>
-                  <TextBlock x:Name="HomePath" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
-                </StackPanel>
-              </Border>
-              <Grid Margin="0,16,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <Border Style="{StaticResource Card}" VerticalAlignment="Top">
-                  <StackPanel>
+              <!-- Bottom-Right Two Real Frosted Liquid Glass Telemetry Cards (GPU cached + cursor spotlight + lift) -->
+              <StackPanel x:Name="HeroCardsRow" Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,26,28">
+                <StackPanel.RenderTransform><TranslateTransform x:Name="HeroCardsSlide" Y="0"/></StackPanel.RenderTransform>
+                <Grid x:Name="CardRun" Width="202" Height="130" Margin="0,0,14,0" Cursor="Hand" RenderTransformOrigin="0.5,0.5">
+                  <Grid.RenderTransform><TransformGroup><ScaleTransform ScaleX="1" ScaleY="1"/><TranslateTransform X="0" Y="0"/></TransformGroup></Grid.RenderTransform>
+                  <Grid.Clip><RectangleGeometry Rect="0,0,202,130" RadiusX="18" RadiusY="18"/></Grid.Clip>
+                  <Canvas IsHitTestVisible="False">
+                    <Image x:Name="CardRunBlur" Width="1180" Height="720" Canvas.Left="-736" Canvas.Top="-562" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
+                      <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+                      <Image.Effect><BlurEffect Radius="28" RenderingBias="Performance"/></Image.Effect>
+                    </Image>
+                    <Image x:Name="CardRunBlurB" Width="1180" Height="720" Canvas.Left="-736" Canvas.Top="-562" Stretch="UniformToFill" Opacity="0" RenderOptions.BitmapScalingMode="LowQuality">
+                      <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+                      <Image.Effect><BlurEffect Radius="28" RenderingBias="Performance"/></Image.Effect>
+                    </Image>
+                  </Canvas>
+                  <Rectangle Fill="#8E0D111C" IsHitTestVisible="False"/>
+                  <Rectangle Fill="{StaticResource GlassTopSheen}" IsHitTestVisible="False"/>
+                  <Rectangle x:Name="CardRunSheen" Opacity="0" IsHitTestVisible="False">
+                    <Rectangle.Fill>
+                      <RadialGradientBrush x:Name="CardRunSheenBrush" Center="0.5,0.5" GradientOrigin="0.5,0.5" RadiusX="0.7" RadiusY="0.7">
+                        <GradientStop Color="#2EFFFFFF" Offset="0"/>
+                        <GradientStop Color="#00FFFFFF" Offset="1"/>
+                      </RadialGradientBrush>
+                    </Rectangle.Fill>
+                  </Rectangle>
+                  <Ellipse Width="120" Height="90" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-35,-25,0" IsHitTestVisible="False" Opacity="0.34">
+                    <Ellipse.Fill>
+                      <RadialGradientBrush><GradientStop x:Name="CardRunGlowStop" Color="#FF4D7D" Offset="0"/><GradientStop Color="#00000000" Offset="1"/></RadialGradientBrush>
+                    </Ellipse.Fill>
+                  </Ellipse>
+                  <Border x:Name="CardRunBorder" CornerRadius="18" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Padding="16,14">
                     <Grid>
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                      <TextBlock Uid="sys.components" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
-                      <Button x:Name="DriverLink" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.driver" Margin="8,0,0,8" Visibility="Collapsed"/>
-                      <Button x:Name="InstallMissing" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.install_missing" Margin="8,0,0,8" Visibility="Collapsed"/>
+                      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="22" Height="3" CornerRadius="1.5" Background="#FF5E88" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock Uid="home.last_run" FontSize="10.5" FontWeight="Bold" Foreground="#C4CEE2"/>
+                      </StackPanel>
+                      <TextBlock x:Name="RunBig" Grid.Row="1" FontSize="29" FontWeight="Bold" Foreground="White" VerticalAlignment="Center" Margin="0,2,0,0"/>
+                      <TextBlock x:Name="RunSub" Grid.Row="2" FontSize="10.5" Foreground="#B4C0D6" TextWrapping="Wrap"/>
                     </Grid>
-                    <Border x:Name="InstallPanel" CornerRadius="8" Padding="10,8" Margin="0,0,0,8" Background="#24163A" BorderBrush="#6A2A7A" BorderThickness="1" Visibility="Collapsed">
+                  </Border>
+                </Grid>
+
+                <Grid x:Name="CardFg" Width="202" Height="130" Cursor="Hand" RenderTransformOrigin="0.5,0.5">
+                  <Grid.RenderTransform><TransformGroup><ScaleTransform ScaleX="1" ScaleY="1"/><TranslateTransform X="0" Y="0"/></TransformGroup></Grid.RenderTransform>
+                  <Grid.Clip><RectangleGeometry Rect="0,0,202,130" RadiusX="18" RadiusY="18"/></Grid.Clip>
+                  <Canvas IsHitTestVisible="False">
+                    <Image x:Name="CardFgBlur" Width="1180" Height="720" Canvas.Left="-952" Canvas.Top="-562" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
+                      <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+                      <Image.Effect><BlurEffect Radius="28" RenderingBias="Performance"/></Image.Effect>
+                    </Image>
+                    <Image x:Name="CardFgBlurB" Width="1180" Height="720" Canvas.Left="-952" Canvas.Top="-562" Stretch="UniformToFill" Opacity="0" RenderOptions.BitmapScalingMode="LowQuality">
+                      <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+                      <Image.Effect><BlurEffect Radius="28" RenderingBias="Performance"/></Image.Effect>
+                    </Image>
+                  </Canvas>
+                  <Rectangle Fill="#8E0D111C" IsHitTestVisible="False"/>
+                  <Rectangle Fill="{StaticResource GlassTopSheen}" IsHitTestVisible="False"/>
+                  <Rectangle x:Name="CardFgSheen" Opacity="0" IsHitTestVisible="False">
+                    <Rectangle.Fill>
+                      <RadialGradientBrush x:Name="CardFgSheenBrush" Center="0.5,0.5" GradientOrigin="0.5,0.5" RadiusX="0.7" RadiusY="0.7">
+                        <GradientStop Color="#2EFFFFFF" Offset="0"/>
+                        <GradientStop Color="#00FFFFFF" Offset="1"/>
+                      </RadialGradientBrush>
+                    </Rectangle.Fill>
+                  </Rectangle>
+                  <Ellipse Width="120" Height="90" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-35,-25,0" IsHitTestVisible="False" Opacity="0.36">
+                    <Ellipse.Fill>
+                      <RadialGradientBrush><GradientStop x:Name="CardFgGlowStop" Color="#FF8A54" Offset="0"/><GradientStop Color="#00000000" Offset="1"/></RadialGradientBrush>
+                    </Ellipse.Fill>
+                  </Ellipse>
+                  <Border x:Name="CardFgBorder" CornerRadius="18" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Padding="16,14">
+                    <Grid>
+                      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="22" Height="3" CornerRadius="1.5" Background="#FF8A54" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock Uid="home.auto_card" FontSize="10.5" FontWeight="Bold" Foreground="#FFB48C"/>
+                      </StackPanel>
+                      <TextBlock x:Name="FgBig" Grid.Row="1" FontSize="29" FontWeight="Bold" Foreground="White" VerticalAlignment="Center" Margin="0,2,0,0"/>
+                      <TextBlock x:Name="FgSub" Grid.Row="2" FontSize="10.5" Foreground="#C8D2E6" TextWrapping="Wrap"/>
+                    </Grid>
+                  </Border>
+                </Grid>
+              </StackPanel>
+            </Grid>
+
+            <!-- PAGE: AUTO-CONFIG -->
+            <ScrollViewer x:Name="PageAuto" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel Margin="20,10,16,20">
+                <Border CornerRadius="16" Padding="22,18" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+                  <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.4">
+                      <GradientStop Color="#AA221226" Offset="0"/>
+                      <GradientStop Color="#AA4D1838" Offset="0.55"/>
+                      <GradientStop Color="#AA9A2E4B" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Border.Background>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel>
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#FF8DA8" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <TextBlock Uid="auto.title" FontSize="20" FontWeight="Bold" Foreground="White"/>
+                      </StackPanel>
+                      <TextBlock Uid="auto.desc" FontSize="12" Foreground="#E4EBF8" TextWrapping="Wrap" Margin="0,6,0,10" MaxWidth="500" HorizontalAlignment="Left"/>
+                      <CheckBox x:Name="AutoOnLaunch" Style="{StaticResource Check}" Uid="auto.on_launch"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <Button x:Name="AutoApply" Style="{StaticResource Ghost}" Height="44" MinWidth="200" Margin="0">
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                          <TextBlock Uid="auto.apply" FontWeight="Bold" FontSize="12.5"/>
+                        </StackPanel>
+                      </Button>
+                      <TextBlock x:Name="AutoApplied" FontSize="10.5" Foreground="#DCE4F4" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                    </StackPanel>
+                  </Grid>
+                </Border>
+                <Grid Margin="0,14,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <StackPanel>
+                    <Border Style="{StaticResource Card}">
                       <StackPanel>
-                        <TextBlock x:Name="InstallText" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                        <ProgressBar x:Name="InstallBar" Height="6" Margin="0,6,0,4" Minimum="0" Maximum="100" Foreground="#F05AA8" Background="#1A1228" BorderThickness="0"/>
-                        <TextBlock x:Name="InstallLine" FontSize="10.5" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Uid="auto.pc_title" Style="{StaticResource Caption}"/>
+                        <Grid x:Name="PcTable"/>
                       </StackPanel>
                     </Border>
-                    <StackPanel x:Name="ComponentList"/>
+                    <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                      <StackPanel>
+                        <TextBlock Uid="auto.todo_title" Style="{StaticResource Caption}"/>
+                        <StackPanel x:Name="TodoList"/>
+                      </StackPanel>
+                    </Border>
                   </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <Border Style="{StaticResource Card}">
+                      <StackPanel>
+                        <TextBlock Uid="auto.why_title" Style="{StaticResource Caption}"/>
+                        <StackPanel x:Name="ReasonList"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                          <Button x:Name="AutoReset" Style="{StaticResource Ghost}" Uid="auto.reset_adjust"/>
+                          <Button x:Name="AutoDetails" Style="{StaticResource Ghost}" Uid="auto.details"/>
+                        </StackPanel>
+                        <TextBox x:Name="RigDetails" Margin="0,10,0,0" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11" Visibility="Collapsed" MaxHeight="240" VerticalScrollBarVisibility="Auto"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- PAGE: SETTINGS -->
+            <ScrollViewer x:Name="PageSettings" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel Margin="20,10,16,20">
+                <Border x:Name="AutoBanner" CornerRadius="14" Padding="16,11" BorderBrush="#64FF6B95" BorderThickness="1" Background="#86241224">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" Foreground="#FF7A9A" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <TextBlock x:Name="AutoBannerText" Grid.Column="1" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Button x:Name="AutoBannerButton" Grid.Column="2" Style="{StaticResource Ghost}" Uid="set.auto_again" Margin="10,0,0,0" Visibility="Collapsed"/>
+                  </Grid>
                 </Border>
-                <StackPanel Grid.Column="2">
-                  <Border Style="{StaticResource Card}">
+                <Grid Margin="0,14,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Border Style="{StaticResource Card}" VerticalAlignment="Top">
                     <StackPanel>
-                      <TextBlock Uid="sys.processes" Style="{StaticResource Caption}"/>
-                      <TextBlock x:Name="ProcessText" FontSize="12" TextWrapping="Wrap" Foreground="#D8CFE8"/>
+                      <TextBlock Uid="set.profile" Style="{StaticResource Caption}"/>
+                      <TextBlock Uid="set.console" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,0,0,6"/>
+                      <WrapPanel x:Name="ConsoleRow"/>
+                      <StackPanel x:Name="ResBlock">
+                        <TextBlock Uid="set.res" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
+                        <WrapPanel x:Name="ResRow"/>
+                      </StackPanel>
+                      <TextBlock Uid="set.dlss" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
+                      <WrapPanel x:Name="DlssRow"/>
+                      <Grid x:Name="DlssHintRow" Margin="0,0,0,4">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock x:Name="DlssHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                        <ContentControl x:Name="DlssInstallSlot" Grid.Column="1" Margin="8,0,0,0"/>
+                      </Grid>
+                      <TextBlock x:Name="FgLabel" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
+                      <WrapPanel x:Name="FgRow"/>
+                      <WrapPanel x:Name="FgTypeRow"/>
+                      <TextBlock Uid="set.fps" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
+                      <WrapPanel x:Name="FpsRow"/>
+                      <TextBlock Uid="set.rt" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
+                      <WrapPanel x:Name="RtRow"/>
+                      <TextBlock x:Name="RtHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                      <Rectangle Height="1" Fill="#22FFFFFF" Margin="0,12,0,10"/>
+                      <CheckBox x:Name="PreloadCheck" Style="{StaticResource Check}" Uid="set.preload"/>
+                      <CheckBox x:Name="CloseAppsCheck" Style="{StaticResource Check}"/>
+                      <CheckBox x:Name="CsvCheck" Style="{StaticResource Check}" Uid="set.csv"/>
+                    </StackPanel>
+                  </Border>
+                  <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+                    <StackPanel>
+                      <TextBlock Uid="set.configs" Style="{StaticResource Caption}"/>
+                      <WrapPanel x:Name="ConfigRow"/>
+                      <TextBlock x:Name="ConfigHint" FontSize="10.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                      <Grid Margin="0,0,0,16">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBox x:Name="ConfigName"/>
+                        <Button x:Name="ConfigSave" Grid.Column="1" Style="{StaticResource Ghost}" Uid="set.config_save" Margin="8,0,0,0"/>
+                        <Button x:Name="ConfigDelete" Grid.Column="2" Style="{StaticResource Ghost}" Uid="set.config_delete" Margin="8,0,0,0"/>
+                      </Grid>
+                      <TextBlock Uid="set.packs_title" Style="{StaticResource Caption}"/>
+                      <StackPanel x:Name="PackList"/>
+                      <TextBlock Uid="set.extra" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,12,0,6"/>
+                      <TextBox x:Name="ExtraBox" FontFamily="Consolas"/>
+                      <TextBlock Uid="set.command" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,12,0,6"/>
+                      <TextBox x:Name="CommandBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="10.5" Foreground="#B8C4DA" MaxHeight="120" VerticalScrollBarVisibility="Auto"/>
                       <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                        <Button x:Name="EndLeftover" Style="{StaticResource Ghost}" Uid="sys.end_leftover"/>
-                        <Button x:Name="RefreshPc" Style="{StaticResource Ghost}" Uid="sys.refresh"/>
+                        <Button x:Name="CopyCommand" Style="{StaticResource Ghost}" Uid="set.copy"/>
                       </StackPanel>
                     </StackPanel>
                   </Border>
-                  <Border Style="{StaticResource Card}" Margin="0,16,0,0">
-                    <StackPanel>
-                      <TextBlock Uid="sys.maintenance" Style="{StaticResource Caption}"/>
-                      <WrapPanel>
-                        <Button x:Name="OpenHome" Style="{StaticResource Ghost}" Uid="sys.open_home" Margin="0,0,8,8"/>
-                        <Button x:Name="OpenSettingsFile" Style="{StaticResource Ghost}" Uid="sys.open_settings" Margin="0,0,8,8"/>
-                        <Button x:Name="ClearShaders" Style="{StaticResource Ghost}" Uid="sys.clear_shaders" Margin="0,0,8,8"/>
-                      </WrapPanel>
-                      <TextBlock Uid="sys.updates" FontSize="12" Margin="0,8,0,4"/>
-                      <TextBlock x:Name="VersionText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
-                      <Grid Margin="0,6,0,0">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                        <CheckBox x:Name="AutoUpdate" Style="{StaticResource Check}" Uid="sys.auto_update" VerticalAlignment="Center"/>
-                        <Button x:Name="UpdateNow" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.update_now" Margin="8,0,0,0"/>
-                      </Grid>
-                      <CheckBox x:Name="BetaChannel" Style="{StaticResource Check}" Uid="sys.beta" Margin="0,8,0,0"/>
-                      <TextBlock Uid="sys.beta_note" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
-                      <TextBlock Uid="sys.language" FontSize="12" Margin="0,8,0,6"/>
-                      <WrapPanel x:Name="LanguageRow"/>
-                    </StackPanel>
+                </Grid>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- PAGE: STATS -->
+            <Grid x:Name="PageStats" Margin="20,10,16,20" Visibility="Collapsed">
+              <Grid.RenderTransform><TranslateTransform Y="0"/></Grid.RenderTransform>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource Card}">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock Uid="stats.runs" Style="{StaticResource Caption}"/>
+                  <ListBox x:Name="RunList" Grid.Row="1" FontFamily="Consolas" FontSize="11.5"/>
+                  <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
+                    <Button x:Name="OpenLogs" Style="{StaticResource Ghost}" Uid="stats.open_logs"/>
+                    <Button x:Name="OpenGame" Style="{StaticResource Ghost}" Uid="stats.open_game"/>
+                    <Button x:Name="RefreshRuns" Style="{StaticResource Ghost}" FontFamily="Segoe MDL2 Assets" Content="&#xE72C;"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+              <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+                <StackPanel>
+                  <TextBlock Uid="stats.analysis_title" Style="{StaticResource Caption}"/>
+                  <Border Background="#96090D16" BorderBrush="#26FFFFFF" BorderThickness="1" CornerRadius="12" Padding="14,12">
+                    <TextBlock x:Name="Analysis" FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap" Foreground="#E4EBF8"/>
                   </Border>
                 </StackPanel>
-              </Grid>
-            </StackPanel>
-          </ScrollViewer>
+              </Border>
+            </Grid>
 
-          <Border x:Name="Busy" Background="#C80D0A14" Visibility="Collapsed">
-            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-              <TextBlock Text="&#xE895;" FontFamily="Segoe MDL2 Assets" FontSize="26" HorizontalAlignment="Center" Foreground="#F05AA8"/>
-              <TextBlock x:Name="BusyText" FontSize="13" Margin="0,10,0,0" HorizontalAlignment="Center"/>
-            </StackPanel>
-          </Border>
+            <!-- PAGE: SYSTEM -->
+            <ScrollViewer x:Name="PageSystem" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel Margin="20,10,16,20">
+                <Border Style="{StaticResource Card}">
+                  <StackPanel>
+                    <TextBlock Uid="sys.paths" Style="{StaticResource Caption}"/>
+                    <TextBlock Uid="sys.game" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0"/>
+                    <Grid Margin="0,5,0,12">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBox x:Name="GamePath" IsReadOnly="True"/>
+                      <Button x:Name="BrowseGame" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                    </Grid>
+                    <TextBlock Uid="sys.darner" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0"/>
+                    <Grid Margin="0,5,0,10">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBox x:Name="DarnerPath" IsReadOnly="True"/>
+                      <Button x:Name="BrowseDarner" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                      <Button x:Name="GetDarner" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.get_darner" Margin="8,0,0,0" Visibility="Collapsed"/>
+                    </Grid>
+                    <Grid Margin="0,-2,0,12">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock x:Name="DarnerOrigin" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                      <Button x:Name="UseSourceBuild" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_source" Margin="8,0,0,0" Visibility="Collapsed"/>
+                    </Grid>
+                    <Grid x:Name="NearbyRow" Margin="0,-2,0,12" Visibility="Collapsed">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock x:Name="NearbyText" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#34D399"/>
+                      <Button x:Name="UseNearby" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.use_nearby" Margin="8,0,0,0"/>
+                    </Grid>
+                    <TextBlock Uid="sys.saves" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0"/>
+                    <Grid Margin="0,5,0,5">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBox x:Name="SavesPath" IsReadOnly="True"/>
+                      <Button x:Name="BrowseSaves" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.browse" Margin="8,0,0,0"/>
+                      <Button x:Name="DefaultSaves" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.saves_reset" Margin="8,0,0,0" Visibility="Collapsed"/>
+                    </Grid>
+                    <TextBlock x:Name="SavesWhy" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                    <TextBlock x:Name="HomePath" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </Border>
+                <Grid Margin="0,14,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Border Style="{StaticResource Card}" VerticalAlignment="Top">
+                    <StackPanel>
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Uid="sys.components" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                        <Button x:Name="DriverLink" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.driver" Margin="8,0,0,8" Visibility="Collapsed"/>
+                        <Button x:Name="InstallMissing" Grid.Column="2" Style="{StaticResource Ghost}" Uid="sys.install_missing" Margin="8,0,0,8" Visibility="Collapsed"/>
+                      </Grid>
+                      <Border x:Name="InstallPanel" CornerRadius="12" Padding="12,10" Margin="0,0,0,10" Background="#6C2A142C" BorderBrush="#64FF6B95" BorderThickness="1" Visibility="Collapsed">
+                        <StackPanel>
+                          <TextBlock x:Name="InstallText" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                          <ProgressBar x:Name="InstallBar" Height="6" Margin="0,6,0,4" Minimum="0" Maximum="100" Foreground="#FF5E88" Background="#28FFFFFF" BorderThickness="0"/>
+                          <TextBlock x:Name="InstallLine" FontSize="10.5" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                      </Border>
+                      <StackPanel x:Name="ComponentList"/>
+                    </StackPanel>
+                  </Border>
+                  <StackPanel Grid.Column="2">
+                    <Border Style="{StaticResource Card}">
+                      <StackPanel>
+                        <TextBlock Uid="sys.processes" Style="{StaticResource Caption}"/>
+                        <TextBlock x:Name="ProcessText" FontSize="12" TextWrapping="Wrap" Foreground="#DCE3F0"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                          <Button x:Name="EndLeftover" Style="{StaticResource Ghost}" Uid="sys.end_leftover"/>
+                          <Button x:Name="RefreshPc" Style="{StaticResource Ghost}" Uid="sys.refresh"/>
+                        </StackPanel>
+                      </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                      <StackPanel>
+                        <TextBlock Uid="sys.maintenance" Style="{StaticResource Caption}"/>
+                        <WrapPanel>
+                          <Button x:Name="OpenHome" Style="{StaticResource Ghost}" Uid="sys.open_home" Margin="0,0,8,8"/>
+                          <Button x:Name="OpenSettingsFile" Style="{StaticResource Ghost}" Uid="sys.open_settings" Margin="0,0,8,8"/>
+                          <Button x:Name="ClearShaders" Style="{StaticResource Ghost}" Uid="sys.clear_shaders" Margin="0,0,8,8"/>
+                        </WrapPanel>
+                        <TextBlock Uid="sys.updates" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,8,0,4"/>
+                        <TextBlock x:Name="VersionText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+                        <Grid Margin="0,6,0,0">
+                          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                          <CheckBox x:Name="AutoUpdate" Style="{StaticResource Check}" Uid="sys.auto_update" VerticalAlignment="Center"/>
+                          <Button x:Name="UpdateNow" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.update_now" Margin="8,0,0,0"/>
+                        </Grid>
+                        <CheckBox x:Name="BetaChannel" Style="{StaticResource Check}" Uid="sys.beta" Margin="0,8,0,0"/>
+                        <TextBlock Uid="sys.beta_note" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
+                        <TextBlock Uid="sys.language" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
+                        <WrapPanel x:Name="LanguageRow"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- Frosted Busy Overlay -->
+            <Border x:Name="Busy" Background="#A0070910" Visibility="Collapsed">
+              <Border HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="18" Padding="32,24" Background="#CC0F1422" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                  <TextBlock Text="&#xE895;" FontFamily="Segoe MDL2 Assets" FontSize="26" HorizontalAlignment="Center" Foreground="#FF6B95"/>
+                  <TextBlock x:Name="BusyText" FontSize="13" FontWeight="SemiBold" Margin="0,10,0,0" HorizontalAlignment="Center"/>
+                </StackPanel>
+              </Border>
+            </Border>
+          </Grid>
         </Grid>
+      </Grid>
+
+      <!-- Layer 2.5: Cinema Mode Exit Hint Pill (click anywhere or press Esc/F to return) -->
+      <Grid x:Name="CinemaExitLayer" Visibility="Collapsed" Opacity="0" Background="#01000000" Cursor="Hand">
+        <Border HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,26" CornerRadius="16" Padding="16,8" Background="#900B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Ellipse Width="7" Height="7" Fill="#FF6B95" Margin="0,0,9,0"/>
+            <TextBlock x:Name="CinemaExitText" Uid="home.cinema_hint" FontSize="11.5" FontWeight="SemiBold" Foreground="#EEF3FC"/>
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <!-- Layer 3: Full-Window Cinematic Liquid Glass Launch Sequence Overlay -->
+      <Grid x:Name="LaunchOverlay" Visibility="Collapsed" Opacity="0">
+        <Image x:Name="LaunchBlur" Margin="-28" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
+          <Image.CacheMode><BitmapCache RenderAtScale="1" EnableClearType="False"/></Image.CacheMode>
+          <Image.Effect><BlurEffect Radius="44" RenderingBias="Performance"/></Image.Effect>
+        </Image>
+        <Rectangle Fill="#CA070A12"/>
+        <Ellipse Width="640" Height="640" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.36" IsHitTestVisible="False">
+          <Ellipse.Fill>
+            <RadialGradientBrush>
+              <GradientStop Color="#FF4D7D" Offset="0"/>
+              <GradientStop Color="#44FF8A54" Offset="0.45"/>
+              <GradientStop Color="#00000000" Offset="1"/>
+            </RadialGradientBrush>
+          </Ellipse.Fill>
+        </Ellipse>
+        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+          <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+            <Ellipse x:Name="LaunchRing1" Width="168" Height="168" Stroke="#CCFF6B95" StrokeThickness="2.5" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0" RenderTransformOrigin="0.5,0.5" IsHitTestVisible="False">
+              <Ellipse.RenderTransform><ScaleTransform x:Name="LaunchRing1Scale" ScaleX="0.6" ScaleY="0.6"/></Ellipse.RenderTransform>
+            </Ellipse>
+            <Ellipse x:Name="LaunchRing2" Width="168" Height="168" Stroke="#AAFFB066" StrokeThickness="1.8" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0" RenderTransformOrigin="0.5,0.5" IsHitTestVisible="False">
+              <Ellipse.RenderTransform><ScaleTransform x:Name="LaunchRing2Scale" ScaleX="0.6" ScaleY="0.6"/></Ellipse.RenderTransform>
+            </Ellipse>
+            <Ellipse x:Name="LaunchRing3" Width="168" Height="168" Stroke="#88FFFFFF" StrokeThickness="1.2" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0" RenderTransformOrigin="0.5,0.5" IsHitTestVisible="False">
+              <Ellipse.RenderTransform><ScaleTransform x:Name="LaunchRing3Scale" ScaleX="0.6" ScaleY="0.6"/></Ellipse.RenderTransform>
+            </Ellipse>
+            <Border x:Name="LaunchCrest" Width="116" Height="116" CornerRadius="30" Background="{StaticResource Accent}" BorderBrush="#CCFFFFFF" BorderThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+              <Border.RenderTransform><ScaleTransform x:Name="LaunchCrestScale" ScaleX="0.7" ScaleY="0.7"/></Border.RenderTransform>
+              <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="40" ShadowDepth="0" Opacity="0.76"/></Border.Effect>
+              <Grid>
+                <Grid.Clip><RectangleGeometry Rect="0,0,113,113" RadiusX="29" RadiusY="29"/></Grid.Clip>
+                <Border CornerRadius="28" Height="52" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.75" IsHitTestVisible="False"/>
+                <TextBlock Text="VI" FontSize="52" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <Rectangle x:Name="LaunchCrestShimmer" Width="54" Height="140" Opacity="0" Margin="-90,-12,0,0" HorizontalAlignment="Left" IsHitTestVisible="False">
+                  <Rectangle.RenderTransform>
+                    <TransformGroup>
+                      <SkewTransform AngleX="-24"/>
+                      <TranslateTransform x:Name="LaunchCrestShimmerX" X="0"/>
+                    </TransformGroup>
+                  </Rectangle.RenderTransform>
+                  <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                      <GradientStop Color="#00FFFFFF" Offset="0"/>
+                      <GradientStop Color="#77FFFFFF" Offset="0.5"/>
+                      <GradientStop Color="#00FFFFFF" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Rectangle.Fill>
+                </Rectangle>
+              </Grid>
+            </Border>
+          </Grid>
+          <StackPanel x:Name="LaunchTextBlock" HorizontalAlignment="Center" Margin="0,24,0,0">
+            <StackPanel.RenderTransform><TranslateTransform x:Name="LaunchTextY" Y="14"/></StackPanel.RenderTransform>
+            <TextBlock Uid="launch.title" FontSize="26" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center"/>
+            <Border CornerRadius="11" Padding="14,5" Margin="0,10,0,0" Background="#5A0B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" HorizontalAlignment="Center">
+              <TextBlock x:Name="LaunchProfile" FontSize="11.5" FontWeight="SemiBold" Foreground="#E4ECF8" HorizontalAlignment="Center"/>
+            </Border>
+            <Border Width="310" Height="6" CornerRadius="3" Margin="0,22,0,0" Background="#28FFFFFF" BorderBrush="#36FFFFFF" BorderThickness="1" HorizontalAlignment="Center">
+              <Border x:Name="LaunchBarFill" Width="0" Height="4" CornerRadius="2" HorizontalAlignment="Left" Background="{StaticResource Accent}">
+                <Border.Effect><DropShadowEffect Color="#FF6B95" BlurRadius="14" ShadowDepth="0" Opacity="0.85"/></Border.Effect>
+              </Border>
+            </Border>
+            <TextBlock x:Name="LaunchStatus" FontSize="11.5" Foreground="#B4C0D6" HorizontalAlignment="Center" Margin="0,10,0,0"/>
+          </StackPanel>
+        </StackPanel>
+      </Grid>
+
+      <!-- Layer 4: Ultra-Crisp 1.1s Opening Splash (click to skip, hidden in -Snapshot) -->
+      <Grid x:Name="IntroOverlay" Visibility="Collapsed" Opacity="0" Background="#F0060810" Cursor="Hand">
+        <Ellipse Width="520" Height="520" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.32" IsHitTestVisible="False">
+          <Ellipse.Fill>
+            <RadialGradientBrush><GradientStop Color="#F43F7A" Offset="0"/><GradientStop Color="#00000000" Offset="1"/></RadialGradientBrush>
+          </Ellipse.Fill>
+        </Ellipse>
+        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+          <StackPanel.RenderTransform><ScaleTransform x:Name="IntroScale" ScaleX="0.82" ScaleY="0.82"/></StackPanel.RenderTransform>
+          <Border Width="92" Height="92" CornerRadius="24" Background="{StaticResource Accent}" BorderBrush="#BBFFFFFF" BorderThickness="1.5" HorizontalAlignment="Center">
+            <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="34" ShadowDepth="0" Opacity="0.7"/></Border.Effect>
+            <Grid>
+              <Border CornerRadius="22" Height="42" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.72" IsHitTestVisible="False"/>
+              <TextBlock Text="VI" FontSize="40" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+          <TextBlock Text="G T A   V I" FontSize="18" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" Margin="0,16,0,0"/>
+          <TextBlock Text="L A U N C H E R" FontSize="9.5" FontWeight="Bold" Foreground="#98A6C0" HorizontalAlignment="Center" Margin="0,3,0,0"/>
+        </StackPanel>
       </Grid>
     </Grid>
   </Border>
@@ -2288,7 +2919,22 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 </Window>
 '@
 
+
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$win.Add_SourceInitialized({
+    try {
+        if (-not ('LauncherNative.Dwm' -as [type])) {
+            Add-Type -Namespace LauncherNative -Name Dwm -MemberDefinition '[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);'
+        }
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper $win).Handle
+        if ($hwnd -ne [IntPtr]::Zero) {
+            $round = 2 # DWMWCP_ROUND: Windows 11 native GPU-accelerated rounded corners + shadow
+            [void][LauncherNative.Dwm]::DwmSetWindowAttribute($hwnd, 33, [ref]$round, 4)
+            $dark = 1  # DWMWA_USE_IMMERSIVE_DARK_MODE
+            [void][LauncherNative.Dwm]::DwmSetWindowAttribute($hwnd, 20, [ref]$dark, 4)
+        }
+    } catch { }
+})
 $ui = @{}
 foreach ($n in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
     $name = $n.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
@@ -2300,7 +2946,7 @@ function Get-Brush([string]$c) { $bc.ConvertFromString($c) }
 # ---------------------------------------------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------------------------------------------
-function Show-Message([string]$text, [string]$icon = 'Information') { [void][Windows.MessageBox]::Show($win, $text, 'Darner', 'OK', $icon) }
+function Show-Message([string]$text, [string]$icon = 'Information') { [void][Windows.MessageBox]::Show($win, $text, 'Launcher GTA VI', 'OK', $icon) }
 
 function Invoke-Safe([scriptblock]$Block) {
     try { & $Block } catch { Set-Busy ''; Show-Message (T 'common.error' $_.Exception.Message) 'Warning' }
@@ -2340,7 +2986,7 @@ function New-Line([string]$glyph, [string]$color, [string]$text, [string]$instal
     $c = New-Object Windows.Controls.ColumnDefinition; $c.Width = '22'
     $g.ColumnDefinitions.Add($c); $g.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
     $i = New-Text $glyph 11 $color; $i.FontFamily = 'Segoe MDL2 Assets'; $i.Margin = '0,2,0,0'
-    $t = New-Text $text 12 '#E4DCF0' -Wrap
+    $t = New-Text $text 12 '#E6ECF8' -Wrap
     [Windows.Controls.Grid]::SetColumn($t, 1)
     [void]$g.Children.Add($i); [void]$g.Children.Add($t)
     if ($install) {
@@ -2380,7 +3026,7 @@ function New-NvProfileButton {
 function Invoke-NvProfile {
     if (-not $script:DarnerExe) { return }
     $mb = Get-NvHeapMB $script:Pc.Gpu
-    if ([Windows.MessageBox]::Show($win, (T 'nvheap.confirm' $mb), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return }
+    if ([Windows.MessageBox]::Show($win, (T 'nvheap.confirm' $mb), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return }
     try {
         $p = Start-Process -FilePath $script:DarnerExe -ArgumentList 'nv-profile', '--mb', ([string]$mb) -Verb RunAs -WindowStyle Hidden -PassThru -Wait
         $code = $p.ExitCode
@@ -2411,7 +3057,7 @@ function New-InstallButton([string]$id) {
 function Start-Install([string[]]$ids, [switch]$Confirm) {
     $comps = @(Get-Components $script:Pc | Where-Object { $_.Id -in $ids -and $_.To })
     if (-not $comps.Count) { return $false }
-    if ($Confirm -and [Windows.MessageBox]::Show($win, ((T 'install.confirm') + "`n`n" + (Format-ComponentList $comps)), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return $false }
+    if ($Confirm -and [Windows.MessageBox]::Show($win, ((T 'install.confirm') + "`n`n" + (Format-ComponentList $comps)), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return $false }
     foreach ($c in $comps) {
         if (-not $script:InstallQueue.Contains($c.Id) -and -not ($script:Install -and $script:Install.Id -eq $c.Id)) { $script:InstallQueue.Add($c.Id) }
         $script:State.installSkip.Remove($c.Id)
@@ -2527,7 +3173,7 @@ function Watch-Install {
     $script:StatusHeld = $true
     $script:StartAfterInstall = $false
     if ($failed -and $after) {
-        if ([Windows.MessageBox]::Show($win, (($notes -join "`n`n") + "`n`n" + (T 'install.start_anyway')), 'Darner', 'YesNo', 'Warning') -eq 'Yes') { Start-Game -NoAsk }
+        if ([Windows.MessageBox]::Show($win, (($notes -join "`n`n") + "`n`n" + (T 'install.start_anyway')), 'Launcher GTA VI', 'YesNo', 'Warning') -eq 'Yes') { Start-Game -NoAsk }
     } elseif ($failed) { Show-Message ($notes -join "`n`n") 'Warning' }
     elseif ($after) { Start-Game -NoAsk }
 }
@@ -2669,96 +3315,1351 @@ function Add-Palm($canvas, [double]$x, [double]$base, [double]$height, [double]$
 
 function Draw-Hero($c) {
     $c.Children.Clear()
-    $w = 950; $h = 672; $horizon = 430
-    $rnd = New-Object Random 7
+    $w = 1180; $h = 720; $horizon = 468
+    $rnd = New-Object Random 17
+    # Full-bleed Vice City Sunset Liquid Glass backdrop (clean fallback when theme\ has no media).
     $sky = New-Object Windows.Shapes.Rectangle
     $sky.Width = $w; $sky.Height = $h
-    $sky.Fill = New-Gradient @('#0E0820', '#2A0F48', '#6A1E66', '#C2366B') @(0, 0.35, 0.56, 0.64)
+    $sky.Fill = New-Gradient @('#0B0A1A', '#26103C', '#681D5A', '#D2416E', '#F9945E') @(0, 0.28, 0.50, 0.62, 0.67)
     Add-Shape $c $sky 0 0
-    for ($i = 0; $i -lt 90; $i++) {
+    for ($i = 0; $i -lt 95; $i++) {
         $s = New-Object Windows.Shapes.Ellipse
         $d = 1 + $rnd.NextDouble() * 1.8
-        $s.Width = $d; $s.Height = $d; $s.Fill = Get-Brush '#FFFFFF'; $s.Opacity = 0.3 + $rnd.NextDouble() * 0.6
-        Add-Shape $c $s ($rnd.NextDouble() * $w) ($rnd.NextDouble() * ($horizon - 160))
+        $s.Width = $d; $s.Height = $d; $s.Fill = Get-Brush '#FFFFFF'; $s.Opacity = 0.22 + $rnd.NextDouble() * 0.52
+        Add-Shape $c $s ($rnd.NextDouble() * $w) ($rnd.NextDouble() * ($horizon - 170))
     }
     $glow = New-Object Windows.Shapes.Ellipse
-    $glow.Width = 480; $glow.Height = 480; $glow.Opacity = 0.4
+    $glow.Width = 680; $glow.Height = 680; $glow.Opacity = 0.48
     $rg = New-Object Windows.Media.RadialGradientBrush
-    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#FFFF6A9A')), 0))
-    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#00FF6A9A')), 1))
+    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#FFFF8464')), 0))
+    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#55F43F7A')), 0.45))
+    $rg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#00000000')), 1))
     $glow.Fill = $rg
-    Add-Shape $c $glow 500 150
-    # The sun, cut by bands towards the horizon.
+    Add-Shape $c $glow 500 120
+    # Warm Vice sunset orb.
     $sun = New-Object Windows.Shapes.Ellipse
-    $sun.Width = 280; $sun.Height = 280
-    $sun.Fill = New-Gradient @('#FFE27A', '#FFA24A', '#FF4F86') @(0, 0.5, 1)
-    $sun.Clip = New-Object Windows.Media.RectangleGeometry (New-Object Windows.Rect 0, 0, 280, ($horizon - 250))
-    Add-Shape $c $sun 600 250
-    for ($i = 0; $i -lt 7; $i++) {
+    $sun.Width = 300; $sun.Height = 300
+    $sun.Fill = New-Gradient @('#FFF0A6', '#FF9F54', '#FF4D7D') @(0, 0.52, 1)
+    $sun.Clip = New-Object Windows.Media.RectangleGeometry (New-Object Windows.Rect 0, 0, 300, ($horizon - 270))
+    Add-Shape $c $sun 690 270
+    for ($i = 0; $i -lt 6; $i++) {
         $band = New-Object Windows.Shapes.Rectangle
-        $band.Width = 300; $band.Height = 2 + $i * 1.6; $band.Fill = Get-Brush '#9A2C6C'
-        Add-Shape $c $band 590 (318 + $i * 16)
+        $band.Width = 320; $band.Height = 2 + $i * 1.6; $band.Fill = Get-Brush '#B83468'; $band.Opacity = 0.72
+        Add-Shape $c $band 680 (350 + $i * 18)
     }
-    # The town.
-    $x = 150
+    # Distant Vice skyline silhouette.
+    $x = 240
     while ($x -lt $w) {
-        $bw = 26 + $rnd.Next(48); $bh = 60 + $rnd.Next(190)
-        if ($x -gt 560 -and $x -lt 860) { $bh = 40 + $rnd.Next(120) }
+        $bw = 26 + $rnd.Next(48); $bh = 48 + $rnd.Next(155)
+        if ($x -gt 660 -and $x -lt 1010) { $bh = 34 + $rnd.Next(98) }
         $b = New-Object Windows.Shapes.Rectangle
         $b.Width = $bw; $b.Height = $bh
-        $b.Fill = New-Gradient @('#2A1446', '#160A28') @(0, 1)
+        $b.Fill = New-Gradient @('#26123E', '#11091F') @(0, 1)
         Add-Shape $c $b $x ($horizon - $bh)
         for ($wy = $horizon - $bh + 8; $wy -lt $horizon - 8; $wy += 11) {
             for ($wx = $x + 5; $wx -lt $x + $bw - 6; $wx += 9) {
-                if ($rnd.NextDouble() -lt 0.22) {
+                if ($rnd.NextDouble() -lt 0.20) {
                     $lw = New-Object Windows.Shapes.Rectangle
                     $lw.Width = 3; $lw.Height = 4
-                    $lw.Fill = Get-Brush (@('#FF5FA2', '#FFD45A', '#6AD0FF', '#C77DFF')[$rnd.Next(4)]); $lw.Opacity = 0.85
+                    $lw.Fill = Get-Brush (@('#FF6B95', '#FFD466', '#6AD8FF', '#C77DFF')[$rnd.Next(4)]); $lw.Opacity = 0.75
                     Add-Shape $c $lw $wx $wy
                 }
             }
         }
-        $x += $bw + 2 + $rnd.Next(6)
+        $x += $bw + 3 + $rnd.Next(6)
     }
-    # The ground and its grid.
-    $ground = New-Object Windows.Shapes.Rectangle
-    $ground.Width = $w; $ground.Height = $h - $horizon
-    $ground.Fill = New-Gradient @('#1E0B2E', '#0D0A14') @(0, 1)
-    Add-Shape $c $ground 0 $horizon
-    $pink = Get-Brush '#C040A0'
-    for ($i = -14; $i -le 14; $i++) {
-        $l = New-Object Windows.Shapes.Line
-        $l.X1 = 475 + $i * 12; $l.Y1 = $horizon; $l.X2 = 475 + $i * 120; $l.Y2 = $h
-        $l.Stroke = $pink; $l.StrokeThickness = 1; $l.Opacity = 0.28
-        [void]$c.Children.Add($l)
-    }
-    $y = $horizon + 4; $step = 4
-    while ($y -lt $h) {
-        $l = New-Object Windows.Shapes.Line
-        $l.X1 = 0; $l.Y1 = $y; $l.X2 = $w; $l.Y2 = $y; $l.Stroke = $pink; $l.StrokeThickness = 1; $l.Opacity = 0.25
-        [void]$c.Children.Add($l)
-        $y += $step; $step *= 1.45
+    # Calm bay ocean reflection.
+    $water = New-Object Windows.Shapes.Rectangle
+    $water.Width = $w; $water.Height = $h - $horizon
+    $water.Fill = New-Gradient @('#3B143B', '#180B26', '#090A14') @(0, 0.35, 1)
+    Add-Shape $c $water 0 $horizon
+    for ($i = 0; $i -lt 14; $i++) {
+        $ref = New-Object Windows.Shapes.Rectangle
+        $rw = 270 - $i * 14
+        $ref.Width = [math]::Max(40, $rw); $ref.Height = 2.5
+        $ref.Fill = Get-Brush $(if ($i -lt 5) { '#FFB870' } else { '#FF5E88' })
+        $ref.Opacity = 0.55 - $i * 0.032
+        Add-Shape $c $ref (840 - $ref.Width / 2) ($horizon + 10 + $i * 14)
     }
     $line = New-Object Windows.Shapes.Rectangle
-    $line.Width = $w; $line.Height = 2; $line.Fill = Get-Brush '#FF6AB0'; $line.Opacity = 0.7
+    $line.Width = $w; $line.Height = 2; $line.Fill = Get-Brush '#FF86A8'; $line.Opacity = 0.65
     Add-Shape $c $line 0 ($horizon - 1)
-    Add-Palm $c 905 560 330 -40 1.25
-    Add-Palm $c 852 520 230 -25 0.9
-    Add-Palm $c 120 470 250 30 0.95
-    Add-Palm $c 40 520 300 22 1.1
+    Add-Palm $c 1120 620 355 -48 1.28
+    Add-Palm $c 1055 570 250 -28 0.92
+    Add-Palm $c 265 560 275 32 0.96
+    Add-Palm $c 95 620 330 24 1.15
     $shade = New-Object Windows.Shapes.Rectangle
     $shade.Width = $w; $shade.Height = 280
-    $shade.Fill = New-Gradient @('#000D0A14', '#E60D0A14') @(0, 1)
+    $shade.Fill = New-Gradient @('#00080A12', '#DC080A12') @(0, 1)
     Add-Shape $c $shade 0 ($h - 280)
-    $logoPath = Join-Path $repo 'docs\darner-logo.png'
-    if (Test-Path -LiteralPath $logoPath) {
-        $img = New-Object Windows.Controls.Image
-        $img.Source = New-Object Windows.Media.Imaging.BitmapImage (New-Object Uri $logoPath)
-        $img.Width = 340
-        [Windows.Media.RenderOptions]::SetBitmapScalingMode($img, 'HighQuality')
-        Add-Shape $c $img 30 20
+}
+
+function Render-FallbackGlassBitmap {
+    try {
+        $c = $ui.Hero
+        $c.Measure((New-Object Windows.Size 1180, 720))
+        $c.Arrange((New-Object Windows.Rect 0, 0, 1180, 720))
+        $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap 1180, 720, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+        $bmp.Render($c)
+        $bmp.Freeze()
+        return $bmp
+    } catch { return $null }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Liquid Glass living scenes (MP4 / GIF / artwork) and ambient music (theme\)
+# ---------------------------------------------------------------------------------------------------------------
+$script:ThemeScenes = @()
+$script:SceneIndex = 0
+$script:HeroPaused = $false
+$script:GifTimer = $null
+$script:GifFrames = $null
+$script:GifIndex = 0
+$script:MusicPlayer = $null
+$script:MusicTrack = $null
+$script:LaunchPlayer = $null
+$script:Launching = $false
+$script:LaunchTimer = $null
+$script:ParallaxTimer = $null
+$script:ParallaxActive = $false
+$script:ParallaxWatch = New-Object Diagnostics.Stopwatch
+$script:ParallaxLastSec = 0.0
+$script:ParallaxTargetX = 0.0
+$script:ParallaxTargetY = 0.0
+$script:RenderHandler = $null
+$script:ReelSyncTimer = $null
+$script:ReelSubIndex = 1
+$script:ReelStepSec = 3.8233
+$script:ReelXfadeSec = 0.55
+$script:MusicBeatSynced = $false
+$script:LaunchCancelling = $false
+$script:SceneDotControls = @()
+$script:ScenePosters = @{}
+$script:UpdatingAudioUi = $false
+$script:ShimmerTimer = $null
+$script:CinemaMode = $false
+$script:IntroTimer = $null
+$script:IntroDone = $false
+$script:LaunchPhaseTimer = $null
+$script:LaunchPhaseStep = 0
+$script:LastMoodKey = ''
+
+function New-CubicEase([string]$mode = 'EaseOut') {
+    $e = New-Object Windows.Media.Animation.CubicEase
+    $e.EasingMode = [Windows.Media.Animation.EasingMode]::$mode
+    $e
+}
+
+function New-QuintEase([string]$mode = 'EaseOut') {
+    $e = New-Object Windows.Media.Animation.QuinticEase
+    $e.EasingMode = [Windows.Media.Animation.EasingMode]::$mode
+    $e
+}
+
+function New-Anim([double]$to, [int]$ms, $ease = $null, [Nullable[double]]$from = $null, [int]$delayMs = 0) {
+    $a = New-Object Windows.Media.Animation.DoubleAnimation
+    if ($null -ne $from) { $a.From = $from }
+    $a.To = $to
+    $a.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds($ms))
+    if ($delayMs -gt 0) { $a.BeginTime = [TimeSpan]::FromMilliseconds($delayMs) }
+    if ($ease) { $a.EasingFunction = $ease }
+    [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 60)
+    $a
+}
+
+function Get-ThemeDir {
+    $userTheme = Join-Path $vhome 'theme'
+    if (Test-Path -LiteralPath $userTheme -PathType Container) {
+        $has = @(Get-ChildItem -LiteralPath $userTheme -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension.ToLowerInvariant() -in '.mp4', '.wmv', '.gif', '.jpg', '.jpeg', '.png', '.mp3', '.wav', '.m4a' })
+        if ($has.Count) { return $userTheme }
     }
-    Add-Shape $c (New-Text 'X B O X   S E R I E S   O N   P C' 12 '#E8DDF5' -Bold) 118 232
+    Join-Path $repo 'theme'
+}
+
+function Load-Bitmap([string]$path) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $bi = New-Object Windows.Media.Imaging.BitmapImage
+        $bi.BeginInit()
+        $bi.UriSource = New-Object Uri $path
+        $bi.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        $bi.EndInit()
+        $bi.Freeze()
+        return $bi
+    } catch { return $null }
+}
+
+function Format-SceneLabel([string]$name) {
+    $s = ($name -replace '^(bg|scene)[-_]?\d*[-_]*', '' -replace '[-_]+', ' ').Trim()
+    if (-not $s) { $s = $name }
+    $s
+}
+
+function Get-ThemeScenes {
+    $dir = Get-ThemeDir
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return @() }
+    $files = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    $posters = @{}
+    $fallbackPoster = $null
+    foreach ($f in $files) {
+        $ext = $f.Extension.ToLowerInvariant()
+        if ($ext -in '.jpg', '.jpeg', '.png' -and $f.Name -notlike 'card-*') {
+            $posters[$f.BaseName.ToLowerInvariant()] = $f.FullName
+            if (-not $fallbackPoster) { $fallbackPoster = $f.FullName }
+        }
+    }
+    $usedPosters = @{}
+    $list = @()
+    foreach ($f in $files) {
+        $ext = $f.Extension.ToLowerInvariant()
+        if ($f.Name -like 'card-*') { continue }
+        $stem = $f.BaseName.ToLowerInvariant()
+        if ($ext -in '.mp4', '.wmv') {
+            $poster = if ($posters.ContainsKey($stem)) { $usedPosters[$stem] = $true; $posters[$stem] } else { $fallbackPoster }
+            $list += [pscustomobject]@{ Name = $f.BaseName; Kind = 'video'; Media = $f.FullName; Poster = $poster }
+        } elseif ($ext -eq '.gif') {
+            $list += [pscustomobject]@{ Name = $f.BaseName; Kind = 'gif'; Media = $f.FullName; Poster = $f.FullName }
+        }
+    }
+    foreach ($f in $files) {
+        $ext = $f.Extension.ToLowerInvariant()
+        if ($f.Name -like 'card-*') { continue }
+        $stem = $f.BaseName.ToLowerInvariant()
+        if ($ext -in '.jpg', '.jpeg', '.png' -and -not $usedPosters.ContainsKey($stem)) {
+            $list += [pscustomobject]@{ Name = $f.BaseName; Kind = 'image'; Media = $f.FullName; Poster = $f.FullName }
+        }
+    }
+    $list
+}
+
+function Stop-HeroKenBurns {
+    try {
+        $ui.HeroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+        $ui.HeroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+        $ui.HeroScale.ScaleX = 1.03
+        $ui.HeroScale.ScaleY = 1.03
+    } catch { }
+}
+
+function Start-HeroKenBurns {
+    if ($Snapshot -or $script:HeroPaused) { return }
+    try {
+        $ease = New-Object Windows.Media.Animation.SineEase
+        $ease.EasingMode = [Windows.Media.Animation.EasingMode]::EaseInOut
+        $anim = New-Object Windows.Media.Animation.DoubleAnimation
+        $anim.From = 1.03
+        $anim.To = 1.09
+        $anim.Duration = New-Object Windows.Duration ([TimeSpan]::FromSeconds(22))
+        $anim.AutoReverse = $true
+        $anim.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+        $anim.EasingFunction = $ease
+        [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($anim, 60)
+        $ui.HeroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $anim)
+        $ui.HeroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $anim)
+    } catch { }
+}
+
+function Stop-GifLoop {
+    if ($script:GifTimer) { try { $script:GifTimer.Stop() } catch { }; $script:GifTimer = $null }
+    $script:GifFrames = $null
+    $script:GifIndex = 0
+}
+
+function Set-FrostedRefraction($bmp, [bool]$instant = $false) {
+    $pairs = @(
+        @($ui.SidebarBlur, $ui.SidebarBlurB),
+        @($ui.PageBlur, $ui.PageBlurB),
+        @($ui.CardRunBlur, $ui.CardRunBlurB),
+        @($ui.CardFgBlur, $ui.CardFgBlurB)
+    )
+    if (-not $bmp) {
+        foreach ($p in $pairs) {
+            if ($p[0]) { $p[0].Source = $null }
+            if ($p[1]) {
+                try { $p[1].BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+                $p[1].Opacity = 0.0
+                $p[1].Source = $null
+            }
+        }
+        if ($ui.LaunchBlur) { $ui.LaunchBlur.Source = $null }
+        return
+    }
+    $prev = $ui.SidebarBlur.Source
+    if ($prev -eq $bmp) { return }
+    $doFade = (-not $Snapshot -and -not $instant -and $null -ne $prev)
+    foreach ($p in $pairs) {
+        if ($doFade -and $p[1]) {
+            try {
+                $p[1].Source = $prev
+                $p[1].BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+                $p[1].Opacity = 1.0
+            } catch { $p[1].Opacity = 0.0 }
+        } elseif ($p[1]) {
+            try { $p[1].BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+            $p[1].Opacity = 0.0
+        }
+        if ($p[0]) { $p[0].Source = $bmp }
+    }
+    if ($ui.LaunchBlur) { $ui.LaunchBlur.Source = $bmp }
+    if ($doFade) {
+        $ms = [int][math]::Round($script:ReelXfadeSec * 1000.0)
+        $ease = New-CubicEase 'EaseInOut'
+        foreach ($p in $pairs) {
+            if ($p[1]) {
+                try { $p[1].BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 $ms $ease 1.0)) } catch { $p[1].Opacity = 0.0 }
+            }
+        }
+    }
+}
+
+function Set-GlassSources($bmp, [bool]$instant = $false) {
+    $ui.HeroImageA.Source = $bmp
+    Set-FrostedRefraction $bmp $instant
+}
+
+function Get-SceneMood([string]$name) {
+    $key = if ($name) { $name.ToLowerInvariant() } else { '' }
+    switch ($key) {
+        'bg-01-vice-sunset'  { return @{ Label = 'Vice Sunset';   Primary = '#FF4D88'; Secondary = '#FF8A54'; Dot = '#FF6B95' } }
+        'bg-02-vice-bridge'  { return @{ Label = 'Vice Bridge';   Primary = '#E879F9'; Secondary = '#38BDF8'; Dot = '#F472B6' } }
+        'bg-03-ocean-drive'  { return @{ Label = 'Ocean Drive';   Primary = '#F43F9E'; Secondary = '#22D3EE'; Dot = '#FF5EBA' } }
+        'bg-04-vice-skyline' { return @{ Label = 'Vice Skyline';  Primary = '#A855F7'; Secondary = '#38BDF8'; Dot = '#C084FC' } }
+        'bg-05-vice-beach'   { return @{ Label = 'Vice Beach';    Primary = '#2DD4BF'; Secondary = '#38BDF8'; Dot = '#34D399' } }
+        'bg-06-jason-lucia'  { return @{ Label = 'Jason & Lucia'; Primary = '#FB7185'; Secondary = '#F59E0B'; Dot = '#FB7185' } }
+        'bg-07-leonida-keys' { return @{ Label = 'Leonida Keys';  Primary = '#06B6D4'; Secondary = '#38BDF8'; Dot = '#22D3EE' } }
+        'bg-08-golden-palm'  { return @{ Label = 'Golden Palm';   Primary = '#F59E0B'; Secondary = '#FF6B95'; Dot = '#FBBF24' } }
+        default {
+            $lbl = if ($name) { Format-SceneLabel $name } else { 'Vice Sunset' }
+            return @{ Label = $lbl; Primary = '#FF5E88'; Secondary = '#FF8A54'; Dot = '#FF6B95' }
+        }
+    }
+}
+
+function New-ColorAnim([string]$hex, [int]$ms = 650) {
+    $ca = New-Object Windows.Media.Animation.ColorAnimation
+    $ca.To = [Windows.Media.ColorConverter]::ConvertFromString($hex)
+    $ca.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds($ms))
+    $ca.EasingFunction = New-CubicEase 'EaseInOut'
+    [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($ca, 60)
+    $ca
+}
+
+function Apply-SceneMood([string]$sceneName, [bool]$instant = $false) {
+    $mood = Get-SceneMood $sceneName
+    $key = if ($sceneName) { $sceneName.ToLowerInvariant() } else { '' }
+    if ($ui.SceneNameText) {
+        if ($Snapshot -or $instant -or $ui.SceneNameText.Text -eq $mood.Label) {
+            $ui.SceneNameText.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $ui.SceneNameText.Opacity = 1.0
+            $ui.SceneNameText.Text = $mood.Label
+        } else {
+            $ui.SceneNameText.Text = $mood.Label
+            try { $ui.SceneNameText.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 280 (New-CubicEase 'EaseOut') 0.28)) } catch { $ui.SceneNameText.Opacity = 1.0 }
+        }
+    }
+    if ($key -and $key -eq $script:LastMoodKey -and -not $instant) { return }
+    $script:LastMoodKey = $key
+    try {
+        if ($Snapshot -or $instant) {
+            $c1 = [Windows.Media.ColorConverter]::ConvertFromString($mood.Primary)
+            $c2 = [Windows.Media.ColorConverter]::ConvertFromString($mood.Secondary)
+            $c3 = [Windows.Media.ColorConverter]::ConvertFromString($mood.Dot)
+            if ($ui.SidebarAuraStop) { $ui.SidebarAuraStop.BeginAnimation([Windows.Media.GradientStop]::ColorProperty, $null); $ui.SidebarAuraStop.Color = $c1 }
+            if ($ui.CardRunGlowStop) { $ui.CardRunGlowStop.BeginAnimation([Windows.Media.GradientStop]::ColorProperty, $null); $ui.CardRunGlowStop.Color = $c1 }
+            if ($ui.CardFgGlowStop) { $ui.CardFgGlowStop.BeginAnimation([Windows.Media.GradientStop]::ColorProperty, $null); $ui.CardFgGlowStop.Color = $c2 }
+            if ($ui.HeroProfileDotBrush) { $ui.HeroProfileDotBrush.BeginAnimation([Windows.Media.SolidColorBrush]::ColorProperty, $null); $ui.HeroProfileDotBrush.Color = $c3 }
+        } else {
+            if ($ui.SidebarAuraStop) { $ui.SidebarAuraStop.BeginAnimation([Windows.Media.GradientStop]::ColorProperty, (New-ColorAnim $mood.Primary 650)) }
+            if ($ui.CardRunGlowStop) { $ui.CardRunGlowStop.BeginAnimation([Windows.Media.GradientStop]::ColorProperty, (New-ColorAnim $mood.Primary 650)) }
+            if ($ui.CardFgGlowStop) { $ui.CardFgGlowStop.BeginAnimation([Windows.Media.GradientStop]::ColorProperty, (New-ColorAnim $mood.Secondary 650)) }
+            if ($ui.HeroProfileDotBrush) { $ui.HeroProfileDotBrush.BeginAnimation([Windows.Media.SolidColorBrush]::ColorProperty, (New-ColorAnim $mood.Dot 520)) }
+        }
+    } catch { }
+}
+
+function Start-ReelProgressAnim([double]$startFrac, [double]$stepSec) {
+    if (-not $ui.ReelProgressScale -or -not $ui.ReelProgressTrack) { return }
+    if ($Snapshot) {
+        $ui.ReelProgressTrack.Visibility = 'Visible'
+        $ui.ReelProgressScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+        $ui.ReelProgressScale.ScaleX = 0.62
+        return
+    }
+    $ui.ReelProgressTrack.Visibility = 'Visible'
+    $frac = [math]::Max(0.0, [math]::Min(0.98, $startFrac))
+    $remMs = [math]::Max(120, [int][math]::Round((1.0 - $frac) * $stepSec * 1000.0))
+    try {
+        $a = New-Anim 1.0 $remMs $null $frac
+        $ui.ReelProgressScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $a)
+    } catch { $ui.ReelProgressScale.ScaleX = $frac }
+}
+
+function Stop-ReelProgressAnim([bool]$hide = $true) {
+    if ($ui.ReelProgressScale) {
+        try { $ui.ReelProgressScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null) } catch { }
+        $ui.ReelProgressScale.ScaleX = 0.0
+    }
+    if ($ui.ReelProgressTrack -and $hide) { $ui.ReelProgressTrack.Visibility = 'Collapsed' }
+}
+
+function Stop-ReelSyncTimer {
+    if ($script:ReelSyncTimer) { try { $script:ReelSyncTimer.Stop() } catch { } }
+    Stop-ReelProgressAnim ($script:SceneIndex -ne 0)
+}
+
+function Update-ReelDotHighlight([int]$activeSub) {
+    if (-not $script:SceneDotControls.Count) { return }
+    $accent = $win.FindResource('Accent')
+    $dim = Get-Brush '#55FFFFFF'
+    $subLit = Get-Brush '#EAFFFFFF'
+    for ($i = 0; $i -lt $script:SceneDotControls.Count; $i++) {
+        $el = $script:SceneDotControls[$i]
+        if ($i -eq 0 -and $script:ThemeScenes.Count -gt 0 -and $script:ThemeScenes[0].Name -eq 'bg-00-auto-reel') {
+            $el.Background = if ($script:SceneIndex -eq 0) { $accent } else { Get-Brush '#28FFFFFF' }
+        } else {
+            $isPinned = ($i -eq $script:SceneIndex)
+            $isAutoActive = ($script:SceneIndex -eq 0 -and $i -eq $activeSub)
+            $targetW = if ($isPinned) { 18.0 } elseif ($isAutoActive) { 14.0 } else { 6.0 }
+            if ($Snapshot) {
+                $el.BeginAnimation([Windows.FrameworkElement]::WidthProperty, $null)
+                $el.Width = $targetW
+            } else {
+                try { $el.BeginAnimation([Windows.FrameworkElement]::WidthProperty, (New-Anim $targetW 220 (New-CubicEase 'EaseOut'))) } catch { $el.Width = $targetW }
+            }
+            $el.Background = if ($isPinned) { $accent } elseif ($isAutoActive) { $subLit } else { $dim }
+        }
+    }
+}
+
+function Get-MusicReelPhaseSec {
+    if (-not $script:MusicPlayer -or $script:HeroPaused -or $script:Launching -or [bool]$script:State.audioMuted -or (Get-AudioVolumePct) -le 0) {
+        return -1.0
+    }
+    try {
+        $mpos = $script:MusicPlayer.Position.TotalSeconds
+        if ($mpos -le 0.08) { return -1.0 }
+        $maxSub = [math]::Max(1, ($script:ThemeScenes.Count - 1))
+        $cycleDur = $maxSub * $script:ReelStepSec
+        if ($cycleDur -le 0.5) { return -1.0 }
+        return ($mpos % $cycleDur)
+    } catch { return -1.0 }
+}
+
+function Start-ReelSyncTimer {
+    if ($Snapshot) {
+        $script:ReelSubIndex = 1
+        Update-ReelDotHighlight 1
+        if ($script:ThemeScenes.Count -gt 1) { Apply-SceneMood $script:ThemeScenes[1].Name $true }
+        Start-ReelProgressAnim 0.62 $script:ReelStepSec
+        return
+    }
+    if ($script:HeroPaused) {
+        $script:ReelSubIndex = 1
+        Update-ReelDotHighlight 1
+        if ($script:ThemeScenes.Count -gt 1) {
+            Apply-SceneMood $script:ThemeScenes[1].Name $true
+            if ($script:ScenePosters.ContainsKey(1)) { Set-FrostedRefraction $script:ScenePosters[1] $true }
+        }
+        Stop-ReelSyncTimer
+        return
+    }
+    if (-not $script:ReelSyncTimer) {
+        $rt = New-Object Windows.Threading.DispatcherTimer
+        $rt.Interval = [TimeSpan]::FromMilliseconds(80)
+        $rt.Add_Tick({
+            if ($script:HeroPaused -or $script:SceneIndex -ne 0 -or $ui.HeroVideo.Visibility -ne 'Visible') { return }
+            $maxSub = [math]::Max(1, ($script:ThemeScenes.Count - 1))
+            try {
+                # WMP-backed MediaElement truncates NaturalDuration to whole seconds (e.g. 30.0 vs 30.59 s),
+                # so keep the exact 3.8233 s musical 2-bar stride unless NaturalDuration differs by >= 1.5 s.
+                $step = $script:ReelStepSec
+                $reelClips = $maxSub
+                if ($ui.HeroVideo.NaturalDuration.HasTimeSpan) {
+                    $ndSec = $ui.HeroVideo.NaturalDuration.TimeSpan.TotalSeconds
+                    if ($ndSec -ge 1.0 -and [math]::Abs($ndSec - ($maxSub * $step)) -ge 1.5) {
+                        $reelClips = [math]::Max(1, [math]::Min($maxSub, [int][math]::Round($ndSec / $step)))
+                    }
+                }
+                $cycleDur = $reelClips * $step
+                $pos = $ui.HeroVideo.Position.TotalSeconds
+                $lead = $script:ReelXfadeSec * 0.90
+                $shifted = ($pos + $lead) % $cycleDur
+                $slot = [int][math]::Floor($shifted / $step)
+                if ($slot -lt 0) { $slot = 0 }
+                if ($slot -ge $reelClips) { $slot = $reelClips - 1 }
+                $sub = $slot + 1
+                $frac = ($shifted - ($slot * $step)) / $step
+                if ($sub -ne $script:ReelSubIndex) {
+                    $script:ReelSubIndex = $sub
+                    Update-ReelDotHighlight $sub
+                    if ($sub -lt $script:ThemeScenes.Count) {
+                        Apply-SceneMood $script:ThemeScenes[$sub].Name
+                        if ($script:ScenePosters.ContainsKey($sub)) { Set-FrostedRefraction $script:ScenePosters[$sub] }
+                    }
+                    Start-ReelProgressAnim $frac $step
+                }
+            } catch { }
+        })
+        $script:ReelSyncTimer = $rt
+    }
+    $maxSubInit = [math]::Max(1, ($script:ThemeScenes.Count - 1))
+    $initSub = 1
+    $initFrac = 0.0
+    try {
+        $cycleInit = $maxSubInit * $script:ReelStepSec
+        $posInit = $ui.HeroVideo.Position.TotalSeconds
+        if ($posInit -gt 0.05 -and $cycleInit -gt 0.5) {
+            $shInit = ($posInit + ($script:ReelXfadeSec * 0.90)) % $cycleInit
+            $slotInit = [math]::Max(0, [math]::Min($maxSubInit - 1, [int][math]::Floor($shInit / $script:ReelStepSec)))
+            $initSub = $slotInit + 1
+            $initFrac = ($shInit - ($slotInit * $script:ReelStepSec)) / $script:ReelStepSec
+        }
+    } catch { }
+    $script:ReelSubIndex = $initSub
+    Update-ReelDotHighlight $initSub
+    if ($script:ThemeScenes.Count -gt $initSub) {
+        Apply-SceneMood $script:ThemeScenes[$initSub].Name $true
+        if ($script:ScenePosters.ContainsKey($initSub)) { Set-FrostedRefraction $script:ScenePosters[$initSub] }
+    }
+    Start-ReelProgressAnim $initFrac $script:ReelStepSec
+    $script:ReelSyncTimer.Start()
+}
+
+function Update-SceneDots {
+    if (-not $ui.SceneDots) { return }
+    $ui.SceneDots.Children.Clear()
+    $script:SceneDotControls = @()
+    $n = $script:ThemeScenes.Count
+    if ($n -le 0) { return }
+    for ($i = 0; $i -lt $n; $i++) {
+        $isAutoChip = ($i -eq 0 -and $script:ThemeScenes[0].Name -eq 'bg-00-auto-reel')
+        if ($isAutoChip) {
+            $chip = New-Object Windows.Controls.Border
+            $chip.CornerRadius = '8'
+            $chip.Padding = '7,1.5'
+            $chip.Margin = '0,0,7,0'
+            $chip.Cursor = [Windows.Input.Cursors]::Hand
+            $chip.Tag = 0
+            $chip.ToolTip = T 'home.auto_reel_tip'
+            $tb = New-Text (T 'home.auto_reel') 9.5 '#FFFFFF' -Bold
+            $tb.VerticalAlignment = 'Center'
+            $chip.Child = $tb
+            $chip.Add_MouseLeftButtonUp({
+                param($s, $e)
+                Invoke-Safe { if ($script:SceneIndex -ne 0) { Set-HeroScene 0 -Save } }
+            })
+            [void]$ui.SceneDots.Children.Add($chip)
+            $script:SceneDotControls += $chip
+        } else {
+            $dot = New-Object Windows.Controls.Border
+            $dot.Width = 6
+            $dot.Height = 6
+            $dot.CornerRadius = '3'
+            $dot.Margin = if ($i -lt ($n - 1)) { '0,0,5,0' } else { '0' }
+            $dot.Cursor = [Windows.Input.Cursors]::Hand
+            $dot.Tag = $i
+            $dot.ToolTip = (Get-SceneMood $script:ThemeScenes[$i].Name).Label
+            $dot.Add_MouseLeftButtonUp({
+                param($s, $e)
+                Invoke-Safe {
+                    $targetIdx = [int]$s.Tag
+                    if ($targetIdx -ne $script:SceneIndex) { Set-HeroScene $targetIdx -Save }
+                }
+            })
+            [void]$ui.SceneDots.Children.Add($dot)
+            $script:SceneDotControls += $dot
+        }
+    }
+    Update-ReelDotHighlight $script:ReelSubIndex
+}
+
+function Update-SceneTooltip {
+    if ($script:ThemeScenes.Count) {
+        $sc = $script:ThemeScenes[$script:SceneIndex]
+        if ($script:SceneIndex -eq 0 -and $sc.Name -eq 'bg-00-auto-reel') {
+            $ui.TopScene.ToolTip = T 'home.auto_reel_tip'
+        } else {
+            $ui.TopScene.ToolTip = T 'home.scene_tip' ($script:SceneIndex + 1) $script:ThemeScenes.Count (Get-SceneMood $sc.Name).Label
+        }
+    } else {
+        $ui.TopScene.ToolTip = T 'home.scene_none'
+    }
+    Update-SceneDots
+}
+
+function Set-HeroScene([int]$index, [switch]$Save) {
+    Stop-GifLoop
+    Stop-HeroKenBurns
+    $prevBmp = $ui.HeroImageA.Source
+    if ($script:SceneIndex -eq 0 -and $script:ThemeScenes.Count -gt 0 -and $script:ThemeScenes[0].Name -eq 'bg-00-auto-reel' -and $script:ScenePosters.ContainsKey($script:ReelSubIndex)) {
+        $prevBmp = $script:ScenePosters[$script:ReelSubIndex]
+    }
+    try { $ui.HeroVideo.Stop(); $ui.HeroVideo.Visibility = 'Collapsed'; $ui.HeroVideo.Source = $null } catch { }
+    if (-not $script:ThemeScenes.Count) {
+        $fb = Render-FallbackGlassBitmap
+        if ($fb) {
+            $ui.Hero.Visibility = 'Collapsed'
+            Set-GlassSources $fb
+            if (-not $Snapshot -and -not $script:HeroPaused) { Start-HeroKenBurns }
+        } else {
+            $ui.Hero.Visibility = 'Visible'
+            Set-GlassSources $null
+        }
+        Stop-ReelSyncTimer
+        Apply-SceneMood '' $true
+        Update-SceneTooltip
+        return
+    }
+    $n = $script:ThemeScenes.Count
+    $idx = (($index % $n) + $n) % $n
+    $script:SceneIndex = $idx
+    $sc = $script:ThemeScenes[$idx]
+    $posterBmp = if ($script:ScenePosters.ContainsKey($idx)) { $script:ScenePosters[$idx] } else { Load-Bitmap $sc.Poster }
+    if ($posterBmp) {
+        $script:ScenePosters[$idx] = $posterBmp
+        $ui.Hero.Visibility = 'Collapsed'
+        if (-not $Snapshot -and $prevBmp -and $prevBmp -ne $posterBmp) {
+            try {
+                $ui.HeroImageB.Source = $prevBmp
+                $ui.HeroImageB.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+                $ui.HeroImageB.Opacity = 1.0
+                $ui.HeroImageB.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 420 (New-CubicEase 'EaseInOut') 1.0))
+            } catch { $ui.HeroImageB.Opacity = 0.0 }
+        } else {
+            try { $ui.HeroImageB.BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+            $ui.HeroImageB.Opacity = 0.0
+        }
+        Set-GlassSources $posterBmp
+    } else {
+        $ui.Hero.Visibility = 'Visible'
+    }
+    if (-not $Snapshot -and -not $script:HeroPaused) {
+        if ($sc.Kind -eq 'video') {
+            try {
+                $ui.HeroVideo.Source = New-Object Uri $sc.Media
+                $ui.HeroVideo.Opacity = 0.0
+                $ui.HeroVideo.Visibility = 'Visible'
+                $ui.HeroVideo.IsMuted = $true
+                $startPos = [TimeSpan]::Zero
+                if ($idx -eq 0 -and $sc.Name -eq 'bg-00-auto-reel') {
+                    $phaseSec = Get-MusicReelPhaseSec
+                    if ($phaseSec -gt 0.25) { $startPos = [TimeSpan]::FromSeconds($phaseSec) }
+                }
+                $ui.HeroVideo.Position = $startPos
+                $ui.HeroVideo.Play()
+                $ui.HeroVideo.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 380 (New-CubicEase 'EaseOut') 0.0))
+            } catch {
+                $ui.HeroVideo.Visibility = 'Collapsed'
+                Start-HeroKenBurns
+            }
+        } elseif ($sc.Kind -eq 'gif') {
+            try {
+                $dec = New-Object Windows.Media.Imaging.GifBitmapDecoder ((New-Object Uri $sc.Media), [Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+                if ($dec.Frames.Count -gt 1) {
+                    $script:GifFrames = $dec.Frames
+                    $script:GifIndex = 0
+                    $ui.HeroImageA.Source = $script:GifFrames[0]
+                    $gt = New-Object Windows.Threading.DispatcherTimer
+                    $gt.Interval = [TimeSpan]::FromMilliseconds(40)
+                    $gt.Add_Tick({
+                        if ($script:GifFrames -and -not $script:HeroPaused) {
+                            $script:GifIndex = ($script:GifIndex + 1) % $script:GifFrames.Count
+                            $ui.HeroImageA.Source = $script:GifFrames[$script:GifIndex]
+                        }
+                    })
+                    $script:GifTimer = $gt
+                    $gt.Start()
+                } else { Start-HeroKenBurns }
+            } catch { Start-HeroKenBurns }
+        } else {
+            Start-HeroKenBurns
+        }
+    }
+    if ($Save) { $script:State.themeScene = $idx; Save-State }
+    Update-SceneTooltip
+    if ($idx -eq 0 -and $sc.Name -eq 'bg-00-auto-reel') {
+        Start-ReelSyncTimer
+    } else {
+        Stop-ReelSyncTimer
+        Apply-SceneMood $sc.Name
+    }
+}
+
+function Get-ThemeAudio {
+    $dir = Get-ThemeDir
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    $tracks = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension.ToLowerInvariant() -in '.mp3', '.wav', '.m4a' -and $_.Name -notlike 'sfx-*' } | Sort-Object Name)
+    if (-not $tracks.Count) { return $null }
+    # Any custom user music takes priority over the default shipped track.
+    $custom = @($tracks | Where-Object { $_.Name -notin 'music-gta6-drop.mp3', 'music-vice-ambient.mp3' })
+    if ($custom.Count) { return $custom[0] }
+    $tracks[0]
+}
+
+function Set-EqRunning([bool]$on) {
+    if (-not $ui.EqScale1) { return }
+    if ($Snapshot) {
+        $ui.EqScale1.ScaleY = 0.48; $ui.EqScale2.ScaleY = 0.92; $ui.EqScale3.ScaleY = 0.64
+        return
+    }
+    try {
+        if ($on) {
+            $ease = New-Object Windows.Media.Animation.SineEase
+            $ease.EasingMode = [Windows.Media.Animation.EasingMode]::EaseInOut
+            $specs = @(
+                @{ T = $ui.EqScale1; From = 0.24; To = 0.96; Ms = 370 },
+                @{ T = $ui.EqScale2; From = 0.34; To = 1.00; Ms = 285 },
+                @{ T = $ui.EqScale3; From = 0.22; To = 0.88; Ms = 430 }
+            )
+            foreach ($sp in $specs) {
+                $a = New-Object Windows.Media.Animation.DoubleAnimation $sp.From, $sp.To, (New-Object Windows.Duration ([TimeSpan]::FromMilliseconds($sp.Ms)))
+                $a.AutoReverse = $true
+                $a.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+                $a.EasingFunction = $ease
+                [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 60)
+                $sp.T.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $a)
+            }
+        } else {
+            foreach ($tr in $ui.EqScale1, $ui.EqScale2, $ui.EqScale3) {
+                $tr.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 0.22 180 (New-CubicEase 'EaseOut')))
+            }
+        }
+    } catch { }
+}
+
+function Get-AudioVolumePct {
+    $v = if ($null -ne $script:State.audioVolume) { [int]$script:State.audioVolume } else { 30 }
+    [math]::Max(0, [math]::Min(100, $v))
+}
+
+function Update-AudioButton {
+    $volPct = Get-AudioVolumePct
+    $muted = [bool]$script:State.audioMuted -or ($volPct -le 0)
+    $script:UpdatingAudioUi = $true
+    try {
+        if ($ui.AudioSlider) {
+            $ui.AudioSlider.Value = if ([bool]$script:State.audioMuted) { 0 } else { $volPct }
+            $ui.AudioSlider.ToolTip = T 'home.vol_tip' $(if ($muted) { 0 } else { $volPct })
+        }
+    } finally { $script:UpdatingAudioUi = $false }
+    if (-not $script:MusicTrack) {
+        $ui.TopAudio.Content = [string][char]0xE74F
+        $ui.TopAudio.Opacity = 0.55
+        $ui.TopAudio.ToolTip = T 'home.audio_empty'
+        if ($ui.NowPlayingText) { $ui.NowPlayingText.Text = T 'home.now_muted'; $ui.NowPlayingText.Opacity = 0.65 }
+        Set-EqRunning $false
+        return
+    }
+    $label = if ($script:MusicTrack.Name -eq 'music-gta6-drop.mp3') { T 'home.now_playing' } else { Format-SceneLabel $script:MusicTrack.BaseName }
+    if ($muted) {
+        $ui.TopAudio.Content = [string][char]0xE74F
+        $ui.TopAudio.Opacity = 0.62
+        $ui.TopAudio.ToolTip = T 'home.audio_muted' $label
+        if ($ui.NowPlayingText) { $ui.NowPlayingText.Text = T 'home.now_muted'; $ui.NowPlayingText.Opacity = 0.65 }
+        Set-EqRunning $false
+    } else {
+        $ui.TopAudio.Content = [string][char]0xE767
+        $ui.TopAudio.Opacity = 1.0
+        $ui.TopAudio.ToolTip = T 'home.audio_tip' $label
+        if ($ui.NowPlayingText) { $ui.NowPlayingText.Text = "$label  $volPct%"; $ui.NowPlayingText.Opacity = 1.0 }
+        Set-EqRunning (-not $script:HeroPaused -and -not $script:Launching)
+    }
+}
+
+function Start-HeroAudio {
+    $script:MusicTrack = Get-ThemeAudio
+    Update-AudioButton
+    if ($Snapshot -or -not $script:MusicTrack) { return }
+    try {
+        if (-not $script:MusicPlayer) {
+            $script:MusicPlayer = New-Object Windows.Media.MediaPlayer
+            $script:MusicPlayer.Add_MediaOpened({
+                if (-not $script:MusicBeatSynced -and $script:SceneIndex -eq 0 -and $script:ThemeScenes.Count -gt 0 -and $script:ThemeScenes[0].Name -eq 'bg-00-auto-reel' -and -not $script:HeroPaused -and $ui.HeroVideo.Visibility -eq 'Visible') {
+                    $script:MusicBeatSynced = $true
+                    try {
+                        if ($ui.HeroVideo.Position.TotalSeconds -gt 0.12) {
+                            $ui.HeroVideo.Position = [TimeSpan]::Zero
+                        }
+                    } catch { }
+                }
+            })
+            $script:MusicPlayer.Add_MediaEnded({
+                if ($script:MusicPlayer -and -not $script:HeroPaused -and -not $script:Launching -and -not [bool]$script:State.audioMuted -and (Get-AudioVolumePct) -gt 0) {
+                    $script:MusicPlayer.Position = [TimeSpan]::Zero
+                    $script:MusicPlayer.Play()
+                }
+            })
+        }
+        $volPct = Get-AudioVolumePct
+        $script:MusicPlayer.Open((New-Object Uri $script:MusicTrack.FullName))
+        $script:MusicPlayer.Volume = $volPct / 100.0
+        if (-not [bool]$script:State.audioMuted -and $volPct -gt 0 -and -not $script:HeroPaused) { $script:MusicPlayer.Play() }
+    } catch { }
+}
+
+function Set-AudioVolume([int]$pct) {
+    $pct = [math]::Max(0, [math]::Min(100, $pct))
+    $script:State.audioVolume = $pct
+    $script:State.audioMuted = ($pct -le 0)
+    try {
+        if ($script:MusicPlayer) {
+            $script:MusicPlayer.Volume = $pct / 100.0
+            if ($pct -le 0) { $script:MusicPlayer.Pause() }
+            elseif (-not $script:HeroPaused -and -not $script:Launching) { $script:MusicPlayer.Play() }
+        } elseif ($pct -gt 0) {
+            Start-HeroAudio
+        }
+        if ($script:LaunchPlayer) { $script:LaunchPlayer.Volume = [math]::Min(1.0, ($pct / 100.0) * 1.35) }
+    } catch { }
+    Update-AudioButton
+}
+
+function Toggle-HeroAudio {
+    $fresh = Get-ThemeAudio
+    if (-not $fresh) {
+        $dir = Join-Path $repo 'theme'
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        Open-Path $dir
+        $ui.HomeStatus.Text = T 'home.audio_empty'
+        $script:StatusHeld = $true
+        Update-AudioButton
+        return
+    }
+    $reopen = (-not $script:MusicTrack) -or ($script:MusicTrack.FullName -ne $fresh.FullName)
+    $script:MusicTrack = $fresh
+    $volPct = Get-AudioVolumePct
+    $currentlyMuted = [bool]$script:State.audioMuted -or ($volPct -le 0)
+    if ($currentlyMuted) {
+        $script:State.audioMuted = $false
+        if ($volPct -le 0) { $script:State.audioVolume = 30 }
+    } else {
+        $script:State.audioMuted = $true
+    }
+    Save-State
+    if ($reopen -or -not $script:MusicPlayer) {
+        Start-HeroAudio
+    } else {
+        try {
+            $script:MusicPlayer.Volume = (Get-AudioVolumePct) / 100.0
+            if ([bool]$script:State.audioMuted) { $script:MusicPlayer.Pause() }
+            elseif (-not $script:HeroPaused -and -not $script:Launching) { $script:MusicPlayer.Play() }
+        } catch { }
+    }
+    Update-AudioButton
+}
+
+function New-PulseOpacityAnim([double]$peak, [int]$startMs, [int]$fadeInMs, [int]$holdMs, [int]$endMs) {
+    $kf = New-Object Windows.Media.Animation.DoubleAnimationUsingKeyFrames
+    [void]$kf.KeyFrames.Add((New-Object Windows.Media.Animation.LinearDoubleKeyFrame 0.0, ([Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromMilliseconds($startMs)))))
+    [void]$kf.KeyFrames.Add((New-Object Windows.Media.Animation.LinearDoubleKeyFrame $peak, ([Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromMilliseconds($fadeInMs)))))
+    [void]$kf.KeyFrames.Add((New-Object Windows.Media.Animation.LinearDoubleKeyFrame $peak, ([Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromMilliseconds($holdMs)))))
+    [void]$kf.KeyFrames.Add((New-Object Windows.Media.Animation.LinearDoubleKeyFrame 0.0, ([Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromMilliseconds($endMs)))))
+    [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($kf, 60)
+    $kf
+}
+
+function Start-PlayShimmerLoop {
+    if ($Snapshot -or -not $ui.PlayShimmer) { return }
+    if (-not $script:ShimmerTimer) {
+        $st = New-Object Windows.Threading.DispatcherTimer
+        $st.Interval = [TimeSpan]::FromSeconds(4.6)
+        $st.Add_Tick({
+            if ($script:HeroPaused -or $script:Launching -or $script:Page -ne 'home') { return }
+            try {
+                $ui.PlayShimmerX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim 430.0 900 (New-CubicEase 'EaseInOut') 0.0))
+                $ui.PlayShimmer.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-PulseOpacityAnim 0.95 0 90 480 900))
+            } catch { }
+        })
+        $script:ShimmerTimer = $st
+    }
+    $script:ShimmerTimer.Start()
+}
+
+function Register-GlassSpotlight($elem, $sheenRect, $sheenBrush) {
+    if (-not $elem -or -not $sheenRect -or -not $sheenBrush) { return }
+    $elem.Add_MouseEnter({
+        if ($Snapshot) { return }
+        try { $sheenRect.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 180 (New-CubicEase 'EaseOut'))) } catch { }
+    }.GetNewClosure())
+    $elem.Add_MouseLeave({
+        if ($Snapshot) { return }
+        try { $sheenRect.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 260 (New-CubicEase 'EaseOut'))) } catch { }
+    }.GetNewClosure())
+    $elem.Add_MouseMove({
+        param($s, $e)
+        if ($Snapshot) { return }
+        try {
+            $w = [math]::Max(1.0, $elem.ActualWidth)
+            $h = [math]::Max(1.0, $elem.ActualHeight)
+            $pt = $e.GetPosition($elem)
+            $p = New-Object Windows.Point ($pt.X / $w), ($pt.Y / $h)
+            $sheenBrush.Center = $p
+            $sheenBrush.GradientOrigin = $p
+        } catch { }
+    }.GetNewClosure())
+}
+
+function Register-CardLift($card, $border, [double]$scaleTo = 1.028, [double]$liftY = -3.5) {
+    if (-not $card) { return }
+    $tg = $card.RenderTransform
+    if (-not ($tg -is [Windows.Media.TransformGroup]) -or $tg.Children.Count -lt 2) { return }
+    $sc = $tg.Children[0]
+    $tr = $tg.Children[1]
+    $rimNormal = $win.FindResource('GlassRim')
+    $rimHover = $win.FindResource('GlassRimStrong')
+    $card.Add_MouseEnter({
+        if ($Snapshot) { return }
+        try {
+            $sc.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim $scaleTo 190 (New-CubicEase 'EaseOut')))
+            $sc.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim $scaleTo 190 (New-CubicEase 'EaseOut')))
+            $tr.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim $liftY 190 (New-CubicEase 'EaseOut')))
+            if ($border) { $border.BorderBrush = $rimHover }
+        } catch { }
+    }.GetNewClosure())
+    $card.Add_MouseLeave({
+        if ($Snapshot) { return }
+        try {
+            $sc.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.0 220 (New-CubicEase 'EaseOut')))
+            $sc.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.0 220 (New-CubicEase 'EaseOut')))
+            $tr.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 220 (New-CubicEase 'EaseOut')))
+            if ($border) { $border.BorderBrush = $rimNormal }
+        } catch { }
+    }.GetNewClosure())
+}
+
+function Init-LiquidPhysics {
+    if ($Snapshot) { return }
+    Register-GlassSpotlight $ui.SidebarGlass $ui.SidebarSheen $ui.SidebarSheenBrush
+    Register-GlassSpotlight $ui.CardRun $ui.CardRunSheen $ui.CardRunSheenBrush
+    Register-GlassSpotlight $ui.CardFg $ui.CardFgSheen $ui.CardFgSheenBrush
+    Register-CardLift $ui.CardRun $ui.CardRunBorder 1.028 -3.5
+    Register-CardLift $ui.CardFg $ui.CardFgBorder 1.028 -3.5
+    Register-CardLift $ui.GameTile $ui.GameTile 1.022 -1.5
+
+    # True VSync-locked 3D depth parallax via CompositionTarget.Rendering (detaches at 0% CPU when mouse rests).
+    $script:RenderHandler = [EventHandler]{
+        param($s, $e)
+        if ($script:HeroPaused -or $script:Page -ne 'home') {
+            if ($script:ParallaxActive) {
+                $script:ParallaxActive = $false
+                [Windows.Media.CompositionTarget]::remove_Rendering($script:RenderHandler)
+            }
+            return
+        }
+        $nowSec = $script:ParallaxWatch.Elapsed.TotalSeconds
+        $dt = [math]::Max(0.001, [math]::Min(0.05, ($nowSec - $script:ParallaxLastSec)))
+        $script:ParallaxLastSec = $nowSec
+        $dx = $script:ParallaxTargetX - $ui.HeroPan.X
+        $dy = $script:ParallaxTargetY - $ui.HeroPan.Y
+        if ([math]::Abs($dx) -lt 0.03 -and [math]::Abs($dy) -lt 0.03) {
+            $ui.HeroPan.X = $script:ParallaxTargetX
+            $ui.HeroPan.Y = $script:ParallaxTargetY
+            if ($script:ParallaxActive) {
+                $script:ParallaxActive = $false
+                [Windows.Media.CompositionTarget]::remove_Rendering($script:RenderHandler)
+            }
+            return
+        }
+        $alpha = 1.0 - [math]::Exp(-11.0 * $dt)
+        $ui.HeroPan.X += $dx * $alpha
+        $ui.HeroPan.Y += $dy * $alpha
+    }
+    $win.Add_MouseMove({
+        param($s, $e)
+        if ($Snapshot -or $script:HeroPaused -or $script:Page -ne 'home') { return }
+        try {
+            $pos = $e.GetPosition($ui.Root)
+            $nx = (($pos.X / 1180.0) - 0.5) * 2.0
+            $ny = (($pos.Y / 720.0) - 0.5) * 2.0
+            $script:ParallaxTargetX = [math]::Max(-10.0, [math]::Min(10.0, -$nx * 8.5))
+            $script:ParallaxTargetY = [math]::Max(-6.5, [math]::Min(6.5, -$ny * 5.5))
+            if (-not $script:ParallaxActive -and $script:RenderHandler) {
+                if (-not $script:ParallaxWatch.IsRunning) { $script:ParallaxWatch.Start() }
+                $script:ParallaxLastSec = $script:ParallaxWatch.Elapsed.TotalSeconds
+                $script:ParallaxActive = $true
+                [Windows.Media.CompositionTarget]::add_Rendering($script:RenderHandler)
+            }
+        } catch { }
+    })
+    $win.Add_MouseLeave({
+        $script:ParallaxTargetX = 0.0; $script:ParallaxTargetY = 0.0
+        if (-not $script:ParallaxActive -and $script:RenderHandler -and -not $script:HeroPaused -and $script:Page -eq 'home') {
+            if (-not $script:ParallaxWatch.IsRunning) { $script:ParallaxWatch.Start() }
+            $script:ParallaxLastSec = $script:ParallaxWatch.Elapsed.TotalSeconds
+            $script:ParallaxActive = $true
+            [Windows.Media.CompositionTarget]::add_Rendering($script:RenderHandler)
+        }
+    })
+    Start-PlayShimmerLoop
+}
+
+function Set-CinemaMode([bool]$on) {
+    if ($Snapshot -or $script:Launching) { return }
+    if ($on -eq $script:CinemaMode) { return }
+    if ($on -and $script:Page -ne 'home') { Show-Page 'home' }
+    $script:CinemaMode = $on
+    try {
+        if ($on) {
+            if ($ui.UiLayer) {
+                $ui.UiLayer.IsHitTestVisible = $false
+                $ui.UiLayer.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 300 (New-CubicEase 'EaseOut')))
+            }
+            if ($ui.UiLayerScale) {
+                $ui.UiLayerScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 0.965 320 (New-CubicEase 'EaseOut')))
+                $ui.UiLayerScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 0.965 320 (New-CubicEase 'EaseOut')))
+            }
+            if ($ui.HeroScrim) { $ui.HeroScrim.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.22 360 (New-CubicEase 'EaseOut'))) }
+            if ($ui.CinemaExitLayer) {
+                $ui.CinemaExitLayer.Visibility = 'Visible'
+                $ui.CinemaExitLayer.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.88 300 (New-CubicEase 'EaseOut') 0.0 120))
+            }
+        } else {
+            if ($ui.CinemaExitLayer) {
+                $fade = New-Anim 0.0 220 (New-CubicEase 'EaseOut')
+                $fade.Add_Completed({ if (-not $script:CinemaMode -and $ui.CinemaExitLayer) { $ui.CinemaExitLayer.Visibility = 'Collapsed' } })
+                $ui.CinemaExitLayer.BeginAnimation([Windows.UIElement]::OpacityProperty, $fade)
+            }
+            if ($ui.HeroScrim) { $ui.HeroScrim.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 280 (New-CubicEase 'EaseOut'))) }
+            if ($ui.UiLayer) {
+                $ui.UiLayer.IsHitTestVisible = $true
+                $ui.UiLayer.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 280 (New-CubicEase 'EaseOut')))
+            }
+            if ($ui.UiLayerScale) {
+                $ui.UiLayerScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.0 320 (New-QuintEase 'EaseOut')))
+                $ui.UiLayerScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.0 320 (New-QuintEase 'EaseOut')))
+            }
+        }
+    } catch {
+        if ($ui.UiLayer) { $ui.UiLayer.Opacity = if ($on) { 0.0 } else { 1.0 }; $ui.UiLayer.IsHitTestVisible = -not $on }
+        if ($ui.CinemaExitLayer) { $ui.CinemaExitLayer.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }; $ui.CinemaExitLayer.Opacity = if ($on) { 0.88 } else { 0.0 } }
+    }
+}
+
+function Dismiss-IntroOverlay {
+    if ($script:IntroDone) { return }
+    $script:IntroDone = $true
+    if ($script:IntroTimer) { try { $script:IntroTimer.Stop() } catch { }; $script:IntroTimer = $null }
+    try {
+        if ($ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') {
+            $fade = New-Anim 0.0 340 (New-CubicEase 'EaseOut') 1.0
+            $fade.Add_Completed({ if ($ui.IntroOverlay) { $ui.IntroOverlay.Visibility = 'Collapsed' } })
+            $ui.IntroOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $fade)
+            if ($ui.IntroScale) {
+                $ui.IntroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.07 340 (New-CubicEase 'EaseOut')))
+                $ui.IntroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.07 340 (New-CubicEase 'EaseOut')))
+            }
+        }
+        # Staggered 60 FPS Liquid Glass entrance cascade
+        if ($ui.SidebarSlide) { $ui.SidebarSlide.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim 0.0 420 (New-QuintEase 'EaseOut') -28.0 20)) }
+        if ($ui.TopBarSlide) { $ui.TopBarSlide.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 380 (New-QuintEase 'EaseOut') -18.0 60)) }
+        if ($ui.HeroTitleSlide) { $ui.HeroTitleSlide.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 420 (New-QuintEase 'EaseOut') 16.0 90)) }
+        if ($ui.HeroTitleBlock) { $ui.HeroTitleBlock.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 360 (New-CubicEase 'EaseOut') 0.0 90)) }
+        if ($ui.ScenePill) { $ui.ScenePill.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 360 (New-CubicEase 'EaseOut') 0.0 110)) }
+        if ($ui.HeroDockSlide) { $ui.HeroDockSlide.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 440 (New-QuintEase 'EaseOut') 20.0 130)) }
+        if ($ui.HeroPlayDock) { $ui.HeroPlayDock.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 380 (New-CubicEase 'EaseOut') 0.0 130)) }
+        if ($ui.HeroCardsSlide) { $ui.HeroCardsSlide.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 460 (New-QuintEase 'EaseOut') 20.0 170)) }
+        if ($ui.HeroCardsRow) { $ui.HeroCardsRow.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 380 (New-CubicEase 'EaseOut') 0.0 170)) }
+    } catch {
+        if ($ui.IntroOverlay) { $ui.IntroOverlay.Visibility = 'Collapsed'; $ui.IntroOverlay.Opacity = 0.0 }
+        if ($ui.SidebarSlide) { $ui.SidebarSlide.X = 0.0 }
+        if ($ui.TopBarSlide) { $ui.TopBarSlide.Y = 0.0 }
+        if ($ui.HeroTitleBlock) { $ui.HeroTitleBlock.Opacity = 1.0 }
+        if ($ui.ScenePill) { $ui.ScenePill.Opacity = 1.0 }
+        if ($ui.HeroPlayDock) { $ui.HeroPlayDock.Opacity = 1.0 }
+        if ($ui.HeroCardsRow) { $ui.HeroCardsRow.Opacity = 1.0 }
+    }
+}
+
+function Play-EntranceAnim {
+    if ($Snapshot) {
+        $script:IntroDone = $true
+        if ($ui.IntroOverlay) { $ui.IntroOverlay.Visibility = 'Collapsed'; $ui.IntroOverlay.Opacity = 0.0 }
+        return
+    }
+    try {
+        $ui.Root.Opacity = 0.0
+        $ui.RootScale.ScaleX = 0.975
+        $ui.RootScale.ScaleY = 0.975
+        $ui.Root.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 240 (New-CubicEase 'EaseOut') 0.0))
+        $ui.RootScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.0 300 (New-QuintEase 'EaseOut') 0.975))
+        $ui.RootScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.0 300 (New-QuintEase 'EaseOut') 0.975))
+
+        if ($ui.IntroOverlay -and -not $script:IntroDone) {
+            if ($ui.SidebarSlide) { $ui.SidebarSlide.X = -28.0 }
+            if ($ui.TopBarSlide) { $ui.TopBarSlide.Y = -18.0 }
+            if ($ui.HeroTitleBlock) { $ui.HeroTitleBlock.Opacity = 0.0 }
+            if ($ui.ScenePill) { $ui.ScenePill.Opacity = 0.0 }
+            if ($ui.HeroPlayDock) { $ui.HeroPlayDock.Opacity = 0.0 }
+            if ($ui.HeroCardsRow) { $ui.HeroCardsRow.Opacity = 0.0 }
+            $ui.IntroOverlay.Visibility = 'Visible'
+            $ui.IntroOverlay.Opacity = 1.0
+            if ($ui.IntroScale) {
+                $back = New-Object Windows.Media.Animation.BackEase
+                $back.EasingMode = [Windows.Media.Animation.EasingMode]::EaseOut
+                $back.Amplitude = 0.24
+                $ui.IntroScale.ScaleX = 0.82
+                $ui.IntroScale.ScaleY = 0.82
+                $ui.IntroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.0 480 $back 0.82))
+                $ui.IntroScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.0 480 $back 0.82))
+            }
+            $it = New-Object Windows.Threading.DispatcherTimer
+            $it.Interval = [TimeSpan]::FromMilliseconds(740)
+            $it.Add_Tick({ Dismiss-IntroOverlay })
+            $script:IntroTimer = $it
+            $it.Start()
+        }
+    } catch {
+        $ui.Root.Opacity = 1.0; $ui.RootScale.ScaleX = 1.0; $ui.RootScale.ScaleY = 1.0
+        Dismiss-IntroOverlay
+    }
+}
+
+function Stop-LaunchTimers {
+    if ($script:LaunchTimer) { try { $script:LaunchTimer.Stop() } catch { }; $script:LaunchTimer = $null }
+    if ($script:LaunchPhaseTimer) { try { $script:LaunchPhaseTimer.Stop() } catch { }; $script:LaunchPhaseTimer = $null }
+}
+
+function Cancel-LaunchPreview {
+    if (-not $script:Launching -or $script:LaunchCancelling) { return }
+    $script:LaunchCancelling = $true
+    Stop-LaunchTimers
+    try {
+        $fade = New-Anim 0.0 240 (New-CubicEase 'EaseOut')
+        $fade.Add_Completed({
+            $ui.LaunchOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $ui.LaunchOverlay.Opacity = 0.0
+            $ui.LaunchOverlay.Visibility = 'Collapsed'
+            $script:Launching = $false
+            $script:LaunchCancelling = $false
+            if ($script:LaunchPlayer) { try { $script:LaunchPlayer.Stop() } catch { } }
+            if ($script:MusicPlayer -and -not $script:HeroPaused -and -not [bool]$script:State.audioMuted -and (Get-AudioVolumePct) -gt 0) { try { $script:MusicPlayer.Play() } catch { } }
+            Update-AudioButton
+        })
+        $ui.LaunchOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $fade)
+    } catch {
+        $ui.LaunchOverlay.Visibility = 'Collapsed'
+        $script:Launching = $false
+        $script:LaunchCancelling = $false
+        Update-AudioButton
+    }
+}
+
+function Start-LaunchSequence([switch]$Preview) {
+    if ($script:Launching) { return }
+    if (-not $Preview) {
+        if ($script:Running) { return }
+        if (-not $script:GameExe -or -not $script:DarnerExe -or $script:Install) { Start-Game; return }
+        if (@(Get-DarnerProcesses | Where-Object { $_.Kind -eq 'game' -and -not $_.LeftBehind }).Count) { Start-Game; return }
+    }
+    if ($Snapshot) {
+        if (-not $Preview) { Start-Game }
+        return
+    }
+    if ($script:CinemaMode) { Set-CinemaMode $false }
+    if (-not $script:IntroDone) { Dismiss-IntroOverlay }
+    $script:Launching = $true
+    $script:LaunchCancelling = $false
+    $script:LaunchIsPreview = [bool]$Preview
+    Set-EqRunning $false
+    try {
+        if ($script:MusicPlayer) { $script:MusicPlayer.Pause() }
+        $sfx = Join-Path (Get-ThemeDir) 'sfx-launch-drop.mp3'
+        $volPct = Get-AudioVolumePct
+        if ((Test-Path -LiteralPath $sfx -PathType Leaf) -and -not [bool]$script:State.audioMuted -and $volPct -gt 0) {
+            if (-not $script:LaunchPlayer) { $script:LaunchPlayer = New-Object Windows.Media.MediaPlayer }
+            $script:LaunchPlayer.Open((New-Object Uri $sfx))
+            $script:LaunchPlayer.Volume = [math]::Min(1.0, ($volPct / 100.0) * 1.35)
+            $script:LaunchPlayer.Position = [TimeSpan]::Zero
+            $script:LaunchPlayer.Play()
+        }
+    } catch { }
+
+    $ui.LaunchProfile.Text = if ($ui.HeroSummary) { $ui.HeroSummary.Text } else { '' }
+    $ui.LaunchStatus.Text = T 'launch.step_init'
+    # Detach any previous WPF HoldEnd animation clocks before resetting local start values.
+    try {
+        $ui.LaunchOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+        $ui.LaunchBarFill.BeginAnimation([Windows.FrameworkElement]::WidthProperty, $null)
+        $ui.LaunchCrestScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+        $ui.LaunchCrestScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+        $ui.LaunchTextY.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $null)
+        $ui.LaunchTextBlock.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+        $ui.LaunchRing1Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+        $ui.LaunchRing1Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+        $ui.LaunchRing1.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+        $ui.LaunchRing2Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+        $ui.LaunchRing2Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+        $ui.LaunchRing2.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+        if ($ui.LaunchRing3) {
+            $ui.LaunchRing3Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+            $ui.LaunchRing3Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+            $ui.LaunchRing3.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+        }
+        if ($ui.LaunchCrestShimmer) {
+            $ui.LaunchCrestShimmer.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $ui.LaunchCrestShimmerX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null)
+        }
+    } catch { }
+    $ui.LaunchOverlay.Visibility = 'Visible'
+    $ui.LaunchOverlay.Opacity = 0.0
+    $ui.LaunchBarFill.Width = 0
+    $ui.LaunchCrestScale.ScaleX = 0.62; $ui.LaunchCrestScale.ScaleY = 0.62
+    $ui.LaunchTextY.Y = 16; $ui.LaunchTextBlock.Opacity = 0.0
+    $ui.LaunchRing1Scale.ScaleX = 0.55; $ui.LaunchRing1Scale.ScaleY = 0.55; $ui.LaunchRing1.Opacity = 0.0
+    $ui.LaunchRing2Scale.ScaleX = 0.55; $ui.LaunchRing2Scale.ScaleY = 0.55; $ui.LaunchRing2.Opacity = 0.0
+    if ($ui.LaunchRing3) { $ui.LaunchRing3Scale.ScaleX = 0.55; $ui.LaunchRing3Scale.ScaleY = 0.55; $ui.LaunchRing3.Opacity = 0.0 }
+    if ($ui.LaunchCrestShimmer) { $ui.LaunchCrestShimmer.Opacity = 0.0; $ui.LaunchCrestShimmerX.X = 0.0 }
+
+    try {
+        $back = New-Object Windows.Media.Animation.BackEase
+        $back.EasingMode = [Windows.Media.Animation.EasingMode]::EaseOut
+        $back.Amplitude = 0.35
+        $ui.LaunchOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 240 (New-CubicEase 'EaseOut') 0.0))
+        $ui.LaunchCrestScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.0 520 $back 0.62 40))
+        $ui.LaunchCrestScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.0 520 $back 0.62 40))
+        $ui.LaunchRing1Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 2.75 950 (New-QuintEase 'EaseOut') 0.55))
+        $ui.LaunchRing1Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 2.75 950 (New-QuintEase 'EaseOut') 0.55))
+        $ui.LaunchRing1.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 950 (New-CubicEase 'EaseOut') 0.85))
+        $ui.LaunchRing2Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 2.40 1050 (New-QuintEase 'EaseOut') 0.55 170))
+        $ui.LaunchRing2Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 2.40 1050 (New-QuintEase 'EaseOut') 0.55 170))
+        $ui.LaunchRing2.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 1050 (New-CubicEase 'EaseOut') 0.72 170))
+        if ($ui.LaunchRing3) {
+            $ui.LaunchRing3Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 2.10 1120 (New-QuintEase 'EaseOut') 0.55 340))
+            $ui.LaunchRing3Scale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 2.10 1120 (New-QuintEase 'EaseOut') 0.55 340))
+            $ui.LaunchRing3.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 1120 (New-CubicEase 'EaseOut') 0.65 340))
+        }
+        if ($ui.LaunchCrestShimmer) {
+            $ui.LaunchCrestShimmerX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim 240.0 740 (New-CubicEase 'EaseInOut') 0.0 280))
+            $ui.LaunchCrestShimmer.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-PulseOpacityAnim 0.92 280 350 680 1020))
+        }
+        $ui.LaunchTextY.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 420 (New-QuintEase 'EaseOut') 16.0 160))
+        $ui.LaunchTextBlock.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 360 (New-CubicEase 'EaseOut') 0.0 160))
+        $ui.LaunchBarFill.BeginAnimation([Windows.FrameworkElement]::WidthProperty, (New-Anim 308.0 1980 (New-CubicEase 'EaseInOut') 0.0 160))
+    } catch { }
+
+    $isPreview = [bool]$Preview
+    $script:LaunchPhaseStep = 0
+    $pt = New-Object Windows.Threading.DispatcherTimer
+    $pt.Interval = [TimeSpan]::FromMilliseconds(700)
+    $pt.Add_Tick({
+        $script:LaunchPhaseStep++
+        if ($script:LaunchPhaseStep -eq 1) {
+            $ui.LaunchStatus.Text = T 'launch.step_profile'
+        } elseif ($script:LaunchPhaseStep -eq 2) {
+            $ui.LaunchStatus.Text = if ($isPreview) { T 'launch.preview' } else { T 'launch.step_go' }
+            if ($script:LaunchPhaseTimer) { $script:LaunchPhaseTimer.Stop() }
+        }
+    }.GetNewClosure())
+    $script:LaunchPhaseTimer = $pt
+    $pt.Start()
+
+    $lt = New-Object Windows.Threading.DispatcherTimer
+    $lt.Interval = [TimeSpan]::FromMilliseconds($(if ($isPreview) { 2450 } else { 2150 }))
+    $lt.Add_Tick({
+        Stop-LaunchTimers
+        if ($isPreview) {
+            Cancel-LaunchPreview
+        } else {
+            if ($script:LaunchPlayer) { try { $script:LaunchPlayer.Stop() } catch { } }
+            try { $ui.LaunchOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+            $ui.LaunchOverlay.Visibility = 'Collapsed'
+            $ui.LaunchOverlay.Opacity = 0.0
+            $script:Launching = $false
+            Invoke-Safe { Start-Game }
+            if (-not $script:Running -and -not $script:HeroPaused) {
+                if ($script:MusicPlayer -and -not [bool]$script:State.audioMuted -and (Get-AudioVolumePct) -gt 0) { try { $script:MusicPlayer.Play() } catch { } }
+                Update-AudioButton
+            }
+        }
+    }.GetNewClosure())
+    $script:LaunchTimer = $lt
+    $lt.Start()
+}
+
+function Start-HeroMedia {
+    $ui.HeroVideo.Add_MediaEnded({
+        if (-not $script:HeroPaused -and $ui.HeroVideo.Visibility -eq 'Visible') {
+            $nextPos = [TimeSpan]::Zero
+            if ($script:SceneIndex -eq 0 -and $script:ThemeScenes.Count -gt 1 -and $script:ThemeScenes[0].Name -eq 'bg-00-auto-reel') {
+                $phaseSec = Get-MusicReelPhaseSec
+                $cycleDur = ($script:ThemeScenes.Count - 1) * $script:ReelStepSec
+                if ($phaseSec -ge 0.40 -and $phaseSec -le ($cycleDur - 0.40)) {
+                    $nextPos = [TimeSpan]::FromSeconds($phaseSec)
+                }
+            }
+            $ui.HeroVideo.Position = $nextPos
+            $ui.HeroVideo.Play()
+        }
+    })
+    $ui.HeroVideo.Add_MediaFailed({
+        try { $ui.HeroVideo.Visibility = 'Collapsed' } catch { }
+        Start-HeroKenBurns
+    })
+    $dir = Get-ThemeDir
+    $cardArt = Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'card-*' -and $_.Extension.ToLowerInvariant() -in '.jpg', '.jpeg', '.png' } | Select-Object -First 1
+    if ($cardArt) { $ui.GameCardArt.Source = Load-Bitmap $cardArt.FullName }
+    $script:ThemeScenes = @(Get-ThemeScenes)
+    $script:ScenePosters = @{}
+    for ($i = 0; $i -lt $script:ThemeScenes.Count; $i++) {
+        $bmp = Load-Bitmap $script:ThemeScenes[$i].Poster
+        if ($bmp) { $script:ScenePosters[$i] = $bmp }
+    }
+    $savedIdx = if ($null -ne $script:State.themeScene) { [int]$script:State.themeScene } else { 0 }
+    if ($script:ThemeScenes.Count -and -not $ui.GameCardArt.Source) {
+        $ui.GameCardArt.Source = if ($script:ScenePosters.ContainsKey(0)) { $script:ScenePosters[0] } else { Load-Bitmap $script:ThemeScenes[0].Poster }
+    }
+    Set-HeroScene $savedIdx
+    Start-HeroAudio
+    Init-LiquidPhysics
+}
+
+function Set-HeroPaused([bool]$paused) {
+    $script:HeroPaused = $paused
+    if ($paused) {
+        try { if ($ui.HeroVideo.Visibility -eq 'Visible') { $ui.HeroVideo.Pause() } } catch { }
+        if ($script:GifTimer) { try { $script:GifTimer.Stop() } catch { } }
+        Stop-ReelSyncTimer
+        if ($script:ParallaxActive -and $script:RenderHandler) {
+            $script:ParallaxActive = $false
+            try { [Windows.Media.CompositionTarget]::remove_Rendering($script:RenderHandler) } catch { }
+        }
+        if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Stop() } catch { } }
+        Stop-HeroKenBurns
+        if ($script:MusicPlayer) { try { $script:MusicPlayer.Pause() } catch { } }
+        Set-EqRunning $false
+    } else {
+        if ($script:ThemeScenes.Count) {
+            $sc = $script:ThemeScenes[$script:SceneIndex]
+            if ($sc.Kind -eq 'video' -and $ui.HeroVideo.Visibility -eq 'Visible') { try { $ui.HeroVideo.Play() } catch { } }
+            elseif ($sc.Kind -eq 'gif' -and $script:GifTimer) { try { $script:GifTimer.Start() } catch { } }
+            elseif ($sc.Kind -eq 'image' -or $ui.HeroVideo.Visibility -ne 'Visible') { Start-HeroKenBurns }
+            if ($script:SceneIndex -eq 0 -and $sc.Name -eq 'bg-00-auto-reel') { Start-ReelSyncTimer }
+        }
+        if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Start() } catch { } }
+        if ($script:MusicPlayer -and -not [bool]$script:State.audioMuted -and (Get-AudioVolumePct) -gt 0) { try { $script:MusicPlayer.Play() } catch { } }
+        Update-AudioButton
+    }
+}
+
+function Stop-HeroMedia {
+    $script:HeroPaused = $true
+    $script:LaunchCancelling = $false
+    Stop-GifLoop
+    Stop-HeroKenBurns
+    Stop-ReelSyncTimer
+    Stop-LaunchTimers
+    if ($script:IntroTimer) { try { $script:IntroTimer.Stop() } catch { }; $script:IntroTimer = $null }
+    if ($script:ParallaxActive -and $script:RenderHandler) {
+        $script:ParallaxActive = $false
+        try { [Windows.Media.CompositionTarget]::remove_Rendering($script:RenderHandler) } catch { }
+    }
+    if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Stop() } catch { } }
+    try { $ui.HeroVideo.Stop(); $ui.HeroVideo.Close() } catch { }
+    if ($script:MusicPlayer) { try { $script:MusicPlayer.Stop(); $script:MusicPlayer.Close() } catch { }; $script:MusicPlayer = $null }
+    if ($script:LaunchPlayer) { try { $script:LaunchPlayer.Stop(); $script:LaunchPlayer.Close() } catch { }; $script:LaunchPlayer = $null }
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2779,14 +4680,42 @@ function Show-Page([string]$page) {
         foreach ($k in $script:Pages.Keys) { $ui[$script:Pages[$k]].Visibility = if ($k -eq $page) { 'Visible' } else { 'Collapsed' } }
         $ui[$script:NavFor[$page]].IsChecked = $true
         foreach ($k in $script:TabFor.Keys) { $ui[$script:TabFor[$k]].IsChecked = ($k -eq $page) }
+        $targetVeil = if ($page -eq 'home') { 0.0 } else { 1.0 }
+        $pgEl = $ui[$script:Pages[$page]]
+        $pgTr = if ($pgEl.RenderTransform -is [Windows.Media.TranslateTransform]) { $pgEl.RenderTransform } else { $null }
+        if ($Snapshot) {
+            $ui.PageGlassVeil.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $ui.PageGlassVeil.Opacity = $targetVeil
+            $pgEl.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $pgEl.Opacity = 1.0
+            if ($pgTr) { $pgTr.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $null); $pgTr.Y = 0.0 }
+        } else {
+            try {
+                $ui.PageGlassVeil.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim $targetVeil 280 (New-CubicEase 'EaseOut')))
+                $pgEl.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 220 (New-CubicEase 'EaseOut') 0.0))
+                if ($pgTr) { $pgTr.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 260 (New-QuintEase 'EaseOut') 14.0)) }
+            } catch {
+                $ui.PageGlassVeil.Opacity = $targetVeil
+                $pgEl.Opacity = 1.0
+                if ($pgTr) { $pgTr.Y = 0.0 }
+            }
+        }
         $script:Page = $page
         if ($page -eq 'stats') { Update-Stats }
     } finally { $script:Switching = $false }
 }
 
 function Update-Side {
-    $ui.GameState.Text = if ($script:GameExe) { T 'side.game_ready' } else { T 'side.game_missing' }
-    $ui.GameState.Foreground = Get-Brush $(if ($script:GameExe) { '#6FD36A' } else { '#F0A050' })
+    $ready = [bool]$script:GameExe
+    $ui.GameState.Text = if ($ready) { T 'side.game_ready' } else { T 'side.game_missing' }
+    $c = Get-Brush $(if ($ready) { '#34D399' } else { '#FBBF24' })
+    $ui.GameState.Foreground = $c
+    if ($ui.GameDot) { $ui.GameDot.Fill = $c }
+    if ($ui.SideMetaText) {
+        $runCount = @(Get-RunLogs).Count
+        $modeTag = if ($script:State.auto) { T 'home.mode_auto' } else { T 'home.mode_manual' }
+        $ui.SideMetaText.Text = (T 'home.sessions_count' $runCount) + '  |  ' + $modeTag
+    }
     $name = [Environment]::UserName
     $ui.UserName.Text = $name
     $ui.UserInitials.Text = ($name.Substring(0, [math]::Min(2, $name.Length))).ToUpperInvariant()
@@ -2801,6 +4730,15 @@ function Update-Home {
     $ui.PlayText.Text = if ($script:Running) { T 'play.running' } else { T 'play.play' }
     $ui.PlayGlyph.Text = if ($script:Running) { [string][char]0xE916 } else { [string][char]0xE768 }
     $ui.PlayButton.IsEnabled = -not $script:Running
+    $console = if ($p.console -eq 'series-s') { 'Series S' } else { 'Series X' }
+    if ($ui.HeroSummary) {
+        $tags = @($console)
+        if ($p.console -eq 'series-x') { $tags += (T "res.$($p.res)") }
+        if ($p.dlss -ne 'off') { $tags += ('DLSS ' + (T "dlss.$($p.dlss)")) }
+        if ($p.fg -ge 2) { $tags += "FG $($p.fg)X" }
+        if ($p.rt -ne 'off') { $tags += ('RT ' + (T "rt.$($p.rt)")) }
+        $ui.HeroSummary.Text = $tags -join '  |  '
+    }
     $parts = @()
     if ($script:GameSizeGB) { $parts += T 'home.info_size' $script:GameSizeGB }
     if ($script:Pc.Disk) { $parts += T 'home.info_free' $script:Pc.Disk.FreeGB }
@@ -2810,7 +4748,6 @@ function Update-Home {
         $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
     }
     $ui.FgBig.Text = if ($p.fg -ge 2) { T 'home.fg_on' $p.fg } else { T 'home.fg_off' }
-    $console = if ($p.console -eq 'series-s') { 'Series S' } else { 'Series X' }
     $on = @($plan.Packs | Where-Object On).Count
     $ui.FgSub.Text = T 'home.fg_sub' $console (T "dlss.$($p.dlss)") $on $plan.Packs.Count
     $last = $script:State.lastRun
@@ -2838,19 +4775,19 @@ function Update-Auto {
     $i = 0
     foreach ($row in (Get-PcRows $pc)) {
         $t.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition))
-        $a = New-Text $row[0] 12 '#9A8FB0'; $a.Margin = '0,3'
-        $b = New-Text $row[1] 12 '' -Wrap; $b.Margin = '0,3'
+        $a = New-Text $row[0] 12 '#98A4BC'; $a.Margin = '0,3'
+        $b = New-Text $row[1] 12 '#EFF3FA' -Wrap; $b.Margin = '0,3'
         [Windows.Controls.Grid]::SetRow($a, $i); [Windows.Controls.Grid]::SetRow($b, $i); [Windows.Controls.Grid]::SetColumn($b, 1)
         [void]$t.Children.Add($a); [void]$t.Children.Add($b)
         $i++
     }
     $ui.ReasonList.Children.Clear()
-    foreach ($r in (Get-Reasons $pc $script:Plan)) { [void]$ui.ReasonList.Children.Add((New-Line ([string][char]0xE73E) '#F05AA8' $r)) }
+    foreach ($r in (Get-Reasons $pc $script:Plan)) { [void]$ui.ReasonList.Children.Add((New-Line ([string][char]0xE73E) '#FF6B95' $r)) }
     $ui.TodoList.Children.Clear()
     $todo = @(Get-Todo $pc)
-    if (-not $todo.Count) { [void]$ui.TodoList.Children.Add((New-Line ([string][char]0xE73E) '#6FD36A' (T 'todo.nothing'))) }
+    if (-not $todo.Count) { [void]$ui.TodoList.Children.Add((New-Line ([string][char]0xE73E) '#34D399' (T 'todo.nothing'))) }
     foreach ($x in $todo) {
-        $glyph, $color = switch ($x.Level) { 'fix' { [string][char]0xE783, '#FF6A6A' } 'warn' { [string][char]0xE7BA, '#F0B050' } default { [string][char]0xE946, '#7AB8FF' } }
+        $glyph, $color = switch ($x.Level) { 'fix' { [string][char]0xE783, '#FB7185' } 'warn' { [string][char]0xE7BA, '#FBBF24' } default { [string][char]0xE946, '#38BDF8' } }
         [void]$ui.TodoList.Children.Add((New-Line $glyph $color $x.Text ([string]$x.Action)))
     }
     $ui.AutoReset.IsEnabled = $script:State.adjust.Count -gt 0
@@ -2946,18 +4883,35 @@ function Update-Settings {
 
         $ui.PackList.Children.Clear()
         foreach ($pk in $script:Plan.Packs) {
+            $card = New-Object Windows.Controls.Border
+            $card.CornerRadius = '12'
+            $card.Padding = '12,9'
+            $card.Margin = '0,0,0,8'
+            $card.BorderThickness = '1'
+            $card.Background = Get-Brush $(if ($pk.On) { '#441C253B' } else { '#2A121726' })
+            $card.BorderBrush = Get-Brush $(if ($pk.On) { '#44FF6B95' } else { '#24FFFFFF' })
             $cb = New-Object Windows.Controls.CheckBox
-            $cb.Style = $win.FindResource('Check'); $cb.Tag = $pk.Id; $cb.IsChecked = $pk.On; $cb.Margin = '0,4,0,8'; $cb.IsEnabled = $pk.Usable
+            $cb.Style = $win.FindResource('Check'); $cb.Tag = $pk.Id; $cb.IsChecked = $pk.On; $cb.Margin = '0'; $cb.IsEnabled = $pk.Usable
             $sp = New-Object Windows.Controls.StackPanel
-            [void]$sp.Children.Add((New-Text $pk.Title 12.5 '' -Bold))
+            [void]$sp.Children.Add((New-Text $pk.Title 12.5 '#FFFFFF' -Bold))
+            if ($pk.Sub) {
+                $subTb = New-Text $pk.Sub 10.8 '#BAC6DC' -Wrap
+                $subTb.Margin = '0,2,0,0'
+                [void]$sp.Children.Add($subTb)
+            }
             $sw = if ($pk.Set.Count) { ($pk.Set.Keys | ForEach-Object { $v = $pk.Set[$_]; $n = $_ -replace '^DARNER_', ''; if ($v -eq '1') { $n } else { "$n=$v" } }) -join ', ' } else { '' }
             if ($pk.Missing.Count) { $sw = ($sw + "`n" + (T 'set.pack_missing' ((@($pk.Missing) | ForEach-Object { $_ -replace '^DARNER_', '' }) -join ', '))).Trim() }
-            $sub = if ($sw) { "$($pk.Sub)`n$sw" } else { $pk.Sub }
-            [void]$sp.Children.Add((New-Text $sub 10.5 '#9A8FB0' -Wrap))
+            if ($sw) {
+                $swTb = New-Text $sw 10 '#7DD3FC' -Wrap
+                $swTb.FontFamily = 'Consolas'
+                $swTb.Margin = '0,3,0,0'
+                [void]$sp.Children.Add($swTb)
+            }
             $cb.Content = $sp
             $cb.ToolTip = $pk.Why
             $cb.Add_Click({ param($s, $e) Invoke-Safe { Set-Manual; $script:State.packs[$s.Tag] = [bool]$s.IsChecked; Save-State; Update-Plan } })
-            [void]$ui.PackList.Children.Add($cb)
+            $card.Child = $cb
+            [void]$ui.PackList.Children.Add($card)
         }
         if ($ui.ExtraBox.Text -ne [string]$script:State.extra) { $ui.ExtraBox.Text = [string]$script:State.extra }
         $ui.CommandBox.Text = Format-Command $script:DarnerExe $script:Plan.Args $script:Plan.Env
@@ -3019,7 +4973,7 @@ function Update-System {
     $ui.DarnerPath.Text = if ($script:DarnerExe) { $script:DarnerExe } else { T 'sys.no_darner' }
     $origin = Get-DarnerOrigin $script:DarnerExe
     $ui.DarnerOrigin.Text = Format-DarnerOrigin $origin
-    $ui.DarnerOrigin.Foreground = if ($origin -and $origin.Kind -eq 'source' -and -not $origin.Stale) { '#6FD36A' } else { '#F0B050' }
+    $ui.DarnerOrigin.Foreground = if ($origin -and $origin.Kind -eq 'source' -and -not $origin.Stale) { '#34D399' } else { '#FBBF24' }
     $ui.UseSourceBuild.Visibility = if ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { 'Visible' } else { 'Collapsed' }
     # No darner.exe at all: the releases page, for a player who did not build this source, and the one the
     # browser left in Downloads or on the Desktop, which the player takes with the button.
@@ -3034,15 +4988,15 @@ function Update-System {
     $ui.DefaultSaves.Visibility = if ($data.Why -eq 'picked') { 'Visible' } else { 'Collapsed' }
     $ui.HomePath.Text = (T 'sys.home' $vhome) + "`n" + (T 'sys.cache_line' $cacheDir)
     $ui.ComponentList.Children.Clear()
-    [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#7AB8FF' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))
+    [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#38BDF8' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))
     foreach ($c in @(Get-Components $pc | Where-Object Show)) {
         $g = New-Object Windows.Controls.Grid
         $g.Margin = '0,4'
         $g.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
         $col = New-Object Windows.Controls.ColumnDefinition; $col.Width = 'Auto'; $g.ColumnDefinitions.Add($col)
         $sp = New-Object Windows.Controls.StackPanel
-        [void]$sp.Children.Add((New-Text $c.Name 12.5 '' -Bold))
-        $color = if ($c.Present) { '#6FD36A' } elseif ($script:InstallFailed[$c.Id]) { '#FF6A6A' } elseif ($c.Useful) { '#F0B050' } else { '#9A8FB0' }
+        [void]$sp.Children.Add((New-Text $c.Name 12.5 '#FFFFFF' -Bold -Wrap))
+        $color = if ($c.Present) { '#34D399' } elseif ($script:InstallFailed[$c.Id]) { '#FB7185' } elseif ($c.Useful) { '#FBBF24' } else { '#98A4BC' }
         [void]$sp.Children.Add((New-Text (Format-ComponentState $c) 10.5 $color -Wrap))
         [void]$g.Children.Add($sp)
         $b = New-InstallButton $c.Id
@@ -3088,6 +5042,14 @@ function Update-All {
     try { Update-System } finally { $script:Building = $false }
     if ($script:Page -eq 'stats') { Update-Stats }
     Update-InstallUi
+    if ($ui.TopCinema) { $ui.TopCinema.ToolTip = T 'home.cinema_tip' }
+    if ($ui.TopPreview) { $ui.TopPreview.ToolTip = T 'home.preview_tip' }
+    if ($ui.TopTheme) { $ui.TopTheme.ToolTip = T 'home.theme_tip' }
+    if ($ui.TopFolder) { $ui.TopFolder.ToolTip = T 'home.folder_tip' }
+    if ($ui.TopBell) { $ui.TopBell.ToolTip = T 'home.bell_tip' }
+    if ($ui.HeroProfilePill) { $ui.HeroProfilePill.ToolTip = T 'home.profile_tip' }
+    Update-SceneTooltip
+    Update-AudioButton
 }
 
 function Update-Pc {
@@ -3156,7 +5118,7 @@ function Start-Game([switch]$NoAsk) {
     # No is remembered (installSkip) until the player installs it from SYSTEME.
     $miss = if ($NoAsk) { @() } else { @(Get-MissingComponents $script:Pc) }
     if ($miss.Count) {
-        $answer = [Windows.MessageBox]::Show($win, ((T 'play.ask_install') + "`n`n" + (Format-ComponentList $miss)), 'Darner', 'YesNoCancel', 'Question')
+        $answer = [Windows.MessageBox]::Show($win, ((T 'play.ask_install') + "`n`n" + (Format-ComponentList $miss)), 'Launcher GTA VI', 'YesNoCancel', 'Question')
         if ($answer -eq 'Cancel') { return }
         if ($answer -eq 'Yes') { $script:StartAfterInstall = [bool](Start-Install @($miss | ForEach-Object Id)); return }
         foreach ($c in $miss) { $script:State.installSkip[$c.Id] = $true }
@@ -3215,6 +5177,7 @@ function Start-Game([switch]$NoAsk) {
             foreach ($k in $savedRunEnv.Keys) { Set-EnvValue $k $savedRunEnv[$k] }
         }
         $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $script:Plan.Preload; Key = $script:Plan.PreloadKey; Gone = 0 }
+        Set-HeroPaused $true
         $ui.HomeStatus.Text = if ($script:Plan.Preload) { T 'play.started_preload' } else { T 'play.started' }
         $script:StatusHeld = $true
     } finally { Set-Busy '' }
@@ -3246,6 +5209,7 @@ function Watch-Game {
         return
     }
     $script:Running = $null
+    Set-HeroPaused $false
     $log = Get-RunLogs | Where-Object { $_.LastWriteTime -ge $r.Started } | Select-Object -First 1
     $a = if ($log) { Get-RunAnalysis $log.FullName } else { $null }
     $notes = @(Update-FromRun $a $r.Preload $r.Key)
@@ -3271,7 +5235,88 @@ function Select-File([string]$filter, [string]$start) {
 # ---------------------------------------------------------------------------------------------------------------
 foreach ($k in $script:NavFor.Keys) { $ui[$script:NavFor[$k]].Add_Checked({ param($s, $e) Show-Page ($script:NavFor.Keys | Where-Object { $script:NavFor[$_] -eq $s.Name } | Select-Object -First 1) }) }
 foreach ($k in $script:TabFor.Keys) { $ui[$script:TabFor[$k]].Add_Checked({ param($s, $e) Show-Page ($script:TabFor.Keys | Where-Object { $script:TabFor[$_] -eq $s.Name } | Select-Object -First 1) }) }
-foreach ($n in 'DragTop', 'DragSide') { $ui[$n].Add_MouseLeftButtonDown({ try { $win.DragMove() } catch { } }) }
+foreach ($n in 'DragTop', 'DragSide') { $ui[$n].Add_MouseLeftButtonDown({ param($s, $e) if ($ui.AudioSlider -and $ui.AudioSlider.IsMouseOver) { return }; if ($e.ButtonState -eq 'Pressed') { try { $win.DragMove() } catch { } } }) }
+if ($ui.TopCinema) { $ui.TopCinema.Add_Click({ Invoke-Safe { Set-CinemaMode (-not $script:CinemaMode) } }) }
+if ($ui.CinemaExitLayer) { $ui.CinemaExitLayer.Add_MouseLeftButtonUp({ Invoke-Safe { Set-CinemaMode $false } }) }
+if ($ui.IntroOverlay) { $ui.IntroOverlay.Add_MouseLeftButtonUp({ Invoke-Safe { Dismiss-IntroOverlay } }) }
+if ($ui.LaunchOverlay) { $ui.LaunchOverlay.Add_MouseLeftButtonUp({ Invoke-Safe { if ($script:Launching -and $script:LaunchIsPreview) { Cancel-LaunchPreview } } }) }
+if ($ui.HeroProfilePill) {
+    $rimN = $win.FindResource('GlassRim')
+    $rimS = $win.FindResource('GlassRimStrong')
+    $ui.HeroProfilePill.Add_MouseEnter({ $ui.HeroProfilePill.BorderBrush = $rimS; $ui.HeroProfilePill.Background = Get-Brush '#AA141B2E' }.GetNewClosure())
+    $ui.HeroProfilePill.Add_MouseLeave({ $ui.HeroProfilePill.BorderBrush = $rimN; $ui.HeroProfilePill.Background = Get-Brush '#880B0F1A' }.GetNewClosure())
+    $ui.HeroProfilePill.Add_MouseLeftButtonUp({ Show-Page 'settings' })
+}
+if ($ui.ScenePill) {
+    $ui.ScenePill.Add_MouseWheel({
+        param($s, $e)
+        Invoke-Safe {
+            if ($script:ThemeScenes.Count -gt 1) {
+                $delta = if ($e.Delta -lt 0) { 1 } else { -1 }
+                Set-HeroScene ($script:SceneIndex + $delta) -Save
+                $e.Handled = $true
+            }
+        }
+    })
+}
+$win.Add_PreviewKeyDown({
+    param($s, $e)
+    Invoke-Safe {
+        $inTextBox = ($e.OriginalSource -is [Windows.Controls.TextBox]) -or ([Windows.Input.Keyboard]::FocusedElement -is [Windows.Controls.TextBox])
+        if ($e.Key -eq 'Escape') {
+            if ($script:CinemaMode) { Set-CinemaMode $false; $e.Handled = $true; return }
+            if (-not $script:IntroDone -and $ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') { Dismiss-IntroOverlay; $e.Handled = $true; return }
+            if ($script:Launching -and $script:LaunchIsPreview) { Cancel-LaunchPreview; $e.Handled = $true; return }
+            return
+        }
+        if (-not $script:IntroDone -and $ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') {
+            if ($e.Key -eq 'Space' -or $e.Key -eq 'Return') { Dismiss-IntroOverlay; $e.Handled = $true }
+            return
+        }
+        if ($inTextBox) { return }
+        if ($e.Key -eq 'F' -and -not $script:Launching) {
+            Set-CinemaMode (-not $script:CinemaMode)
+            $e.Handled = $true
+        } elseif ($e.Key -eq 'M') {
+            Toggle-HeroAudio
+            $e.Handled = $true
+        } elseif (($e.Key -eq 'Left' -or $e.Key -eq 'Right') -and $script:Page -eq 'home' -and -not $script:Launching -and $script:ThemeScenes.Count -gt 1) {
+            if ($ui.AudioSlider -and $ui.AudioSlider.IsKeyboardFocusWithin) { return }
+            $delta = if ($e.Key -eq 'Right') { 1 } else { -1 }
+            Set-HeroScene ($script:SceneIndex + $delta) -Save
+            $e.Handled = $true
+        }
+    }
+})
+$ui.TopPreview.Add_Click({ Invoke-Safe { Start-LaunchSequence -Preview } })
+$ui.TopScene.Add_Click({
+    Invoke-Safe {
+        $script:ThemeScenes = @(Get-ThemeScenes)
+        $script:ScenePosters = @{}
+        for ($i = 0; $i -lt $script:ThemeScenes.Count; $i++) {
+            $bmp = Load-Bitmap $script:ThemeScenes[$i].Poster
+            if ($bmp) { $script:ScenePosters[$i] = $bmp }
+        }
+        if ($script:ThemeScenes.Count) { Set-HeroScene ($script:SceneIndex + 1) -Save }
+        else { $ui.HomeStatus.Text = T 'home.scene_none'; $script:StatusHeld = $true }
+    }
+})
+$ui.TopAudio.Add_Click({ Invoke-Safe { Toggle-HeroAudio } })
+if ($ui.AudioSlider) {
+    $ui.AudioSlider.Add_ValueChanged({
+        param($s, $e)
+        if (-not $script:UpdatingAudioUi) { Set-AudioVolume ([int][math]::Round($e.NewValue)) }
+    })
+    $ui.AudioSlider.Add_PreviewMouseLeftButtonUp({ Save-State })
+    $ui.AudioSlider.Add_LostMouseCapture({ Save-State })
+    $ui.AudioSlider.Add_KeyUp({ Save-State })
+}
+if ($ui.EqPill) { $ui.EqPill.Add_MouseLeftButtonUp({ Invoke-Safe { Toggle-HeroAudio } }) }
+$ui.TopTheme.Add_Click({
+    $d = Get-ThemeDir
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force $d | Out-Null }
+    Open-Path $d
+})
 $ui.TopFolder.Add_Click({ Open-Path $vhome })
 $ui.TopBell.Add_Click({ Show-Page 'auto' })
 $ui.TopMin.Add_Click({ $win.WindowState = 'Minimized' })
@@ -3279,7 +5324,7 @@ $ui.TopClose.Add_Click({ $win.Close() })
 $ui.GameTile.Add_MouseLeftButtonUp({ Show-Page 'system' })
 $ui.CardRun.Add_MouseLeftButtonUp({ Show-Page 'stats' })
 $ui.CardFg.Add_MouseLeftButtonUp({ Show-Page 'auto' })
-$ui.PlayButton.Add_Click({ Invoke-Safe { Start-Game } })
+$ui.PlayButton.Add_Click({ Invoke-Safe { Start-LaunchSequence } })
 $ui.PlayGear.Add_Click({ Show-Page 'settings' })
 $ui.AutoApply.Add_Click({ Invoke-Safe { Invoke-AutoConfig } })
 $ui.AutoBannerButton.Add_Click({ Invoke-Safe { Invoke-AutoConfig } })
@@ -3297,7 +5342,7 @@ $ui.ConfigSave.Add_Click({
         if ($script:State.extra -ne $ui.ExtraBox.Text) { $script:State.extra = $ui.ExtraBox.Text; Update-Plan }
         $name = ([string]$ui.ConfigName.Text).Trim()
         if (-not $name) { Show-Message (T 'set.config_noname') 'Warning'; return }
-        if ($script:State.configs.ContainsKey($name) -and [Windows.MessageBox]::Show($win, (T 'set.config_replace' $name), 'Darner', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ($script:State.configs.ContainsKey($name) -and [Windows.MessageBox]::Show($win, (T 'set.config_replace' $name), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return }
         Set-Manual
         [void](Save-NamedConfig $name $script:Plan.Profile $script:Plan.Packs ([string]$script:State.extra))
         Save-State; Update-Plan
@@ -3308,7 +5353,7 @@ $ui.ConfigSave.Add_Click({
 $ui.ConfigDelete.Add_Click({
     Invoke-Safe {
         $name = ([string]$ui.ConfigName.Text).Trim()
-        if ($script:State.configs.ContainsKey($name) -and [Windows.MessageBox]::Show($win, (T 'set.config_delete_confirm' $name), 'Darner', 'YesNo', 'Question') -eq 'Yes') {
+        if ($script:State.configs.ContainsKey($name) -and [Windows.MessageBox]::Show($win, (T 'set.config_delete_confirm' $name), 'Launcher GTA VI', 'YesNo', 'Question') -eq 'Yes') {
             [void](Remove-NamedConfig $name)
             $ui.ConfigName.Text = ''
             Save-State; Update-Plan
@@ -3386,7 +5431,7 @@ $ui.UseSourceBuild.Add_Click({
 $ui.EndLeftover.Add_Click({
     Invoke-Safe {
         $stale = @(Get-DarnerProcesses | Where-Object LeftBehind)
-        if ($stale.Count -and [Windows.MessageBox]::Show($win, (T 'sys.end_confirm' $stale.Count), 'Darner', 'YesNo', 'Question') -eq 'Yes') {
+        if ($stale.Count -and [Windows.MessageBox]::Show($win, (T 'sys.end_confirm' $stale.Count), 'Launcher GTA VI', 'YesNo', 'Question') -eq 'Yes') {
             foreach ($v in $stale) { & taskkill.exe /PID $v.Id /T /F 2>&1 | Out-Null }
             Start-Sleep -Seconds 2
             Update-Pc; Update-All
@@ -3400,7 +5445,7 @@ $ui.ClearShaders.Add_Click({
     Invoke-Safe {
         $cache = $cacheDir
         $parts = @(Get-ShaderCacheParts $cache)
-        if ($parts.Count -and [Windows.MessageBox]::Show($win, (T 'sys.clear_confirm' $cache), 'Darner', 'YesNo', 'Warning') -eq 'Yes') {
+        if ($parts.Count -and [Windows.MessageBox]::Show($win, (T 'sys.clear_confirm' $cache), 'Launcher GTA VI', 'YesNo', 'Warning') -eq 'Yes') {
             Set-Busy (T 'busy.clear')
             try { foreach ($x in $parts) { Remove-Item -LiteralPath $x -Recurse -Force -ErrorAction SilentlyContinue } } finally { Set-Busy '' }
             $script:State.preloaded = $null; Save-State; Update-Plan
@@ -3453,7 +5498,9 @@ $wa = [Windows.SystemParameters]::WorkArea
 $fit = [math]::Min(1.0, [math]::Min(($wa.Width - 40) / 1180, ($wa.Height - 40) / 720))
 $win.Width = 1180 * $fit; $win.Height = 720 * $fit
 Draw-Hero $ui.Hero
+Start-HeroMedia
 Set-StaticTexts $win
+$win.Add_Closing({ Stop-HeroMedia })
 
 $script:Started = $false
 $win.Add_ContentRendered({
@@ -3474,6 +5521,7 @@ $win.Add_ContentRendered({
         if ($runs.Count) { $script:LastAnalysis = Get-RunAnalysis $runs[0].FullName }
         Update-All
         Show-Page 'home'
+        Play-EntranceAnim
         $timer.Start()
         if ($Snapshot) { Save-Snapshots $Snapshot; $win.Close(); return }
         $note = Get-UpdateNote
@@ -3508,9 +5556,33 @@ function Save-Snapshots([string]$dir) {
         $fs = [IO.File]::Create((Join-Path $full "launcher-$($script:LangTag)-$page.png"))
         try { $enc.Save($fs) } finally { $fs.Dispose() }
     }
+    # Also capture a mid-sequence frame of the Liquid Glass Launch Overlay for visual inspection.
+    Show-Page 'home'
+    $ui.LaunchProfile.Text = if ($ui.HeroSummary) { $ui.HeroSummary.Text } else { '' }
+    $ui.LaunchStatus.Text = T 'launch.step_profile'
+    $ui.LaunchOverlay.Visibility = 'Visible'
+    $ui.LaunchOverlay.Opacity = 1.0
+    $ui.LaunchCrestScale.ScaleX = 1.0; $ui.LaunchCrestScale.ScaleY = 1.0
+    $ui.LaunchRing1Scale.ScaleX = 1.65; $ui.LaunchRing1Scale.ScaleY = 1.65; $ui.LaunchRing1.Opacity = 0.55
+    $ui.LaunchRing2Scale.ScaleX = 1.28; $ui.LaunchRing2Scale.ScaleY = 1.28; $ui.LaunchRing2.Opacity = 0.72
+    if ($ui.LaunchRing3) { $ui.LaunchRing3Scale.ScaleX = 1.02; $ui.LaunchRing3Scale.ScaleY = 1.02; $ui.LaunchRing3.Opacity = 0.48 }
+    if ($ui.LaunchCrestShimmer) { $ui.LaunchCrestShimmer.Opacity = 0.72; $ui.LaunchCrestShimmerX.X = 108.0 }
+    $ui.LaunchTextY.Y = 0; $ui.LaunchTextBlock.Opacity = 1.0
+    $ui.LaunchBarFill.Width = 195
+    Update-Screen
+    $bmpL = New-Object Windows.Media.Imaging.RenderTargetBitmap 1180, 720, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+    $bmpL.Render($ui.Root)
+    $encL = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $encL.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmpL))
+    $fsL = [IO.File]::Create((Join-Path $full "launcher-$($script:LangTag)-launch.png"))
+    try { $encL.Save($fsL) } finally { $fsL.Dispose() }
+    $ui.LaunchOverlay.Visibility = 'Collapsed'
+    $ui.LaunchOverlay.Opacity = 0.0
+    if ($ui.LaunchCrestShimmer) { $ui.LaunchCrestShimmer.Opacity = 0.0; $ui.LaunchCrestShimmerX.X = 0.0 }
     Show-Page 'home'
 }
 
 [void]$win.ShowDialog()
 $timer.Stop()
+Stop-HeroMedia
 if ($script:ExitCode) { exit $script:ExitCode }

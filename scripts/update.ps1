@@ -1,15 +1,17 @@
-# Brings this Liquid Glass Darner launcher up to date with its GitHub repository, github.com/freezouille/Darner-fix:
-#   - Launcher UI, performance packs, locales and SDK helpers come from the dedicated branch "liquid" (keeping the
-#     base "main" launcher separate, and never touching local theme\ HD media or user files).
+# Brings this Liquid Glass Darner launcher up to date:
+#   - Launcher UI, performance packs, locales and SDK helpers come from the dedicated branch "liquid" on
+#     github.com/freezouille/Darner-fix (keeping the base "main" launcher separate, and never touching local
+#     theme\ HD media or user files).
 #   - In a standalone Discord folder (no Cargo.toml), only the launcher runtime files are synced (never Rust sources).
-#   - darner.exe (when there is no local cargo build) comes from GitHub's release latest-<channel> (main or beta),
-#     verified by SHA-256, and never downgrades a user-provided newer/official v2026.12.14+ darner.exe.
+#   - darner.exe (when there is no local cargo build) comes from the official TrustNo1/Darner releases on
+#     git.gtahub.st (e.g. v2026.12.16.01+), verified by exact size + PE header (with fallback to
+#     freezouille/Darner-fix releases if gtahub is unreachable), and never downgrades a newer local darner.exe.
 #
 #   .\scripts\update.ps1                update now
 #   .\scripts\update.ps1 -Check         only say whether there is something new (exit 0: up to date, 2: new, 1: error)
-#   .\scripts\update.ps1 -Branch beta   use the beta darner.exe release channel; -Branch main goes back
+#   .\scripts\update.ps1 -Branch beta   allow pre-release darner.exe channel; -Branch main uses stable releases
 #
-# Only from that repository, over HTTPS. ASCII only.
+# HTTPS only. ASCII only.
 [CmdletBinding()]
 param(
     [string]$To = '',
@@ -21,8 +23,10 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Repo = 'freezouille/Darner-fix'
 $UiBranch = 'liquid'
+$OfficialApi = 'https://git.gtahub.st/api/v1/repos/TrustNo1/Darner/releases?limit=6'
+$OfficialDlPrefix = 'https://git.gtahub.st/TrustNo1/Darner/releases/download/'
 
-# The darner.exe release channel: the one asked for (main or beta only), else the last update's, else main.
+# The darner.exe release channel: main (stable) or beta (includes prereleases / beta fallback).
 function Resolve-Branch([string]$asked, $old) {
     $channels = @('main', 'beta')
     if ($asked) {
@@ -45,7 +49,9 @@ function Read-Manifest([string]$path) {
     try { $o = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
     $files = @{}
     if ($o.files) { foreach ($p in $o.files.PSObject.Properties) { $files[$p.Name] = [string]$p.Value } }
-    $exe = if ($o.exe -and [string]$o.exe.sha256) { @{ sha = [string]$o.exe.sha; sha256 = [string]$o.exe.sha256 } } else { $null }
+    $exe = if ($o.exe -and ([string]$o.exe.sha256 -or [string]$o.exe.tag)) {
+        @{ tag = [string]$o.exe.tag; sha = [string]$o.exe.sha; sha256 = [string]$o.exe.sha256; source = [string]$o.exe.source }
+    } else { $null }
     @{ sha = [string]$o.sha; branch = [string]$o.branch; uiBranch = [string]$o.uiBranch; built = [bool]$o.built; files = $files; exe = $exe }
 }
 
@@ -117,11 +123,31 @@ function Get-Latest([string]$tmp, [string]$br) {
     @{ sha = [string]$c.sha; date = [string]$c.commit.committer.date; message = ([string]$c.commit.message -split "`r?`n")[0] }
 }
 
-# The darner.exe GitHub built for the channel (.github\workflows\darner-exe.yml): release latest-<channel> and
-# its assets darner.exe and build.json (commit, build date, SHA-256).
-function Get-ReleaseBuild([string]$tmp, [string]$ch) {
+# Official Darner releases on git.gtahub.st/TrustNo1/Darner (e.g. v2026.12.16.01+).
+function Get-OfficialDarnerRelease([string]$tmp, [string]$ch) {
+    $f = Join-Path $tmp 'gtahub-releases.json'
+    & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' --output $f $OfficialApi 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    try { $rels = @(Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+    foreach ($rel in $rels) {
+        if ($rel.draft) { continue }
+        if ($rel.prerelease -and $ch -ne 'beta') { continue }
+        $exe = @($rel.assets | Where-Object { $_.name -eq 'darner.exe' }) | Select-Object -First 1
+        if (-not $exe) { continue }
+        $url = [string]$exe.browser_download_url
+        if (-not $url.StartsWith($OfficialDlPrefix)) { continue }
+        $built = $null
+        $ts = if ($rel.published_at) { [string]$rel.published_at } else { [string]$rel.created_at }
+        if ($ts) { try { $built = [datetimeoffset]::Parse($ts) } catch { $built = $null } }
+        return @{ source = 'gtahub'; tag = [string]$rel.tag_name; sha = ''; sha256 = ''; url = $url; built = $built; size = [int64]$exe.size }
+    }
+    $null
+}
+
+# Fallback: darner.exe built by GitHub Actions on freezouille/Darner-fix (release latest-<channel>).
+function Get-GitHubReleaseBuild([string]$tmp, [string]$ch) {
     $f = Join-Path $tmp 'release.json'
-    & curl.exe --location --fail --silent -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $f "https://api.github.com/repos/$Repo/releases/tags/latest-$ch" 2>$null
+    & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $f "https://api.github.com/repos/$Repo/releases/tags/latest-$ch" 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     $rel = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
     $exe = @($rel.assets | Where-Object { $_.name -eq 'darner.exe' }) | Select-Object -First 1
@@ -135,14 +161,41 @@ function Get-ReleaseBuild([string]$tmp, [string]$ch) {
     if ([string]$b.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$b.sha -notmatch '^[0-9a-f]{40}$') { return $null }
     $built = $null
     if ($b.built) { try { $built = [datetimeoffset]::Parse([string]$b.built) } catch { $built = $null } }
-    @{ sha = [string]$b.sha; sha256 = ([string]$b.sha256).ToUpperInvariant(); url = [string]$exe.browser_download_url; built = $built; size = [int64]$exe.size }
+    @{ source = 'github'; tag = "latest-$ch"; sha = [string]$b.sha; sha256 = ([string]$b.sha256).ToUpperInvariant(); url = [string]$exe.browser_download_url; built = $built; size = [int64]$exe.size }
 }
 
-# Whether the folder's darner.exe should be replaced by GitHub's release build. Never downgrades a user-provided
-# newer or official v2026.12.14+ (embedded-models) darner.exe to an older GitHub release.
+function Get-ReleaseBuild([string]$tmp, [string]$ch) {
+    $off = Get-OfficialDarnerRelease $tmp $ch
+    if ($off) { return $off }
+    Get-GitHubReleaseBuild $tmp $ch
+}
+
+function Get-ReleaseLabel($rb) {
+    if (-not $rb) { return '' }
+    if ($rb.tag -and $rb.source -eq 'gtahub') { return $rb.tag }
+    if ($rb.sha -and $rb.sha.Length -ge 7) { return $rb.sha.Substring(0, 7) }
+    [string]$rb.tag
+}
+
+# Whether the folder's darner.exe should be replaced by the release build. Never downgrades a newer local darner.exe
+# and skips redundant downloads when the current darner.exe already matches this release.
 function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', $oldExe = $null) {
-    if (-not $rb -or $prof -or $rb.sha256 -eq $have) { return $false }
+    if (-not $rb -or $prof) { return $false }
+    if ($rb.sha256 -and $rb.sha256 -eq $have) { return $false }
+    if ($oldExe -and $rb.tag -and $oldExe.tag -eq $rb.tag -and $oldExe.sha256 -and $oldExe.sha256 -eq $have) { return $false }
     if (-not $have) { return $true }
+    if ($rb.source -eq 'gtahub') {
+        if ($oldExe -and $oldExe.sha256 -eq $have -and $oldExe.tag -ne $rb.tag) { return $true }
+        if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            $item = Get-Item -LiteralPath $exePath
+            if ($item.Length -lt 80MB -and $rb.size -ge 80MB) { return $true }
+            if ($item.Length -eq $rb.size -and $rb.built -and $item.LastWriteTimeUtc -ge $rb.built.UtcDateTime.AddHours(-1)) { return $false }
+            if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
+            if ($rb.built -and $item.LastWriteTimeUtc -lt $rb.built.UtcDateTime.AddMinutes(-15)) { return $true }
+            return $false
+        }
+        return $true
+    }
     if ($oldExe -and $oldExe.sha256 -eq $have) { return $true }
     if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         $item = Get-Item -LiteralPath $exePath
@@ -150,6 +203,17 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
         if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
     }
     $true
+}
+
+function Test-ValidPe([string]$path) {
+    try {
+        $fs = [IO.File]::OpenRead($path)
+        try {
+            $b = New-Object byte[] 2
+            $n = $fs.Read($b, 0, 2)
+            return ($n -eq 2 -and $b[0] -eq 0x4D -and $b[1] -eq 0x5A)
+        } finally { $fs.Dispose() }
+    } catch { return $false }
 }
 
 function Invoke-Update {
@@ -176,8 +240,9 @@ function Invoke-Update {
         $oldExe = if ($old) { $old.exe } else { $null }
         $rb = if (-not $prof -and -not $NoBuild) { Get-ReleaseBuild $tmp $script:Branch } else { $null }
         $exeNew = Test-ExeOwed $rb $prof $have $exePath $oldExe
+        $rbLabel = Get-ReleaseLabel $rb
         if (-not $newFiles -and -not $owed -and -not $exeNew) { Write-Host "Up to date: $short ($($latest.message))"; return 0 }
-        if ($Check) { Write-Host "New: $short ($($latest.message))$(if ($exeNew) { ', darner.exe ' + $rb.sha.Substring(0, 7) })"; return 2 }
+        if ($Check) { Write-Host "New: $short ($($latest.message))$(if ($exeNew) { ', darner.exe ' + $rbLabel })"; return 2 }
 
         $r = @{ Files = $(if ($old) { $old.files } else { @{} }); Changed = @(); Kept = @() }
         $backup = Join-Path $vhome ('update-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -219,10 +284,14 @@ function Invoke-Update {
         }
         $exeInfo = if ($old) { $old.exe } else { $null }
         if ($exeNew) {
-            Write-Host "Downloading darner.exe built from $($rb.sha.Substring(0, 7))"
+            Write-Host ("Downloading darner.exe {0} ({1:N0} MB) from {2}" -f $rbLabel, ($rb.size / 1MB), $rb.source)
             $dl = Join-Path $tmp 'darner.exe'
             Save-Url $rb.url $dl
-            if ((Get-Sha256 $dl) -ne $rb.sha256) { throw 'the downloaded darner.exe does not match its SHA-256: nothing was replaced' }
+            $dlItem = Get-Item -LiteralPath $dl
+            if ($rb.size -gt 0 -and $dlItem.Length -ne $rb.size) { throw "the downloaded darner.exe size ($($dlItem.Length)) does not match release ($($rb.size)): nothing was replaced" }
+            if (-not (Test-ValidPe $dl)) { throw 'the downloaded darner.exe is not a valid Windows executable: nothing was replaced' }
+            $dlSha = Get-Sha256 $dl
+            if ($rb.sha256 -and $dlSha -ne $rb.sha256) { throw 'the downloaded darner.exe does not match its SHA-256: nothing was replaced' }
             if ($have -and -not ($exeInfo -and $exeInfo.sha256 -eq $have)) {
                 New-Item -ItemType Directory -Force $backup | Out-Null
                 Copy-Item -LiteralPath $exePath -Destination (Join-Path $backup 'darner.exe') -Force
@@ -230,8 +299,8 @@ function Invoke-Update {
             }
             try {
                 Copy-Item -LiteralPath $dl -Destination $exePath -Force
-                $exeInfo = @{ sha = $rb.sha; sha256 = $rb.sha256 }
-                Write-Host "darner.exe: $($rb.sha.Substring(0, 7))"
+                $exeInfo = @{ tag = $rb.tag; sha = $rb.sha; sha256 = $dlSha; source = $rb.source }
+                Write-Host "darner.exe: $rbLabel"
             } catch { $failed = 'darner.exe is in use (is the game running?): it is replaced at the next update' }
         }
         $m = [ordered]@{ repo = $Repo; branch = $script:Branch; uiBranch = $UiBranch; sha = $latest.sha; date = $latest.date; message = $latest.message; built = $built

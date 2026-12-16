@@ -191,6 +191,11 @@ function Get-BuiltinPresets {
             packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
             extra = 'DARNER_TEXTURE_QUALITY=full DARNER_TEX_PARK=1 DARNER_TEX_COMPACT=1 DARNER_TEXTURE_ROOM_PERCENT=80 DARNER_KEEP_SHOWN=3 DARNER_PIPELINE_WORKERS=6'
         }
+        'rtx4080-1440-rt' = @{
+            profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 30; rt = 'hardware' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $true; rr = $false; sharpener = $false; fidelity = $false }
+            extra = ''
+        }
     }
 }
 
@@ -376,6 +381,7 @@ function Format-DarnerOrigin($o) {
 # (the picks as base settings, once) or 'apply' (auto-detect again over every row).
 function Get-RigKeys([string]$darner, [string]$mode) {
     if (-not $darner) { return $null }
+    if ((Get-DarnerCliMode $darner) -eq 'run') { return $null }
     $a = @('rig', '--keys')
     if ($mode) { $a += "--$mode" }
     try { $out = & $darner @a 2>$null } catch { return $null }
@@ -450,7 +456,9 @@ function Test-File([string]$dir, [string]$name) { [bool]($dir -and (Test-Path -L
 # darner.exe does not look in by itself: play-nvidia.ps1 names it in DARNER_STREAMLINE_DIR, and so does a start from
 # here (Pass: Set-StartEnvironment).
 $script:EnvStreamline = $env:DARNER_STREAMLINE_DIR
+$script:EnvDlssPath = $env:DARNER_DLSS_PATH
 $script:EnvFidelityFx = $env:DARNER_FIDELITYFX_DIR
+$script:EnvFsrPath = $env:DARNER_FSR_PATH
 
 function Find-Streamline([string]$darnerDir) {
     $ours = Join-Path $vhome 'nvidia-sdk\Streamline\bin\x64'
@@ -462,7 +470,7 @@ function Find-Streamline([string]$darnerDir) {
     $repoDir = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
     $c += $repoDir
     $dir = $c | Where-Object { Test-File $_ 'sl.interposer.dll' } | Select-Object -First 1
-    @{ Dlss = (Test-File $dir 'nvngx_dlss.dll'); Fg = (Test-File $dir 'nvngx_dlssg.dll'); Partial = (-not $complete -and -not $dir -and (Test-File $ours 'sl.interposer.dll'))
+    @{ Dlss = (Test-File $dir 'nvngx_dlss.dll'); Fg = (Test-File $dir 'nvngx_dlssg.dll'); Rr = (Test-File $dir 'nvngx_dlssd.dll'); Partial = (-not $complete -and -not $dir -and (Test-File $ours 'sl.interposer.dll'))
         Dir = $dir; Pass = [bool]($dir -and $dir -eq $repoDir) }
 }
 
@@ -585,6 +593,7 @@ function Get-Pc([string]$game, [string]$darner) {
         Agility = $agility
         DlssFiles = $nvFiles.Dlss
         DlssFg = $nvFiles.Fg
+        DlssRr = $nvFiles.Rr
         DlssPartial = $nvFiles.Partial
         StreamlineDir = $nvFiles.Dir
         StreamlinePass = $nvFiles.Pass
@@ -618,8 +627,17 @@ function ConvertFrom-NvProfileStatus([string[]]$lines, [string]$exe = 'darner.ex
 
 function Get-ShaderHeap([string]$darner, $gpu) {
     if (-not $darner -or $gpu.Vendor -ne 'NVIDIA') { return $null }
-    if (-not (Get-KnownSwitches $darner @('nv-profile'))['nv-profile']) { return $null }
-    try { $out = & $darner nv-profile --status 2>$null } catch { return $null }
+    $k = Get-KnownSwitches $darner @('nv-profile', '--status')
+    if (-not $k['nv-profile']) { return $null }
+    $out = $null
+    if ((Get-DarnerCliMode $darner) -eq 'run' -or -not $k['--status']) {
+        try { $out = & $darner nv-profile 2>$null } catch { return $null }
+    } else {
+        try { $out = & $darner nv-profile --status 2>$null } catch { return $null }
+        if ($LASTEXITCODE -ne 0) {
+            try { $out = & $darner nv-profile 2>$null } catch { return $null }
+        }
+    }
     if ($LASTEXITCODE -ne 0) { return $null }
     ConvertFrom-NvProfileStatus @($out) (Split-Path -Leaf $darner)
 }
@@ -637,7 +655,7 @@ function Get-HwRt([string]$darner, $gpu, [int]$rtx) {
     $key = "$darner|$($gpu.Name)|$($gpu.Driver)"
     if ($script:HwRtCache -and $script:HwRtCache.Key -eq $key) { return $script:HwRtCache.Value }
     $v = $null
-    if ($darner -and (Test-Path -LiteralPath $darner -PathType Leaf)) {
+    if ($darner -and (Test-Path -LiteralPath $darner -PathType Leaf) -and (Get-DarnerCliMode $darner) -ne 'run') {
         $out = @()
         try { $out = @(& $darner 'hardware-rt' 2>$null) } catch { }
         if ($out -contains 'dxr 1.1') { $v = $true } elseif ($out -contains 'no dxr 1.1') { $v = $false }
@@ -680,9 +698,11 @@ function Set-EnvValue([string]$name, [string]$value) {
 function Set-StartEnvironment($data, $pc) {
     Set-EnvValue 'DARNER_DATA_DIR' $(if ($data.Why -in 'picked', 'victory') { $data.Path } else { $script:EnvDataDir })
     # Pass is only set when the files were found nowhere else, Windows' own folder included (it can name one without
-    # them): then this source's folder goes first.
+    # them): then this source's folder goes first. DARNER_DLSS_PATH / DARNER_FSR_PATH cover the run --execute engine.
     Set-EnvValue 'DARNER_STREAMLINE_DIR' $(if ($pc -and $pc.StreamlinePass) { $pc.StreamlineDir } else { $script:EnvStreamline })
+    Set-EnvValue 'DARNER_DLSS_PATH' $(if ($pc -and $pc.StreamlinePass) { $pc.StreamlineDir } else { $script:EnvDlssPath })
     Set-EnvValue 'DARNER_FIDELITYFX_DIR' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFidelityFx })
+    Set-EnvValue 'DARNER_FSR_PATH' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFsrPath })
 }
 
 # The DARNER_ switches this darner.exe knows: their names are in its bytes. A pack's switch that a build does not
@@ -691,10 +711,12 @@ function Set-StartEnvironment($data, $pc) {
 # knows them all.
 # A name not followed by more of a name (DARNER_HW_RT inside DARNER_HW_RT_LIFT does not count). Rust keeps its
 # strings back to back, without a 0 between them: another switch name right after still ends it.
-function Test-WholeName([string]$text, [string]$name) {
+function Test-WholeName([string]$text, [string]$name, [bool]$eof = $true) {
     $i = $text.IndexOf($name, [StringComparison]::Ordinal)
     while ($i -ge 0) {
         $end = $i + $name.Length
+        # Mid-stream chunk: defer matches too close to the tail so the next chunk's overlap sees the trailing bytes.
+        if (-not $eof -and $end + 7 -gt $text.Length) { return $false }
         if ($end -ge $text.Length -or $text[$end] -cnotmatch '[A-Z0-9_]' -or
             [string]::CompareOrdinal($text, $end, 'DARNER_', 0, 7) -eq 0) { return $true }
         $i = $text.IndexOf($name, $i + 1, [StringComparison]::Ordinal)
@@ -711,14 +733,49 @@ function Get-KnownSwitches([string]$darner, [string[]]$names) {
     if (-not $c -or $c.Key -ne $key) { $c = @{ Key = $key; Names = @{} }; $script:KnownCache = $c }
     $todo = @($names | Where-Object { $_ -and -not $c.Names.ContainsKey($_) } | Select-Object -Unique)
     if ($todo.Count) {
-        $text = $null
-        try { $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($item.FullName)) } catch { }
-        # The whole name: DARNER_HW_RT inside DARNER_HW_RT_LIFT does not count.
-        foreach ($n in $todo) { $c.Names[$n] = ($null -eq $text) -or (Test-WholeName $text $n) }
-        $text = $null
+        # Stream in 4 MB chunks with 256-byte overlap: a 300+ MB darner.exe with embedded DLSS models stays under 15 MB RAM.
+        $pending = New-Object Collections.Generic.List[string]
+        foreach ($n in $todo) { $pending.Add($n); $c.Names[$n] = $false }
+        $readOk = $false
+        $fs = $null
+        try {
+            $enc = [Text.Encoding]::GetEncoding(28591)
+            $fs = [IO.File]::OpenRead($item.FullName)
+            $chunk = 4MB
+            $overlap = 256
+            $buf = New-Object byte[] ($chunk + $overlap)
+            $tailLen = 0
+            $len = $fs.Length
+            while ($pending.Count -gt 0) {
+                $n = $fs.Read($buf, $tailLen, $chunk)
+                if ($n -le 0) { break }
+                $total = $tailLen + $n
+                $eof = ($fs.Position -ge $len)
+                $text = $enc.GetString($buf, 0, $total)
+                for ($j = $pending.Count - 1; $j -ge 0; $j--) {
+                    if (Test-WholeName $text $pending[$j] $eof) {
+                        $c.Names[$pending[$j]] = $true
+                        $pending.RemoveAt($j)
+                    }
+                }
+                if ($eof) { break }
+                $tailLen = [math]::Min($overlap, $total)
+                [Array]::Copy($buf, $total - $tailLen, $buf, 0, $tailLen)
+            }
+            $readOk = $true
+        } catch { } finally { if ($fs) { $fs.Dispose() } }
+        if (-not $readOk) { foreach ($n in $todo) { $c.Names[$n] = $true } }
     }
     foreach ($n in $names) { if ($n) { $r[$n] = [bool]$c.Names[$n] } }
     $r
+}
+
+# Which CLI this darner.exe speaks: 'run' (v2026.12.14+ engine: `run <game> --execute --console ...` + env vars)
+# or 'play' (legacy engine: `play <game> --res ... --set KEY=VAL`). Missing exe defaults to 'play'.
+function Get-DarnerCliMode([string]$darner) {
+    if (-not $darner -or -not (Test-Path -LiteralPath $darner -PathType Leaf)) { return 'play' }
+    $k = Get-KnownSwitches $darner @('DARNER_UPSCALER', 'DARNER_FRAME_GENERATION')
+    if ($k['DARNER_UPSCALER'] -and $k['DARNER_FRAME_GENERATION']) { 'run' } else { 'play' }
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -756,6 +813,7 @@ function ConvertFrom-MenuItems([string]$json) {
 # `darner menu-items`, asked once per darner.exe (its path, size and time, as Get-KnownSwitches does).
 function Get-MenuItems([string]$darner) {
     if (-not $darner) { return $null }
+    if ((Get-DarnerCliMode $darner) -eq 'run') { return $null }
     $item = Get-Item -LiteralPath $darner -ErrorAction SilentlyContinue
     if (-not $item) { return $null }
     $key = "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
@@ -887,9 +945,10 @@ if ($Test) {
         Confirm-That 'cache: no folder, nothing' (@(Get-ShaderCacheParts '').Count -eq 0)
 
         $builtins = Get-BuiltinPresets
-        Confirm-That 'presets: three low/mid presets exist' ($builtins.Count -eq 3) ("count=$($builtins.Count)")
+        Confirm-That 'presets: four built-in presets exist' ($builtins.Count -eq 4) ("count=$($builtins.Count)")
         $script:State = @{ auto = $true; configs = @{}; packs = @{}; extra = '' }
         Confirm-That 'presets: Use-NamedConfig loads eco-8gb' ((Use-NamedConfig 'eco-8gb') -and (-not $script:State.auto) -and $script:State.config -eq 'eco-8gb')
+        Confirm-That 'presets: Use-NamedConfig loads rtx4080-1440-rt' ((Use-NamedConfig 'rtx4080-1440-rt') -and $script:State.profile.rt -eq 'hardware' -and $script:State.profile.fps -eq 30)
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host ''
@@ -1006,63 +1065,114 @@ function Get-Workers($pc) {
 # this PC; the player's own tick wins once auto-config is off.
 function Get-Packs($pc, $profile) {
     $packs = New-Object Collections.Generic.List[object]
-
-    $measured = [ordered]@{ DARNER_POOL_SMALL = '1'; DARNER_SWEEP_OFF_THREAD = '1'; DARNER_PAGE_COMPACT = '1'; DARNER_TEX_PARK_LIVE_ROOM = '1'
-        DARNER_HOST_FLOAT = '1'; DARNER_NULL_ZERO = '1'; DARNER_KEEP_SHOWN = '3'; DARNER_ALIAS_DIRECT = '0' }
-    # With frame generation: the interface recomposed over the generated frames, and the F3 panel drawn in that plane
-    # so it stays readable at 2X (builds with it: feat/fg-panel-ui).
-    if ($profile.fg -ge 2) { $measured.DARNER_FG_UI_RECOMP = '1'; $measured.DARNER_FG_PANEL_UI = '1' }
+    $cliMode = Get-DarnerCliMode $script:DarnerExe
     $nv = $pc.Gpu.Vendor -eq 'NVIDIA'
-    $packs.Add([pscustomobject]@{ Id = 'measured'; Title = T 'pack.measured.title'; Sub = T 'pack.measured.sub'
-        Why = if ($nv) { T 'pack.measured.why_nvidia' } else { T 'pack.measured.why_other' $pc.Gpu.Vendor }; Recommended = $nv; Set = $measured })
 
-    $vram = [ordered]@{}
-    if ($pc.Rig -and $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']) {
-        $vram.DARNER_TEXTURE_ROOM_PERCENT = $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']
-        if ($profile.fg -ge 2) { $vram.DARNER_FRAMEGEN_ROOM_RESERVE = '1' }
+    if ($cliMode -eq 'play') {
+        $measured = [ordered]@{ DARNER_POOL_SMALL = '1'; DARNER_SWEEP_OFF_THREAD = '1'; DARNER_PAGE_COMPACT = '1'; DARNER_TEX_PARK_LIVE_ROOM = '1'
+            DARNER_HOST_FLOAT = '1'; DARNER_NULL_ZERO = '1'; DARNER_KEEP_SHOWN = '3'; DARNER_ALIAS_DIRECT = '0' }
+        # With frame generation: the interface recomposed over the generated frames, and the F3 panel drawn in that plane
+        # so it stays readable at 2X (builds with it: feat/fg-panel-ui).
+        if ($profile.fg -ge 2) { $measured.DARNER_FG_UI_RECOMP = '1'; $measured.DARNER_FG_PANEL_UI = '1' }
+        $packs.Add([pscustomobject]@{ Id = 'measured'; Title = T 'pack.measured.title'; Sub = T 'pack.measured.sub'
+            Why = if ($nv) { T 'pack.measured.why_nvidia' } else { T 'pack.measured.why_other' $pc.Gpu.Vendor }; Recommended = $nv; Set = $measured })
+
+        $vram = [ordered]@{}
+        if ($pc.Rig -and $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']) {
+            $vram.DARNER_TEXTURE_ROOM_PERCENT = $pc.Rig.Start['DARNER_TEXTURE_ROOM_PERCENT']
+            if ($profile.fg -ge 2) { $vram.DARNER_FRAMEGEN_ROOM_RESERVE = '1' }
+        }
+        if ($script:State.adjust.room) {
+            $vram.DARNER_TEXTURE_ROOM_PERCENT = [string]$script:State.adjust.room
+            $vram.Remove('DARNER_FRAMEGEN_ROOM_RESERVE')
+        }
+        $gb = $pc.Gpu.BudgetMB / 1024
+        $vsub = if ($vram.Count) { T 'pack.vram.sub_set' $vram.DARNER_TEXTURE_ROOM_PERCENT } elseif ($gb -ge 14) { T 'pack.vram.sub_big' } else { T 'pack.vram.sub_small' $gb }
+        $packs.Add([pscustomobject]@{ Id = 'vram'; Title = T 'pack.vram.title'; Sub = $vsub; Why = T 'pack.vram.why' $gb $pc.Tier; Recommended = $true; Set = $vram })
     }
-    if ($script:State.adjust.room) {
-        $vram.DARNER_TEXTURE_ROOM_PERCENT = [string]$script:State.adjust.room
-        $vram.Remove('DARNER_FRAMEGEN_ROOM_RESERVE')
-    }
-    $gb = $pc.Gpu.BudgetMB / 1024
-    $vsub = if ($vram.Count) { T 'pack.vram.sub_set' $vram.DARNER_TEXTURE_ROOM_PERCENT } elseif ($gb -ge 14) { T 'pack.vram.sub_big' } else { T 'pack.vram.sub_small' $gb }
-    $packs.Add([pscustomobject]@{ Id = 'vram'; Title = T 'pack.vram.title'; Sub = $vsub; Why = T 'pack.vram.why' $gb $pc.Tier; Recommended = $true; Set = $vram })
 
     $w = Get-Workers $pc
     $ramSet = [ordered]@{ DARNER_PIPELINE_WORKERS = $w }
-    if ($pc.RamGB -is [ValueType] -and $pc.RamGB -gt 0 -and $pc.RamGB -le 16.5) {
+    if ($cliMode -eq 'play' -and $pc.RamGB -is [ValueType] -and $pc.RamGB -gt 0 -and $pc.RamGB -le 16.5) {
         $ramSet.DARNER_WINDOW_KB = '1024'
         $ramSet.DARNER_WINDOW_TAILS = '1'
+    } elseif ($cliMode -eq 'run' -and $pc.RamGB -is [ValueType] -and $pc.RamGB -ge 24) {
+        # Locks APU/XMA audio heap pages in working set (up to 1 GiB) to prevent audio dropouts during long sessions.
+        $ramSet.DARNER_AUDIO_LOCK = '1'
     }
     $packs.Add([pscustomobject]@{ Id = 'ramcpu'; Title = T 'pack.ramcpu.title'; Sub = T 'pack.ramcpu.sub' $w $pc.Threads
         Why = T 'pack.ramcpu.why' $pc.CommitFreeGB $CommitComfortGB; Recommended = $true; Set = $ramSet })
 
-    $packs.Add([pscustomobject]@{ Id = 'stutter'; Title = T 'pack.stutter.title'; Sub = T 'pack.stutter.sub'; Why = T 'pack.stutter.why'; Recommended = $true
-        Set = [ordered]@{ DARNER_FAST_PUBLISH = '1'; DARNER_DUE_INDEX = '1'; DARNER_PLACED_FILLS = '1' } })
+    if ($cliMode -eq 'run') {
+        # v2026.12.14.08 strips Dark screen edges and Screen overlay by default, causing square blocks around treetops
+        # and birds against the sky (release known issue). Explicitly setting both to 0 restores clean sky edges.
+        $packs.Add([pscustomobject]@{ Id = 'clean_sky'; Title = T 'pack.clean_sky.title'; Sub = T 'pack.clean_sky.sub'
+            Why = T 'pack.clean_sky.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_NO_SCREEN_GRADIENT = '0'; DARNER_NO_SCREEN_OVERLAY = '0' } })
 
-    # Ray tracing on the card: a BLAS refit reads only a source whose build list was submitted (gtahub #446, on by
-    # default upstream; without it Aftermath showed an MMU fault in "AS Build or Refit" on about 8 % of a 4070 Ti's
-    # starts). Not measured on our PCs yet, so ticked by hand; a build without it shows the pack greyed. Shown with ray
-    # tracing on only: software ray tracing runs on the card's cores too where it has them (Get-Plan).
-    if ($pc.HwRt -and $profile.rt -ne 'off') {
-        $packs.Add([pscustomobject]@{ Id = 'rtsafe'; Title = T 'pack.rtsafe.title'; Sub = T 'pack.rtsafe.sub'; Why = T 'pack.rtsafe.why'; Recommended = $false
-            Set = [ordered]@{ DARNER_HW_RT_REFIT_BUILT = '1' } })
+        # RTX 40+ DLSS Frame Generation: Streamline backend uses NVIDIA's swapchain proxy + hardware Flip Metering + Reflex
+        # for smooth 2x pacing (the default ngx backend uses a software pacer that can feel juddery).
+        if ($pc.Rtx -ge 40 -and $profile.fg -ge 2 -and $profile.fgType -in 'auto', 'dlss') {
+            $packs.Add([pscustomobject]@{ Id = 'fg_streamline'; Title = T 'pack.fg_streamline.title'; Sub = T 'pack.fg_streamline.sub'
+                Why = T 'pack.fg_streamline.why'; Recommended = [bool]($pc.DlssFiles -and $pc.DlssFg)
+                Set = [ordered]@{ DARNER_FG_BACKEND = 'streamline' } })
+        }
+
+        # v2026.12.14.08 leaves ReBAR GPU_UPLOAD off by default (DARNER_GPU_UPLOAD=0); turn it on for 12+ GB cards.
+        $packs.Add([pscustomobject]@{ Id = 'rebar_upload'; Title = T 'pack.rebar_upload.title'; Sub = T 'pack.rebar_upload.sub'
+            Why = T 'pack.rebar_upload.why'; Recommended = [bool](($pc.Gpu.BudgetMB / 1024) -ge 11)
+            Set = [ordered]@{ DARNER_GPU_UPLOAD = '1' } })
+
+        if ($nv) {
+            $packs.Add([pscustomobject]@{ Id = 'nv_telemetry'; Title = T 'pack.nv_telemetry.title'; Sub = T 'pack.nv_telemetry.sub'
+                Why = T 'pack.nv_telemetry.why'; Recommended = $true
+                Set = [ordered]@{ DARNER_PANEL_GPU_TEMP = '1' } })
+        }
+
+        # Quality-of-life: auto-skip start screen until world loads (never while F1 is open) + 5 FPS idle power saver
+        # after 30 s on pause/map/F1 (instant wake on any input).
+        $packs.Add([pscustomobject]@{ Id = 'qol_start'; Title = T 'pack.qol_start.title'; Sub = T 'pack.qol_start.sub'
+            Why = T 'pack.qol_start.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_SKIP_START = '1'; DARNER_PAUSE_IDLE_SECS = '30' } })
+
+        # DLSS Ray Reconstruction (Sobol + adaptive sparse reflections, NGX Auto preset F). Opt-in; needs nvngx_dlssd.dll.
+        if ($pc.Rtx -ge 20 -and $profile.rt -ne 'off' -and $profile.dlss -ne 'off') {
+            $rrSub = if ($pc.DlssRr) { T 'pack.rr.sub_ready' } else { T 'pack.rr.sub_missing' }
+            $packs.Add([pscustomobject]@{ Id = 'rr'; Title = T 'pack.rr.title'; Sub = $rrSub
+                Why = T 'pack.rr.why'; Recommended = $false
+                Set = [ordered]@{ DARNER_RR = '1' } })
+        }
+
+        $packs.Add([pscustomobject]@{ Id = 'sharpener'; Title = T 'pack.sharpener.title'; Sub = T 'pack.sharpener.sub'
+            Why = T 'pack.sharpener.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_SHARPENER = 'cas' } })
+    } else {
+        $packs.Add([pscustomobject]@{ Id = 'stutter'; Title = T 'pack.stutter.title'; Sub = T 'pack.stutter.sub'; Why = T 'pack.stutter.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_FAST_PUBLISH = '1'; DARNER_DUE_INDEX = '1'; DARNER_PLACED_FILLS = '1' } })
+
+        # Ray tracing on the card: a BLAS refit reads only a source whose build list was submitted (gtahub #446, on by
+        # default upstream; without it Aftermath showed an MMU fault in "AS Build or Refit" on about 8 % of a 4070 Ti's
+        # starts). Not measured on our PCs yet, so ticked by hand; a build without it shows the pack greyed. Shown with ray
+        # tracing on only: software ray tracing runs on the card's cores too where it has them (Get-Plan).
+        if ($pc.HwRt -and $profile.rt -ne 'off') {
+            $packs.Add([pscustomobject]@{ Id = 'rtsafe'; Title = T 'pack.rtsafe.title'; Sub = T 'pack.rtsafe.sub'; Why = T 'pack.rtsafe.why'; Recommended = $false
+                Set = [ordered]@{ DARNER_HW_RT_REFIT_BUILT = '1' } })
+        }
+
+        # Beta channel only (branch beta, the rebar host): the fixes played on a 4080 on 2026-12-09. Full barriers around
+        # the in-place ray tracing updates (87 min without a loss, cost within noise; not a cure: 1 loss in about 100 min)
+        # and rebar's buffer pools off (water that went missing came back). Ticked by default on beta, greyed on a
+        # darner.exe that does not have them.
+        if ((Get-Channel) -eq 'beta') {
+            $packs.Add([pscustomobject]@{ Id = 'beta'; Title = T 'pack.beta.title'; Sub = T 'pack.beta.sub'; Why = T 'pack.beta.why'; Recommended = $true
+                Set = [ordered]@{ DARNER_HW_RT_INPLACE_BARRIERS = 'full'; DARNER_REBAR_POOLS = '0' } })
+        }
+
+        # The console's own mip levels for the compute programs (sky, reflections, occlusion; foxhound #591): closer to the
+        # console's picture, 4 to 8 ms more on the card, a new shader key (one preload). Never on by itself.
+        $packs.Add([pscustomobject]@{ Id = 'fidelity'; Title = T 'pack.fidelity.title'; Sub = T 'pack.fidelity.sub'; Why = T 'pack.fidelity.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_SAMPLE_GRAD = '1' } })
     }
-
-    # Beta channel only (branch beta, the rebar host): the fixes played on a 4080 on 2026-12-09. Full barriers around
-    # the in-place ray tracing updates (87 min without a loss, cost within noise; not a cure: 1 loss in about 100 min)
-    # and rebar's buffer pools off (water that went missing came back). Ticked by default on beta, greyed on a
-    # darner.exe that does not have them.
-    if ((Get-Channel) -eq 'beta') {
-        $packs.Add([pscustomobject]@{ Id = 'beta'; Title = T 'pack.beta.title'; Sub = T 'pack.beta.sub'; Why = T 'pack.beta.why'; Recommended = $true
-            Set = [ordered]@{ DARNER_HW_RT_INPLACE_BARRIERS = 'full'; DARNER_REBAR_POOLS = '0' } })
-    }
-
-    # The console's own mip levels for the compute programs (sky, reflections, occlusion; foxhound #591): closer to the
-    # console's picture, 4 to 8 ms more on the card, a new shader key (one preload). Never on by itself.
-    $packs.Add([pscustomobject]@{ Id = 'fidelity'; Title = T 'pack.fidelity.title'; Sub = T 'pack.fidelity.sub'; Why = T 'pack.fidelity.why'; Recommended = $false
-        Set = [ordered]@{ DARNER_SAMPLE_GRAD = '1' } })
 
     # What this darner.exe does not know is left out; a pack with nothing left cannot be ticked.
     $names = @(foreach ($p in $packs) { $p.Set.Keys })
@@ -1090,7 +1200,7 @@ function Get-ExtraSwitches {
 # Switches in the shader cache's key (crates\darner-gpu\src\shader_cache.rs: KEYED, and what its key adds): a change
 # of one translates again. Whole names first, then families; a name only some builds have does no harm here. The
 # ray tracing switches other than HW_RT and HW_RT_LIFT change no shader (hwrt.rs): they ask for no preload.
-$ShaderKeySwitches = '^DARNER_((HOST_FLOAT|SAMPLE_GRAD|SAMPLED_MARKS|HW_RT|HW_RT_LIFT|EXACT64|RDNA_FLOAT|NAN_SCRUB|PORT_CBV|FILTER_3D|EARLY_DEPTH|VIEW_START_REMAINDER|WATER_VOLUME_PORTALS|HELPER_OWN|FIRST_HALF|STRICT_JOINS|UNIFORM_LOADS|SHADOW_RAYS_LIT|MEMORY_NEAR|THREAD_TICKET|RAW_HIGH|LOOPS_WAVE|HDR_CLAMP|DEFRAG|SAFE_SINGLE_WAVE|CODE_TABLE_AFTER|VMEM_ALIGN4|PAIR_FIRST|MOVREL_WATERFALL|LICM_CBUF|CB_ROWS|CBV_SLOT_GUARD|PARTICLE_KNEE|MASK_RECIPES|FOLD_MOVREL)$|(HWRT_|BVH_|SHADER_|WAVE_|LDS_|LEGACY_|MED3_|MINMAX_|F16_|MESH_|FIRSTLANE_|GUARD_|QUAD_))'
+$ShaderKeySwitches = '^DARNER_((HOST_FLOAT|SAMPLE_GRAD|SAMPLED_MARKS|HW_RT|HW_RT_LIFT|HW_RT_OWN_LANE|POINT_ROUND|USER_ZERO|RR|RR_PRESET|NO_SCREEN_GRADIENT|NO_SCREEN_OVERLAY|NO_VIGNETTE|NO_DOF|POSTFX_GRID|EXACT64|RDNA_FLOAT|NAN_SCRUB|PORT_CBV|FILTER_3D|EARLY_DEPTH|VIEW_START_REMAINDER|WATER_VOLUME_PORTALS|HELPER_OWN|FIRST_HALF|STRICT_JOINS|UNIFORM_LOADS|SHADOW_RAYS_LIT|MEMORY_NEAR|THREAD_TICKET|RAW_HIGH|LOOPS_WAVE|HDR_CLAMP|DEFRAG|SAFE_SINGLE_WAVE|CODE_TABLE_AFTER|VMEM_ALIGN4|PAIR_FIRST|MOVREL_WATERFALL|LICM_CBUF|CB_ROWS|CBV_SLOT_GUARD|PARTICLE_KNEE|MASK_RECIPES|FOLD_MOVREL)$|(HWRT_|BVH_|SHADER_|WAVE_|LDS_|LEGACY_|MED3_|MINMAX_|F16_|MESH_|FIRSTLANE_|GUARD_|QUAD_))'
 
 # A preload for each darner.exe (its bytes), graphics driver and processor: each changes what the pipelines are.
 function Get-PreloadKey($pc, [string]$darner) {
@@ -1099,9 +1209,46 @@ function Get-PreloadKey($pc, [string]$darner) {
     "$hash|$($pc.Gpu.Driver)|$($pc.CpuName)"
 }
 
+# Environment variables for the v2026.12.14+ `run --execute` engine (docs/environment-variables.md).
+# Extra switches in $set overlay profile defaults so manual overrides always win.
+function Get-RunEnvironment($pc, $profile, $set) {
+    $envMap = [ordered]@{}
+    # Borderless avoids windowed titlebar downscaling (2560x1369 on 1440p, #2445) which degrades Frame Generation pacing.
+    $envMap['DARNER_DISPLAY_MODE'] = 'borderless'
+    if ($profile.console -eq 'series-x') {
+        switch ($profile.res) {
+            '4k' { $envMap['DARNER_RESOLUTION'] = '3840x2160' }
+            '1080to1440' { $envMap['DARNER_RESOLUTION'] = '2560x1440'; $envMap['DARNER_RENDER_1080P'] = '1' }
+            default { $envMap['DARNER_RESOLUTION'] = '2560x1440' }
+        }
+    }
+    if ($profile.dlss -eq 'off') {
+        $envMap['DARNER_UPSCALER'] = 'off'
+    } else {
+        $useFsr = ($profile.fgType -eq 'fsr4') -or (-not (Test-DlssPossible $pc) -and $pc.FsrUpscaler)
+        $envMap['DARNER_UPSCALER'] = if ($useFsr) { 'fsr' } else { 'dlss' }
+        $scaleMap = @{ dlaa = 'native'; quality = 'quality'; balanced = 'balanced'; performance = 'performance'; ultraperformance = 'ultra performance' }
+        $envMap['DARNER_UPSCALER_SCALE'] = if ($scaleMap.ContainsKey($profile.dlss)) { $scaleMap[$profile.dlss] } else { [string]$profile.dlss }
+    }
+    if ($profile.fg -ge 2) {
+        $envMap['DARNER_FRAME_GENERATION'] = "$($profile.fg)x"
+        if ($profile.fgType -eq 'dlss') { $envMap['DARNER_FRAME_GENERATOR'] = 'dlss' }
+        elseif ($profile.fgType -in 'fsr', 'fsr4') { $envMap['DARNER_FRAME_GENERATOR'] = 'fsr' }
+    } else {
+        $envMap['DARNER_FRAME_GENERATION'] = 'off'
+    }
+    $envMap['DARNER_FRAME_RATE'] = if ($profile.fps -ge 1000) { 'unlimited' } else { [string]$profile.fps }
+    $envMap['DARNER_MENU_RT'] = if ($profile.rt) { [string]$profile.rt } else { 'off' }
+    if ($set) {
+        foreach ($k in $set.Keys) { $envMap[$k] = [string]$set[$k] }
+    }
+    $envMap
+}
+
 function Get-Plan($pc, [string]$game, [string]$darner) {
     $profile = Get-Profile $pc
     $packs = Get-Packs $pc $profile
+    $cliMode = Get-DarnerCliMode $darner
     $set = [ordered]@{}
     foreach ($p in $packs) { if ($p.On) { foreach ($k in $p.Set.Keys) { $set[$k] = $p.Set[$k] } } }
     $extra = Get-ExtraSwitches
@@ -1113,28 +1260,42 @@ function Get-Plan($pc, [string]$game, [string]$darner) {
     if (-not $pc.HwRt -and $set.Contains('DARNER_HW_RT')) { $set.Remove('DARNER_HW_RT') }
     # F1's software ray tracing runs on the card's cores where it has them (play.rs prefer_hardware_rt) unless
     # DARNER_RT_HARDWARE=0: the pill says software, so the start keeps it in shaders.
-    if ($profile.rt -eq 'software' -and $pc.HwRt -and -not $set.Contains('DARNER_HW_RT') -and -not $set.Contains('DARNER_RT_HARDWARE') -and
+    if ($cliMode -eq 'play' -and $profile.rt -eq 'software' -and $pc.HwRt -and -not $set.Contains('DARNER_HW_RT') -and -not $set.Contains('DARNER_RT_HARDWARE') -and
         (Get-KnownSwitches $darner @('DARNER_RT_HARDWARE'))['DARNER_RT_HARDWARE']) { $set['DARNER_RT_HARDWARE'] = '0' }
     if (-not $script:PreloadKey) { $script:PreloadKey = Get-PreloadKey $pc $darner }
     # The switches that are part of the shader cache's key (shader_cache.rs) make other pipelines: a preload again.
     $shaderPart = @($set.Keys | Where-Object { $_ -match $ShaderKeySwitches } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }) -join ','
     $key = if ($script:PreloadKey) { "$($script:PreloadKey)|rt=$($profile.rt)|$shaderPart" } else { '' }
-    # ForcePreload: PRELOAD SHADERS in the F1 menu, which comes back here through the restart file
-    # (Read-RestartWord); Start-Game clears it once the start that follows has it.
-    $preload = [bool]($script:ForcePreload -or ($script:State.preloadAuto -and $key -and (($script:State.preloaded -ne $key) -or $script:State.adjust.preload)))
     $a = New-Object Collections.Generic.List[string]
-    $a.Add('play'); $a.Add($(if ($game) { $game } else { '<game_scarlett_master.exe>' }))
-    if ($profile.console -eq 'series-s') { $a.Add('--series-s') }
-    foreach ($x in @('--res', $profile.res, '--dlss', $profile.dlss, '--fg-type', $profile.fgType, '--fps', [string]$profile.fps)) { $a.Add($x) }
-    if ($profile.fg -ge 2) { $a.Add('--framegen'); $a.Add([string]$profile.fg) }
-    if ($preload) { $a.Add('--preload') }
-    foreach ($k in $set.Keys) { $a.Add('--set'); $a.Add("$k=$($set[$k])") }
-    [pscustomobject]@{ Profile = $profile; Packs = $packs; Set = $set; Preload = $preload; PreloadKey = $key; Args = $a.ToArray() }
+    $gameArg = if ($game) { $game } else { '<game_scarlett_master.exe>' }
+    $runEnv = [ordered]@{}
+    if ($cliMode -eq 'run') {
+        # The v2026.12.14+ `run --execute` engine manages its own shader cache and preload gate; `run` rejects `--preload`.
+        $preload = $false
+        $a.Add('run'); $a.Add($gameArg); $a.Add('--execute'); $a.Add('--console'); $a.Add($profile.console)
+        $runEnv = Get-RunEnvironment $pc $profile $set
+    } else {
+        # ForcePreload: PRELOAD SHADERS in the F1 menu, which comes back here through the restart file
+        # (Read-RestartWord); Start-Game clears it once the start that follows has it.
+        $preload = [bool]($script:ForcePreload -or ($script:State.preloadAuto -and $key -and (($script:State.preloaded -ne $key) -or $script:State.adjust.preload)))
+        $a.Add('play'); $a.Add($gameArg)
+        if ($profile.console -eq 'series-s') { $a.Add('--series-s') }
+        foreach ($x in @('--res', $profile.res, '--dlss', $profile.dlss, '--fg-type', $profile.fgType, '--fps', [string]$profile.fps)) { $a.Add($x) }
+        if ($profile.fg -ge 2) { $a.Add('--framegen'); $a.Add([string]$profile.fg) }
+        if ($preload) { $a.Add('--preload') }
+        foreach ($k in $set.Keys) { $a.Add('--set'); $a.Add("$k=$($set[$k])") }
+    }
+    [pscustomobject]@{ Profile = $profile; Packs = $packs; Set = $set; Preload = $preload; PreloadKey = $key; CliMode = $cliMode; Env = $runEnv; Args = $a.ToArray() }
 }
 
-function Format-Command([string]$darner, [string[]]$a) {
+function Format-Command([string]$darner, [string[]]$a, $envVars = $null) {
     $exe = if ($darner) { $darner } else { 'darner.exe' }
-    "& '$exe' " + (($a | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' ')
+    $cmd = "& '$exe' " + (($a | ForEach-Object { if ($_ -match '[\s'']') { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' ')
+    if ($envVars -and $envVars.Count) {
+        $prefix = ($envVars.Keys | ForEach-Object { "`$env:$_='$([string]$envVars[$_] -replace "'", "''")'" }) -join '; '
+        return "$prefix; $cmd"
+    }
+    $cmd
 }
 
 # The F1 rows of a profile: the saved rows go over darner.exe's options at a start (play.rs `settings`).
@@ -1198,7 +1359,7 @@ function Get-Reasons($pc, $plan) {
     elseif ($p.fps -lt 1000) { $r.Add((T 'why.fps_cap' $p.fps)) }
     $on = @($plan.Packs | Where-Object On)
     $r.Add((T 'why.packs' $on.Count $plan.Packs.Count (($on | ForEach-Object { $_.Title }) -join ', ')))
-    $r.Add($(if ($plan.Preload) { T 'why.preload_now' } else { T 'why.preload_done' }))
+    $r.Add($(if ($plan.CliMode -eq 'run') { T 'why.preload_engine' } elseif ($plan.Preload) { T 'why.preload_now' } else { T 'why.preload_done' }))
     foreach ($k in 'workers', 'room', 'preload') {
         if ($script:State.adjust[$k]) { $r.Add((T "adjust.$k" $script:State.adjust[$k])) }
     }
@@ -1228,8 +1389,8 @@ function Get-Components($pc) {
     $kind = Get-CardKind $pc
     $fsrPicked = (Get-Profile $pc).fgType -in 'fsr', 'fsr4'
     @(
-        [pscustomobject]@{ Id = 'dlss'; Name = 'DLSS + DLSS Frame Generation (NVIDIA)'; Present = [bool]($pc.DlssFiles -and $pc.DlssFg); Partial = [bool]$pc.DlssPartial
-            Useful = ($pc.Rtx -ge 20); Required = $false; Show = ($pc.Rtx -ge 20 -or $pc.DlssFiles); Script = 'get-nvidia-sdks.ps1'; Verb = 'get-dlss'; MB = 70
+        [pscustomobject]@{ Id = 'dlss'; Name = 'DLSS + Ray Reconstruction + Frame Generation (NVIDIA)'; Present = [bool]($pc.DlssFiles -and $pc.DlssFg); Partial = [bool]$pc.DlssPartial
+            Useful = ($pc.Rtx -ge 20); Required = $false; Show = ($pc.Rtx -ge 20 -or $pc.DlssFiles); Script = 'get-nvidia-sdks.ps1'; Verb = 'get-dlss'; MB = 120
             To = (Join-Path $vhome 'nvidia-sdk'); Declined = (Join-Path $vhome 'nvidia-sdk\declined'); About = 'comp.dlss.about' }
         [pscustomobject]@{ Id = 'fsr'; Name = 'FSR 3 Frame Generation + FSR 4 (AMD)'; Present = [bool]($pc.FsrFiles -and $pc.FsrUpscaler); Partial = [bool]$pc.FsrPartial
             Useful = ($kind -in 'rtx', 'amd_fsr4' -or $fsrPicked); Required = $false; Show = $true; Script = 'get-amd-fsr.ps1'; Verb = 'get-fsr'; MB = 85
@@ -1302,7 +1463,10 @@ function Get-Todo($pc) {
     if ($origin -and $origin.Stale) { & $add 'warn' (T 'todo.stale_build' $origin.Profile $origin.Built) }
     # Only where this source was built: a player running a release darner.exe has nothing to rebuild.
     elseif ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { & $add 'warn' (T 'todo.not_source') }
-    if (-not $pc.Rig) { & $add 'info' (T 'todo.old_darner') }
+    if (-not $pc.Rig) {
+        if ((Get-DarnerCliMode $script:DarnerExe) -eq 'run') { & $add 'info' (T 'todo.new_darner') }
+        else { & $add 'info' (T 'todo.old_darner') }
+    }
     $t
 }
 
@@ -1329,18 +1493,31 @@ function Get-RunAnalysis([string]$path) {
     if ($script:RunCache.ContainsKey($ck)) { return $script:RunCache[$ck] }
     $switches = @{}
     $buckets = @{}
-    foreach ($b in 'menu', 'mid', 'world') { $buckets[$b] = @{ Fps = New-Object Collections.Generic.List[double]; Prep = New-Object Collections.Generic.List[double]; Over100 = 0; Seconds = 0 } }
-    $first = $null; $last = $null; $current = 'menu'; $budget = $null; $filled = $null; $physMin = $null; $commitMin = $null
+    foreach ($b in 'menu', 'mid', 'world') {
+        $buckets[$b] = @{
+            Fps = New-Object Collections.Generic.List[double]; Prep = New-Object Collections.Generic.List[double]
+            P95 = New-Object Collections.Generic.List[double]; DeltaP95 = New-Object Collections.Generic.List[double]
+            GpuBusy = New-Object Collections.Generic.List[double]; Longest = 0.0
+            Over100 = 0; Seconds = 0
+        }
+    }
+    $first = $null; $last = $null; $current = 'menu'; $pendingPresent = $null; $budget = $null; $filled = $null; $physMin = $null; $commitMin = $null
     $made = 0; $beingMade = 0; $pressure = 0; $oom = 0; $errors = 0; $ended = $false
-    $header = $true
+    $lineNo = 0
     $esc = [string][char]27
     foreach ($line in [IO.File]::ReadLines($path)) {
+        $lineNo++
         # A log captured from the console (play-nvidia.ps1's darner-nvidia-*.log) keeps its colour codes.
         if ($line.Contains($esc)) { $line = $line -replace '\x1b\[[0-9;]*m', '' }
-        if ($header) {
-            $header = $false
+        if ($lineNo -eq 1 -and $line.StartsWith('#')) {
             foreach ($m in [regex]::Matches($line, '(DARNER_[A-Z0-9_]+)=(\S*)')) { $switches[$m.Groups[1].Value] = $m.Groups[2].Value }
             if ($line -match 'console=(\S+)') { $switches['console'] = $Matches[1] }
+            continue
+        }
+        if ($lineNo -le 25 -and ($line.StartsWith('launch ') -or $line.StartsWith('settings ') -or $line.StartsWith('console '))) {
+            foreach ($m in [regex]::Matches($line, '(DARNER_[A-Z0-9_]+)=(\S*)')) { $switches[$m.Groups[1].Value] = $m.Groups[2].Value }
+            if ($line -match '--console\s+(series-[xs])') { $switches['console'] = $Matches[1] }
+            elseif ($line -match '^console\s+(series-[xs])') { $switches['console'] = $Matches[1] }
             continue
         }
         if ($line.Length -gt 19 -and $line[4] -eq '-' -and $line[10] -eq 'T') {
@@ -1348,13 +1525,25 @@ function Get-RunAnalysis([string]$path) {
             if (-not $first) { $first = $t }
             $last = $t
         }
-        if ($line.Contains(' draws/frame')) {
-            if ($line -match ' ([\d.]+) fps, [\d.]+ ms/frame \(([\d.]+) preparing.*?, (\d+) draws/frame.*?\((\d+) being made\)') {
+        if ($line.Contains('times between presents over ')) {
+            if ($line -match '95th percentile ([\d.]+), 99th [\d.]+, longest ([\d.]+); change from one to the next: median [\d.]+ ms, 95th percentile ([\d.]+)') {
+                $pendingPresent = @{ P95 = (ConvertTo-Double $Matches[1]); Longest = (ConvertTo-Double $Matches[2]); DeltaP95 = (ConvertTo-Double $Matches[3]) }
+            }
+        } elseif ($line.Contains(' draws/frame')) {
+            if ($line -match ' ([\d.]+) fps, [\d.]+ ms/frame \(([\d.]+)(?: ms)? preparing.*?, (\d+) draws/frame.*?\((\d+) being made\)') {
                 $draws = [int]$Matches[3]
+                $bm = [int]$Matches[4]
                 $current = if ($draws -ge $WorldDraws) { 'world' } elseif ($draws -ge 1000) { 'mid' } else { 'menu' }
                 $buckets[$current].Fps.Add((ConvertTo-Double $Matches[1]))
                 $buckets[$current].Prep.Add((ConvertTo-Double $Matches[2]))
-                if ($current -eq 'world' -and [int]$Matches[4] -gt $beingMade) { $beingMade = [int]$Matches[4] }
+                if ($current -eq 'world' -and $bm -gt $beingMade) { $beingMade = $bm }
+                if ($pendingPresent) {
+                    $buckets[$current].P95.Add($pendingPresent.P95)
+                    $buckets[$current].DeltaP95.Add($pendingPresent.DeltaP95)
+                    if ($pendingPresent.Longest -gt $buckets[$current].Longest) { $buckets[$current].Longest = $pendingPresent.Longest }
+                    $pendingPresent = $null
+                }
+                if ($line -match 'the card about (\d+)% busy') { $buckets[$current].GpuBusy.Add([double]$Matches[1]) }
             }
         } elseif ($line.Contains('frame times:')) {
             if ($line -match ', (\d+) over 100 ms') { $buckets[$current].Over100 += [int]$Matches[1]; $buckets[$current].Seconds++ }
@@ -1363,6 +1552,12 @@ function Get-RunAnalysis([string]$path) {
             if ($line -match 'available_commit_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $commitMin -or $v -lt $commitMin) { $commitMin = $v } }
             if ($line -match 'game_filled_gpu_texture_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $filled -or $v -gt $filled) { $filled = $v } }
             if ($line.Contains('host memory pressure')) { $pressure++ }
+        } elseif ($line.Contains('of a budget of ')) {
+            if ($line -match 'in use (\d+) MB of a budget of (\d+) MB') {
+                $u = [int]$Matches[1]; $b = [int]$Matches[2]
+                if ($null -eq $filled -or $u -gt $filled) { $filled = $u }
+                $budget = $b
+            }
         } elseif ($line.Contains('vram_budget_mb=')) {
             if ($line -match 'vram_budget_mb=(\d+)') { $budget = [int]$Matches[1] }
         } elseif ($line.Contains('pipelines all made')) {
@@ -1370,7 +1565,7 @@ function Get-RunAnalysis([string]$path) {
         }
         if ($line.Contains('0x8007000E')) { $oom++ }
         if ($line.Contains(' ERROR ')) { $errors++ }
-        if ($line.Contains('title suspended; ending the title') -or $line.Contains('window closed: suspending the title')) { $ended = $true }
+        if ($line.Contains('title suspended; ending the title') -or $line.Contains('window closed: suspending the title') -or $line.Contains('title: ending (suspended)')) { $ended = $true }
     }
     $seconds = 0
     if ($first -and $last) {
@@ -1378,11 +1573,14 @@ function Get-RunAnalysis([string]$path) {
     }
     $fgx = 0
     if ($switches['DARNER_FRAMEGEN'] -eq '1' -or $switches['DARNER_FSR_FRAMEGEN']) { $fgx = Get-IntOr $switches['DARNER_FRAMEGEN_X'] 0; if ($fgx -lt 2 -and $switches['DARNER_FSR_FRAMEGEN']) { $fgx = 2 } }
+    elseif ($switches['DARNER_FRAME_GENERATION'] -match '^(\d+)x?$') { $v = [int]$Matches[1]; if ($v -eq 1) { $fgx = 2 } elseif ($v -ge 2) { $fgx = $v } }
     $rows = foreach ($b in 'menu', 'mid', 'world') {
         $x = $buckets[$b]
         $fps = Get-Median $x.Fps
         [pscustomobject]@{ Bucket = $b; Samples = $x.Fps.Count; Fps = $fps; FpsFg = if ($fgx -ge 2 -and $null -ne $fps) { $fps * $fgx } else { $null }
-            Prep = Get-Median $x.Prep; Over100PerMin = if ($x.Seconds) { 60.0 * $x.Over100 / $x.Seconds } else { $null } }
+            Prep = Get-Median $x.Prep; Over100PerMin = if ($x.Seconds) { 60.0 * $x.Over100 / $x.Seconds } else { $null }
+            P95 = Get-Median $x.P95; DeltaP95 = Get-Median $x.DeltaP95
+            Longest = if ($x.Longest -gt 0) { $x.Longest } else { $null }; GpuBusy = Get-Median $x.GpuBusy }
     }
     $crash = $null
     if ($path -match '-(\d+)\.log$') {
@@ -1411,7 +1609,11 @@ function Format-Analysis($a) {
     [void]$sb.AppendLine((T 'stats.length' ($a.Seconds / 60)))
     $console = if ($s['console']) { $s['console'] } elseif ($s['DARNER_MENU_CONSOLE']) { $s['DARNER_MENU_CONSOLE'] } else { '?' }
     $console = switch ($console) { 'series-s' { 'Series S' } 'series-x' { 'Series X' } default { $console } }
-    $dlss = if ($s['DARNER_DLSS'] -eq '1' -or $s['DARNER_PC_FSR'] -eq '1') { $s['DARNER_DLSS_MODE'] } else { 'off' }
+    $dlss = if ($s['DARNER_DLSS'] -eq '1' -or $s['DARNER_PC_FSR'] -eq '1') { $s['DARNER_DLSS_MODE'] }
+        elseif ($s['DARNER_UPSCALER'] -and $s['DARNER_UPSCALER'] -notin 'off', '0') {
+            $sc = [string]$s['DARNER_UPSCALER_SCALE']
+            if ($sc -eq 'native') { 'dlaa' } elseif ($sc -like 'ultra*') { 'ultraperformance' } elseif ($sc) { $sc } else { $s['DARNER_UPSCALER'] }
+        } else { 'off' }
     if ($script:Msg.ContainsKey("dlss.$dlss")) { $dlss = T "dlss.$dlss" }
     [void]$sb.AppendLine((T 'stats.settings' $console $dlss $(if ($a.FgX -ge 2) { "$($a.FgX)X" } else { T 'common.off' })))
     [void]$sb.AppendLine('')
@@ -1422,6 +1624,9 @@ function Format-Analysis($a) {
     }
     [void]$sb.AppendLine('')
     if (-not $a.World.Samples) { [void]$sb.AppendLine((T 'stats.too_short' $WorldDraws)) }
+    if ($null -ne $a.World.P95) {
+        [void]$sb.AppendLine((T 'stats.pacing' (Format-Num $a.World.P95) (Format-Num $a.World.DeltaP95) (Format-Num $a.World.Longest) (Format-Num $a.World.GpuBusy 'N0')))
+    }
     [void]$sb.AppendLine((T 'stats.memory' (Format-Num $a.FilledMB 'N0') (Format-Num $a.BudgetMB 'N0') (Format-Num $a.PhysMinMB 'N0') (Format-Num $a.CommitMinMB 'N0')))
     [void]$sb.AppendLine((T 'stats.pipelines' $a.Made $a.BeingMade))
     [void]$sb.AppendLine((T 'stats.pressure' $a.Pressure $a.Oom $a.Errors))
@@ -1511,21 +1716,26 @@ if ($Check) {
     foreach ($c in @(Get-Components $pc | Where-Object Show)) { Write-Host ('  {0,-40} {1}' -f $c.Name, (Format-ComponentState $c)) }
     Write-Host ''
     Write-Host (T 'set.command') -ForegroundColor Cyan
-    Write-Host ('  ' + (Format-Command $script:DarnerExe $plan.Args))
+    Write-Host ('  ' + (Format-Command $script:DarnerExe $plan.Args $plan.Env))
     Write-Host ''
-    Write-Host (T 'check.rows') -ForegroundColor Cyan
-    $rows = Get-ProfileRows $plan.Profile
-    $items = Get-MenuItems $script:DarnerExe
-    $notes = @(Test-MenuRows $rows $items)
-    foreach ($k in $rows.Keys) {
-        $bad = $notes | Where-Object { $_.Var -eq $k } | Select-Object -First 1
-        $line = "  $k=$($rows[$k])"
-        if (-not $bad) { Write-Host $line }
-        elseif ($bad.Kind -eq 'unknown') { Write-Host ($line + '  <- ' + (T 'check.row_unknown')) -ForegroundColor Yellow }
-        else { Write-Host ($line + '  <- ' + (T 'check.row_value' (($bad.Takes | ForEach-Object { if ($_) { $_ } else { '(none)' } }) -join ' '))) -ForegroundColor Yellow }
+    if ($plan.CliMode -eq 'run') {
+        Write-Host (T 'check.run_env') -ForegroundColor Cyan
+        foreach ($k in $plan.Env.Keys) { Write-Host "  $k=$($plan.Env[$k])" }
+    } else {
+        Write-Host (T 'check.rows') -ForegroundColor Cyan
+        $rows = Get-ProfileRows $plan.Profile
+        $items = Get-MenuItems $script:DarnerExe
+        $notes = @(Test-MenuRows $rows $items)
+        foreach ($k in $rows.Keys) {
+            $bad = $notes | Where-Object { $_.Var -eq $k } | Select-Object -First 1
+            $line = "  $k=$($rows[$k])"
+            if (-not $bad) { Write-Host $line }
+            elseif ($bad.Kind -eq 'unknown') { Write-Host ($line + '  <- ' + (T 'check.row_unknown')) -ForegroundColor Yellow }
+            else { Write-Host ($line + '  <- ' + (T 'check.row_value' (($bad.Takes | ForEach-Object { if ($_) { $_ } else { '(none)' } }) -join ' '))) -ForegroundColor Yellow }
+        }
+        if (-not $items) { Write-Host ('  ' + (T 'check.rows_unchecked')) -ForegroundColor DarkGray }
+        else { Write-Host ('  ' + (T 'check.rows_checked' $items.Count)) -ForegroundColor DarkGray }
     }
-    if (-not $items) { Write-Host ('  ' + (T 'check.rows_unchecked')) -ForegroundColor DarkGray }
-    else { Write-Host ('  ' + (T 'check.rows_checked' $items.Count)) -ForegroundColor DarkGray }
     $runs = Get-RunLogs
     if ($runs.Count) {
         Write-Host ''
@@ -2607,10 +2817,10 @@ function Update-Home {
     $a = $script:LastAnalysis
     if ($last -is [hashtable] -and $null -ne $last.fps) {
         $ui.RunBig.Text = T 'home.run_fps' ([double]$last.fps)
-        $ui.RunSub.Text = T 'home.run_sub' ([double]$last.seconds / 60) $WorldDraws
+        $ui.RunSub.Text = if ($null -ne $last.fpsFg -and [double]$last.fpsFg -gt [double]$last.fps) { T 'home.run_sub_fg' ([double]$last.seconds / 60) ([double]$last.fpsFg) } else { T 'home.run_sub' ([double]$last.seconds / 60) $WorldDraws }
     } elseif ($a -and $a.World.Samples) {
         $ui.RunBig.Text = T 'home.run_fps' $a.World.Fps
-        $ui.RunSub.Text = T 'home.run_sub' ($a.Seconds / 60) $WorldDraws
+        $ui.RunSub.Text = if ($null -ne $a.World.FpsFg -and $a.World.FpsFg -gt $a.World.Fps) { T 'home.run_sub_fg' ($a.Seconds / 60) $a.World.FpsFg } else { T 'home.run_sub' ($a.Seconds / 60) $WorldDraws }
     } else {
         $ui.RunBig.Text = '-- fps'
         $ui.RunSub.Text = if ($a) { T 'home.run_short' } else { T 'home.run_none' }
@@ -2650,7 +2860,8 @@ function Update-Auto {
         foreach ($n in $pc.Rig.Notes) { [void]$d.AppendLine("* $n") }
         foreach ($k in $pc.Rig.Set.Keys) { [void]$d.AppendLine("$k=$($pc.Rig.Set[$k])   ($($pc.Rig.Origin[$k]))") }
         foreach ($k in $pc.Rig.Start.Keys) { [void]$d.AppendLine("$k=$($pc.Rig.Start[$k])   ($($pc.Rig.StartWhy[$k]))") }
-    } else { [void]$d.AppendLine((T 'todo.old_darner')) }
+    } elseif ((Get-DarnerCliMode $script:DarnerExe) -eq 'run') { [void]$d.AppendLine((T 'todo.new_darner')) }
+    else { [void]$d.AppendLine((T 'todo.old_darner')) }
     $ui.RigDetails.Text = $d.ToString()
 }
 
@@ -2749,7 +2960,7 @@ function Update-Settings {
             [void]$ui.PackList.Children.Add($cb)
         }
         if ($ui.ExtraBox.Text -ne [string]$script:State.extra) { $ui.ExtraBox.Text = [string]$script:State.extra }
-        $ui.CommandBox.Text = Format-Command $script:DarnerExe $script:Plan.Args
+        $ui.CommandBox.Text = Format-Command $script:DarnerExe $script:Plan.Args $script:Plan.Env
         foreach ($row in 'ConsoleRow', 'ResRow', 'DlssRow', 'FgRow', 'FgTypeRow', 'FpsRow', 'RtRow') {
             foreach ($pill in $ui[$row].Children) { $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { Set-ProfileValue $s.GroupName $s.Tag } } }) }
         }
@@ -2913,9 +3124,9 @@ function Invoke-AutoConfig {
         $script:State.appliedAt = (Get-Date).ToString('o', $inv)
         $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
         $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
-        Write-SettingsRows (Get-ProfileRows $script:Plan.Profile)
+        if ($script:Plan.CliMode -ne 'run') { Write-SettingsRows (Get-ProfileRows $script:Plan.Profile) }
         Save-State
-        $note = if (-not $rig) { T 'todo.old_darner' } elseif ($rig.Changed.Count) { T 'auto.applied_rows' $rig.Changed.Count } else { T 'auto.applied_same' }
+        $note = if ($script:Plan.CliMode -eq 'run') { T 'auto.applied_run' } elseif (-not $rig) { T 'todo.old_darner' } elseif ($rig.Changed.Count) { T 'auto.applied_rows' $rig.Changed.Count } else { T 'auto.applied_same' }
     } finally { Set-Busy '' }
     Update-All
     $ui.HomeStatus.Text = $note
@@ -2962,11 +3173,16 @@ function Start-Game([switch]$NoAsk) {
         $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
         $script:Plan = Get-Plan $script:Pc $script:GameExe $script:DarnerExe
         $script:ForcePreload = $false
-        $rows = Get-ProfileRows $script:Plan.Profile
-        # A row this build's F1 menu does not have, or a value it does not take: said here rather than written
-        # and silently ignored (Test-MenuRows). The rows are still written: the menu keeps what it knows.
-        $script:RowNotes = @(Test-MenuRows $rows (Get-MenuItems $script:DarnerExe))
-        Write-SettingsRows $rows
+        $savedRunEnv = @{}
+        if ($script:Plan.CliMode -eq 'run') {
+            $script:RowNotes = @()
+        } else {
+            $rows = Get-ProfileRows $script:Plan.Profile
+            # A row this build's F1 menu does not have, or a value it does not take: said here rather than written
+            # and silently ignored (Test-MenuRows). The rows are still written: the menu keeps what it knows.
+            $script:RowNotes = @(Test-MenuRows $rows (Get-MenuItems $script:DarnerExe))
+            Write-SettingsRows $rows
+        }
         Save-State
         Set-Busy (T 'busy.start')
         Set-StartEnvironment (Get-DataDir) $script:Pc
@@ -2976,14 +3192,28 @@ function Start-Game([switch]$NoAsk) {
         Remove-Item -LiteralPath $restartFile -Force -ErrorAction SilentlyContinue
         Set-EnvValue 'DARNER_MENU_RESTART_FILE' $(if ((Get-KnownSwitches $script:DarnerExe @('DARNER_MENU_RESTART_FILE'))['DARNER_MENU_RESTART_FILE']) { $restartFile } else { '' })
         $startArgs = @($script:Plan.Args)
+        $runEnv = [ordered]@{}
+        if ($script:Plan.CliMode -eq 'run' -and $script:Plan.Env) {
+            foreach ($k in $script:Plan.Env.Keys) { $runEnv[$k] = $script:Plan.Env[$k] }
+        }
         # The frame-by-frame CSV of this run (DARNER_BENCH_CSV, bench.rs; it never writes over a file), for A/B
         # comparisons outside the window.
         if ($script:State.csv -and (Get-KnownSwitches $script:DarnerExe @('DARNER_BENCH_CSV'))['DARNER_BENCH_CSV']) {
             New-Item -ItemType Directory -Force $logsDir | Out-Null
-            $startArgs += @('--set', ('DARNER_BENCH_CSV=' + (Join-Path $logsDir ('bench-launcher-{0}.csv' -f (Get-Date -Format 'yyyyMMdd-HHmmss')))))
+            $csvPath = Join-Path $logsDir ('bench-launcher-{0}.csv' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            if ($script:Plan.CliMode -eq 'run') { $runEnv['DARNER_BENCH_CSV'] = $csvPath }
+            else { $startArgs += @('--set', ('DARNER_BENCH_CSV=' + $csvPath)) }
         }
         $argLine = ($startArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
-        $proc = Start-Process -FilePath $script:DarnerExe -ArgumentList $argLine -WorkingDirectory (Split-Path $script:GameExe -Parent) -PassThru
+        try {
+            foreach ($k in $runEnv.Keys) {
+                $savedRunEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+                Set-EnvValue $k $runEnv[$k]
+            }
+            $proc = Start-Process -FilePath $script:DarnerExe -ArgumentList $argLine -WorkingDirectory (Split-Path $script:GameExe -Parent) -PassThru
+        } finally {
+            foreach ($k in $savedRunEnv.Keys) { Set-EnvValue $k $savedRunEnv[$k] }
+        }
         $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $script:Plan.Preload; Key = $script:Plan.PreloadKey; Gone = 0 }
         $ui.HomeStatus.Text = if ($script:Plan.Preload) { T 'play.started_preload' } else { T 'play.started' }
         $script:StatusHeld = $true

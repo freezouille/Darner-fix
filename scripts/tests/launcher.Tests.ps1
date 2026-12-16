@@ -10,8 +10,8 @@ $launcher = Join-Path (Split-Path -Parent $here) 'launcher.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$tokens, [ref]$errors)
 $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile', 'Get-Profile', 'Get-CardKind', 'Get-Components', 'Get-MissingComponents',
-    'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
-    'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-Plan',
+    'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Get-DarnerCliMode', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
+    'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
@@ -530,6 +530,118 @@ Describe 'F1 restarts through the launcher' {
         $plan3.Set.Contains('DARNER_WINDOW_KB') | Should Be $false
         $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
         $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'detects v2026.12.14+ run --execute engine, builds env vars and weekend packs cleanly' {
+        $exe = Join-Path $dir 'darner-1408.exe'
+        $bytes = 'MZ.DARNER_UPSCALER.DARNER_UPSCALER_SCALE.DARNER_FRAME_GENERATION.DARNER_FRAME_GENERATOR.DARNER_FG_BACKEND.DARNER_DISPLAY_MODE.DARNER_GPU_UPLOAD.DARNER_MENU_DLSS.DARNER_MENU_RT.DARNER_PIPELINE_WORKERS.DARNER_AUDIO_LOCK.DARNER_NO_SCREEN_GRADIENT.DARNER_NO_SCREEN_OVERLAY.DARNER_PANEL_GPU_TEMP.DARNER_SKIP_START.DARNER_PAUSE_IDLE_SECS.DARNER_RR.DARNER_SHARPENER.DARNER_BENCH_CSV.'
+        [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes($bytes))
+        $script:DarnerExe = $exe; $script:KnownCache = $null; $script:PreloadKey = 'k'
+        Get-DarnerCliMode $exe | Should Be 'run'
+        Get-DarnerCliMode (Join-Path $dir 'absent.exe') | Should Be 'play'
+
+        $pc = New-Pc 'NVIDIA GeForce RTX 4080' 'NVIDIA'
+        $pc.DlssFiles = $true; $pc.DlssFg = $true; $pc | Add-Member -NotePropertyName DlssRr -NotePropertyValue $true -Force
+        $pc | Add-Member -NotePropertyName Threads -NotePropertyValue 24 -Force
+        $pc | Add-Member -NotePropertyName CommitFreeGB -NotePropertyValue 40 -Force
+        $pc | Add-Member -NotePropertyName RamGB -NotePropertyValue 32.0 -Force
+        $pc.Gpu.BudgetMB = 15280; $pc.Gpu.Vendor = 'NVIDIA'
+
+        $script:State = @{ auto = $true; configs = @{}; installSkip = @{}; packs = @{}; extra = ''; adjust = @{}; preloadAuto = $true }
+        Use-NamedConfig 'rtx4080-1440-rt' | Should Be $true
+        $plan = Get-Plan $pc 'E:\GTA6\game_scarlett_master.exe' $exe
+        $plan.CliMode | Should Be 'run'
+        $plan.Preload | Should Be $false
+        ($plan.Args -join ' ') | Should Be 'run E:\GTA6\game_scarlett_master.exe --execute --console series-x'
+        $plan.Env['DARNER_DISPLAY_MODE'] | Should Be 'borderless'
+        $plan.Env['DARNER_RESOLUTION'] | Should Be '2560x1440'
+        $plan.Env['DARNER_UPSCALER'] | Should Be 'dlss'
+        $plan.Env['DARNER_UPSCALER_SCALE'] | Should Be 'quality'
+        $plan.Env['DARNER_FRAME_GENERATION'] | Should Be '2x'
+        $plan.Env['DARNER_FRAME_GENERATOR'] | Should Be 'dlss'
+        $plan.Env['DARNER_FG_BACKEND'] | Should Be 'streamline'
+        $plan.Env['DARNER_GPU_UPLOAD'] | Should Be '1'
+        $plan.Env['DARNER_AUDIO_LOCK'] | Should Be '1'
+        $plan.Env['DARNER_FRAME_RATE'] | Should Be '30'
+        $plan.Env['DARNER_MENU_RT'] | Should Be 'hardware'
+        $plan.Env['DARNER_NO_SCREEN_GRADIENT'] | Should Be '0'
+        $plan.Env['DARNER_NO_SCREEN_OVERLAY'] | Should Be '0'
+        $plan.Env['DARNER_PANEL_GPU_TEMP'] | Should Be '1'
+        $plan.Env['DARNER_SKIP_START'] | Should Be '1'
+        $plan.Env['DARNER_PAUSE_IDLE_SECS'] | Should Be '30'
+        $plan.Env.Contains('DARNER_RR') | Should Be $false
+        @($plan.Packs | Where-Object Id -eq 'measured').Count | Should Be 0
+        @($plan.Packs | Where-Object Id -eq 'clean_sky').Count | Should Be 1
+        @($plan.Packs | Where-Object Id -eq 'fg_streamline').Count | Should Be 1
+        @($plan.Packs | Where-Object Id -eq 'rebar_upload').Count | Should Be 1
+        @($plan.Packs | Where-Object Id -eq 'qol_start').Count | Should Be 1
+        @($plan.Packs | Where-Object Id -eq 'rr').Count | Should Be 1
+
+        # Opt-in Ray Reconstruction and extra overrides
+        $script:State.packs['rr'] = $true
+        $script:State.profile.dlss = 'ultraperformance'
+        $script:State.extra = 'DARNER_FG_BACKEND=ngx DARNER_DISPLAY_MODE=windowed'
+        $plan2 = Get-Plan $pc 'E:\GTA6\game_scarlett_master.exe' $exe
+        $plan2.Env['DARNER_RR'] | Should Be '1'
+        $plan2.Env['DARNER_UPSCALER_SCALE'] | Should Be 'ultra performance'
+        $plan2.Env['DARNER_FG_BACKEND'] | Should Be 'ngx'
+        $plan2.Env['DARNER_DISPLAY_MODE'] | Should Be 'windowed'
+        $cmd = Format-Command $exe $plan2.Args $plan2.Env
+        ($cmd -like "*`$env:DARNER_RR='1'*") | Should Be $true
+        ($cmd -like "*run E:\GTA6\game_scarlett_master.exe --execute --console series-x*") | Should Be $true
+
+        # Under 24 GB RAM omits DARNER_AUDIO_LOCK so working set stays free.
+        $pc.RamGB = 16.0
+        (Get-Plan $pc 'E:\GTA6\game_scarlett_master.exe' $exe).Env.Contains('DARNER_AUDIO_LOCK') | Should Be $false
+
+        $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'streams Get-KnownSwitches across 4 MB chunk boundaries without false positives or false negatives' {
+        $big = Join-Path $dir 'big-darner.exe'
+        $buf = New-Object byte[] (8MB + 512)
+        for ($i = 0; $i -lt $buf.Length; $i++) { $buf[$i] = 0x2E }
+        # Boundary 1 (4 MB): DARNER_HW_RT ends at exact 4 MB, followed by _LIFT (must NOT match DARNER_HW_RT!)
+        $s1 = [Text.Encoding]::ASCII.GetBytes('DARNER_HW_RT_LIFT')
+        [Array]::Copy($s1, 0, $buf, 4MB - 12, $s1.Length)
+        # Boundary 2 (8 MB): DARNER_RR straddles the exact 8 MB boundary (8MB - 4 .. 8MB + 5)
+        $s2 = [Text.Encoding]::ASCII.GetBytes('DARNER_RR')
+        [Array]::Copy($s2, 0, $buf, 8MB - 4, $s2.Length)
+        [IO.File]::WriteAllBytes($big, $buf)
+        $script:KnownCache = $null
+        $k = Get-KnownSwitches $big @('DARNER_RR', 'DARNER_HW_RT', 'DARNER_HW_RT_LIFT')
+        $k['DARNER_RR'] | Should Be $true
+        $k['DARNER_HW_RT'] | Should Be $false
+        $k['DARNER_HW_RT_LIFT'] | Should Be $true
+    }
+
+    It 'parses v2026.12.14+ nv-profile output and run logs' {
+        $nv = ConvertFrom-NvProfileStatus @(
+            'shaders        245 replacement shaders written to C:\Users\x\AppData\Local\darner\shader-replace\abc',
+            'darner.exe: profile "Darner (shader heap)", matched application "darner.exe" (lookup "E:\darner-1408\darner.exe"), shader heap 2048 MiB (0x80000000)'
+        )
+        $nv.MB | Should Be 2048
+        $nv.Set | Should Be $true
+
+        $log14 = Join-Path $dir 'darner-play-20261215-150000-4242.log'
+        [IO.File]::WriteAllLines($log14, @(
+            'log            C:\logs\darner-play-20261215-150000-4242.log',
+            'launch         --console series-x --execute; DARNER_UPSCALER=dlss DARNER_UPSCALER_SCALE=quality DARNER_FRAME_GENERATION=2x DARNER_MENU_RT=hardware',
+            '2026-12-15T15:00:00.050Z  INFO darner_gpu::host: times between presents over 152 frames: shortest 33.0 ms, median 33.3, 95th percentile 33.5, 99th 33.6, longest 42.1; change from one to the next: median 0.1 ms, 95th percentile 0.4, largest 8.2',
+            '2026-12-15T15:00:00.100Z  INFO darner_gpu::host: 30.0 fps, 33.3 ms/frame (1.2 ms preparing: copies 0.1 ms), 7400 draws/frame; dropped per frame: 0 without a host pipeline (15 being made), 0 indirect executions; the card about 88% busy',
+            '2026-12-15T15:01:00.100Z  INFO darner_gpu::host: the card''s own in use 9850 MB of a budget of 15280 MB',
+            '2026-12-15T15:01:00.200Z  INFO darner_gpu::frame_times: frame times: 30 frames, median 33.3 ms; 0 over 50 ms, 0 over 100 ms',
+            '2026-12-15T15:01:00.300Z  INFO darner: title: ending (suspended)'
+        ))
+        $a = Get-RunAnalysis $log14
+        ($a.Seconds, $a.FgX, $a.World.Samples, $a.World.Fps, $a.World.FpsFg, $a.BeingMade) -join ',' | Should Be '60,2,1,30,60,15'
+        $a.World.P95 | Should Be 33.5
+        $a.World.DeltaP95 | Should Be 0.4
+        $a.World.Longest | Should Be 42.1
+        $a.World.GpuBusy | Should Be 88
+        ($a.FilledMB, $a.BudgetMB, $a.Ended) -join ',' | Should Be '9850,15280,closed'
+        $a.Switches['console'] | Should Be 'series-x'
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

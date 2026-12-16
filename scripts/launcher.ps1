@@ -136,7 +136,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $true; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30 }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30 }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -190,6 +190,11 @@ function Get-BuiltinPresets {
             profile = @{ console = 'series-s'; res = '1080to1440'; dlss = 'quality'; fg = 2; fgType = 'auto'; fps = 1000; rt = 'off' }
             packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; fidelity = $false }
             extra = 'DARNER_TEXTURE_QUALITY=full DARNER_TEX_PARK=1 DARNER_TEX_COMPACT=1 DARNER_TEXTURE_ROOM_PERCENT=80 DARNER_KEEP_SHOWN=3 DARNER_PIPELINE_WORKERS=6'
+        }
+        'ddr4-1080p-sx' = @{
+            profile = @{ console = 'series-x'; res = '1080'; dlss = 'balanced'; fg = 2; fgType = 'auto'; fps = 30; rt = 'off' }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $true; rr = $false; sharpener = $false; fidelity = $false }
+            extra = 'DARNER_PIPELINE_WAIT_MS=8 DARNER_PRELOAD_THREADS=4 DARNER_DS_HAPTICS=0'
         }
         'rtx4080-1440-rt' = @{
             profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 60; rt = 'hardware' }
@@ -975,9 +980,10 @@ if ($Test) {
         Confirm-That 'cache: no folder, nothing' (@(Get-ShaderCacheParts '').Count -eq 0)
 
         $builtins = Get-BuiltinPresets
-        Confirm-That 'presets: four built-in presets exist' ($builtins.Count -eq 4) ("count=$($builtins.Count)")
+        Confirm-That 'presets: five built-in presets exist' ($builtins.Count -eq 5) ("count=$($builtins.Count)")
         $script:State = @{ auto = $true; configs = @{}; packs = @{}; extra = '' }
         Confirm-That 'presets: Use-NamedConfig loads eco-8gb' ((Use-NamedConfig 'eco-8gb') -and (-not $script:State.auto) -and $script:State.config -eq 'eco-8gb')
+        Confirm-That 'presets: Use-NamedConfig loads ddr4-1080p-sx' ((Use-NamedConfig 'ddr4-1080p-sx') -and $script:State.profile.console -eq 'series-x' -and $script:State.profile.res -eq '1080' -and $script:State.profile.rt -eq 'off' -and $script:State.profile.fps -eq 30)
         Confirm-That 'presets: Use-NamedConfig loads rtx4080-1440-rt' ((Use-NamedConfig 'rtx4080-1440-rt') -and $script:State.profile.rt -eq 'hardware' -and $script:State.profile.fps -eq 60)
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
@@ -1057,7 +1063,7 @@ function Get-AutoProfile($pc) {
     } else {
         $dlss = Test-DlssPossible $pc
         $p.console = if (-not $dlss -or $pc.Tier -le 1) { 'series-s' } else { 'series-x' }
-        $p.res = if ($pc.Height -ge 1440 -or $pc.Height -eq 0) { '1440' } else { '1080to1440' }
+        $p.res = if ($pc.Height -ge 1440 -or $pc.Height -eq 0) { '1440' } else { '1080' }
         $p.dlss = if ($dlss) { 'quality' } else { 'off' }
         $p.fg = if ($dlss -and $pc.Rtx -ge 40 -and $pc.Hags) { 2 } else { 0 }
     }
@@ -1249,6 +1255,7 @@ function Get-RunEnvironment($pc, $profile, $set) {
     $envMap['DARNER_DISPLAY_MODE'] = 'borderless'
     if ($profile.console -eq 'series-x') {
         switch ($profile.res) {
+            '1080' { $envMap['DARNER_RESOLUTION'] = '1920x1080' }
             '4k' { $envMap['DARNER_RESOLUTION'] = '3840x2160' }
             '1080to1440' { $envMap['DARNER_RESOLUTION'] = '2560x1440'; $envMap['DARNER_RENDER_1080P'] = '1' }
             default { $envMap['DARNER_RESOLUTION'] = '2560x1440' }
@@ -1371,7 +1378,7 @@ function Get-Reasons($pc, $plan) {
     $p = $plan.Profile
     $vram = $pc.Gpu.VramMB / 1024
     if ($p.console -eq 'series-x') {
-        $res = switch ($p.res) { '1440' { T 'why.res_1440' } '4k' { T 'why.res_4k' } default { T 'why.res_1080to1440' } }
+        $res = switch ($p.res) { '1080' { T 'why.res_1080' } '1440' { T 'why.res_1440' } '4k' { T 'why.res_4k' } default { T 'why.res_1080to1440' } }
         $r.Add((T 'why.series_x' $res $pc.Width $pc.Height $vram))
     } else {
         $r.Add($(if (Test-DlssPossible $pc) { T 'why.series_s_small' $vram } else { T 'why.series_s_nodlss' $pc.Gpu.Vendor }))
@@ -4815,7 +4822,7 @@ function Update-Settings {
         [void]$ui.ConsoleRow.Children.Add((New-Pill (T 'set.series_x') 'console' 'series-x' ($p.console -eq 'series-x')))
         $ui.ResBlock.Visibility = if ($p.console -eq 'series-x') { 'Visible' } else { 'Collapsed' }
         $ui.ResRow.Children.Clear()
-        foreach ($r in '1440', '1080to1440', '4k') { [void]$ui.ResRow.Children.Add((New-Pill (T "res.$r") 'res' $r ($p.res -eq $r))) }
+        foreach ($r in '1080', '1440', '1080to1440', '4k') { [void]$ui.ResRow.Children.Add((New-Pill (T "res.$r") 'res' $r ($p.res -eq $r))) }
 
         $ui.DlssRow.Children.Clear()
         foreach ($d in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance') {

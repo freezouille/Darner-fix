@@ -4547,7 +4547,6 @@ function Start-LaunchSequence([switch]$Preview) {
         $ui.LaunchBarFill.BeginAnimation([Windows.FrameworkElement]::WidthProperty, (New-Anim 308.0 1980 (New-CubicEase 'EaseInOut') 0.0 160))
     } catch { }
 
-    $isPreview = [bool]$Preview
     $script:LaunchPhaseStep = 0
     $pt = New-Object Windows.Threading.DispatcherTimer
     $pt.Interval = [TimeSpan]::FromMilliseconds(700)
@@ -4556,18 +4555,18 @@ function Start-LaunchSequence([switch]$Preview) {
         if ($script:LaunchPhaseStep -eq 1) {
             $ui.LaunchStatus.Text = T 'launch.step_profile'
         } elseif ($script:LaunchPhaseStep -eq 2) {
-            $ui.LaunchStatus.Text = if ($isPreview) { T 'launch.preview' } else { T 'launch.step_go' }
+            $ui.LaunchStatus.Text = if ($script:LaunchIsPreview) { T 'launch.preview' } else { T 'launch.step_go' }
             if ($script:LaunchPhaseTimer) { $script:LaunchPhaseTimer.Stop() }
         }
-    }.GetNewClosure())
+    })
     $script:LaunchPhaseTimer = $pt
     $pt.Start()
 
     $lt = New-Object Windows.Threading.DispatcherTimer
-    $lt.Interval = [TimeSpan]::FromMilliseconds($(if ($isPreview) { 2450 } else { 2150 }))
+    $lt.Interval = [TimeSpan]::FromMilliseconds($(if ($script:LaunchIsPreview) { 2450 } else { 2150 }))
     $lt.Add_Tick({
         Stop-LaunchTimers
-        if ($isPreview) {
+        if ($script:LaunchIsPreview) {
             Cancel-LaunchPreview
         } else {
             if ($script:LaunchPlayer) { try { $script:LaunchPlayer.Stop() } catch { } }
@@ -4581,7 +4580,7 @@ function Start-LaunchSequence([switch]$Preview) {
                 Update-AudioButton
             }
         }
-    }.GetNewClosure())
+    })
     $script:LaunchTimer = $lt
     $lt.Start()
 }
@@ -5217,12 +5216,16 @@ function Watch-Game {
         return
     }
     $script:Running = $null
+    $script:Launching = $false
     Set-HeroPaused $false
-    $log = Get-RunLogs | Where-Object { $_.LastWriteTime -ge $r.Started } | Select-Object -First 1
-    $a = if ($log) { Get-RunAnalysis $log.FullName } else { $null }
-    $notes = @(Update-FromRun $a $r.Preload $r.Key)
-    $script:LastAnalysis = $a
-    $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+    $a = $null; $notes = @()
+    try {
+        $log = Get-RunLogs | Where-Object { $_.LastWriteTime -ge $r.Started } | Select-Object -First 1
+        $a = if ($log) { Get-RunAnalysis $log.FullName } else { $null }
+        $notes = @(Update-FromRun $a $r.Preload $r.Key)
+        $script:LastAnalysis = $a
+        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+    } catch { }
     $script:PreloadKey = $null
     Update-All
     $ui.HomeStatus.Text = if (-not $a) { T 'play.no_log' } elseif ($notes.Count) { (T 'play.done_adjusted') + ' ' + ($notes -join ' ') } else { T 'play.done' }

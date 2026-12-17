@@ -654,5 +654,12 @@ Describe 'F1 restarts through the launcher' {
         $a.Switches['console'] | Should Be 'series-x'
     }
 
+    It 'does not trap script:Launching inside GetNewClosure in Start-LaunchSequence' {
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-LaunchSequence' }, $false)
+        ($null -ne $fn) | Should Be $true
+        ($fn.Extent.Text -match 'GetNewClosure') | Should Be $false
+        ($fn.Extent.Text -match '\$script:Launching\s*=\s*\$false') | Should Be $true
+    }
+
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }

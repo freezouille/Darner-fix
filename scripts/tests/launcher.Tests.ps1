@@ -562,13 +562,13 @@ Describe 'F1 restarts through the launcher' {
         $plan.Env['DARNER_FG_BACKEND'] | Should Be 'streamline'
         $plan.Env['DARNER_GPU_UPLOAD'] | Should Be '1'
         $plan.Env['DARNER_AUDIO_LOCK'] | Should Be '1'
-        $plan.Env['DARNER_FRAME_RATE'] | Should Be '30'
+        $plan.Env['DARNER_FRAME_RATE'] | Should Be '60'
         $plan.Env['DARNER_MENU_RT'] | Should Be 'hardware'
         $plan.Env['DARNER_NO_SCREEN_GRADIENT'] | Should Be '0'
         $plan.Env['DARNER_NO_SCREEN_OVERLAY'] | Should Be '0'
         $plan.Env['DARNER_PANEL_GPU_TEMP'] | Should Be '1'
         $plan.Env['DARNER_SKIP_START'] | Should Be '1'
-        $plan.Env['DARNER_PAUSE_IDLE_SECS'] | Should Be '30'
+        $plan.Env['DARNER_PAUSE_IDLE_SECS'] | Should Be '60'
         $plan.Env.Contains('DARNER_RR') | Should Be $false
         @($plan.Packs | Where-Object Id -eq 'measured').Count | Should Be 0
         @($plan.Packs | Where-Object Id -eq 'clean_sky').Count | Should Be 1
@@ -593,6 +593,16 @@ Describe 'F1 restarts through the launcher' {
         # Under 24 GB RAM omits DARNER_AUDIO_LOCK so working set stays free.
         $pc.RamGB = 16.0
         (Get-Plan $pc 'E:\GTA6\game_scarlett_master.exe' $exe).Env.Contains('DARNER_AUDIO_LOCK') | Should Be $false
+
+        # DDR4 / small-CPU Series X 1080p preset
+        Use-NamedConfig 'ddr4-1080p-sx' | Should Be $true
+        $planDdr4 = Get-Plan $pc 'E:\GTA6\game_scarlett_master.exe' $exe
+        $planDdr4.Env['DARNER_RESOLUTION'] | Should Be '1920x1080'
+        $planDdr4.Env['DARNER_FRAME_RATE'] | Should Be '30'
+        $planDdr4.Env['DARNER_MENU_RT'] | Should Be 'off'
+        $planDdr4.Env['DARNER_PIPELINE_WAIT_MS'] | Should Be '8'
+        $planDdr4.Env['DARNER_PRELOAD_THREADS'] | Should Be '4'
+        $planDdr4.Env['DARNER_DS_HAPTICS'] | Should Be '0'
 
         $script:DarnerExe = 'C:\nowhere\darner.exe'; $script:KnownCache = $null; $script:PreloadKey = $null
         $script:State = @{ auto = $true; installSkip = @{} }

@@ -1319,7 +1319,8 @@ function Get-Plan($pc, [string]$game, [string]$darner) {
         $preload = [bool]($script:ForcePreload -or ($script:State.preloadAuto -and $key -and (($script:State.preloaded -ne $key) -or $script:State.adjust.preload)))
         $a.Add('play'); $a.Add($gameArg)
         if ($profile.console -eq 'series-s') { $a.Add('--series-s') }
-        foreach ($x in @('--res', $profile.res, '--dlss', $profile.dlss, '--fg-type', $profile.fgType, '--fps', [string]$profile.fps)) { $a.Add($x) }
+        $playRes = if ($profile.res -eq '1080') { '1080to1440' } else { $profile.res }
+        foreach ($x in @('--res', $playRes, '--dlss', $profile.dlss, '--fg-type', $profile.fgType, '--fps', [string]$profile.fps)) { $a.Add($x) }
         if ($profile.fg -ge 2) { $a.Add('--framegen'); $a.Add([string]$profile.fg) }
         if ($preload) { $a.Add('--preload') }
         foreach ($k in $set.Keys) { $a.Add('--set'); $a.Add("$k=$($set[$k])") }

@@ -307,12 +307,26 @@ function Get-SourceBuilds {
 # This source's build, unless the player picked another darner.exe in SYSTEME. Only without any build of this
 # source: a darner.exe in this folder (a release unpacked here), beside the game, or the rig launcher's.
 function Find-Darner([string]$game) {
+    $repoExe = Join-Path $repo 'darner.exe'
     $picked = [string]$script:State.darner
-    if ($script:State.darnerManual -and $picked -and (Test-Path -LiteralPath $picked -PathType Leaf)) { return (Resolve-Path -LiteralPath $picked).Path }
+    if ($script:State.darnerManual -and $picked -and (Test-Path -LiteralPath $picked -PathType Leaf)) {
+        $pickedPath = (Resolve-Path -LiteralPath $picked).Path
+        # Auto-heal stale manual path (e.g. old 20 MB Darner-fix-main exe) when the launcher folder already holds an official release exe.
+        if ((Test-Path -LiteralPath $repoExe -PathType Leaf) -and $pickedPath -ne (Resolve-Path -LiteralPath $repoExe).Path) {
+            $pi = Get-Item -LiteralPath $pickedPath
+            $ri = Get-Item -LiteralPath $repoExe
+            if ($pi.Length -lt 80MB -and $ri.Length -ge 80MB) {
+                $script:State.darnerManual = $false
+                $script:State.darner = $null
+                return $ri.FullName
+            }
+        }
+        return $pickedPath
+    }
     $builds = @(Get-SourceBuilds)
     if ($builds.Count) { return $builds[0].FullName }
     $old = Read-JsonFile (Join-Path $vhome 'rig-launcher.json')
-    $c = @(Join-Path $repo 'darner.exe')
+    $c = @($repoExe)
     if ($game) { $c += (Join-Path (Split-Path $game -Parent) 'darner.exe') }
     if ($old) { $c += $old.darner }
     foreach ($x in $c) { if ($x -and (Test-Path -LiteralPath $x -PathType Leaf)) { return (Resolve-Path -LiteralPath $x).Path } }
@@ -3175,11 +3189,25 @@ function Watch-Install {
     if ($out.Count) { $i.Line = $out[-1] }
     if (-not $i.Proc.HasExited) { Update-InstallUi; return }
 
-    $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
     if ($i.Id -eq 'update') {
         $ok = $i.Proc.ExitCode -eq 0
-        if ($ok) { $script:Version = Read-Version; $script:Updated = $true }
-    } else {
+        if ($ok) {
+            $script:Version = Read-Version
+            $script:Updated = $true
+            $repoExe = Join-Path $repo 'darner.exe'
+            if (Test-Path -LiteralPath $repoExe -PathType Leaf) {
+                $script:State.darnerManual = $false
+                $script:State.darner = $null
+                Save-State
+            }
+            $script:DarnerExe = Find-Darner $script:GameExe
+            $script:KnownCache = $null
+            $script:CliModeCache = @{}
+            $script:PreloadKey = $null
+        }
+    }
+    $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+    if ($i.Id -ne 'update') {
         $c = Get-Components $script:Pc | Where-Object Id -eq $i.Id | Select-Object -First 1
         $ok = [bool]($c -and $c.Present)
         if ($ok) { $script:InstallDone += @($i.Name) }

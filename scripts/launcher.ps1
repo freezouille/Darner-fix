@@ -2833,6 +2833,30 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
         </Border>
       </Grid>
 
+      <!-- Layer 2.7: Floating Liquid Glass Update Notification Toast (visible on every page) -->
+      <Border x:Name="UpdateToast" Visibility="Collapsed" Opacity="0" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,66,22,0" Width="356" CornerRadius="16" Padding="15,13" Background="#EC101626" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+        <Border.RenderTransform><TranslateTransform x:Name="UpdateToastY" Y="-10"/></Border.RenderTransform>
+        <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="28" ShadowDepth="6" Opacity="0.58"/></Border.Effect>
+        <StackPanel>
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Ellipse x:Name="UpdateToastDot" Width="8" Height="8" Fill="#FF6B95" VerticalAlignment="Center" Margin="0,0,9,0"/>
+            <TextBlock x:Name="UpdateToastTitle" Grid.Column="1" FontSize="12.5" FontWeight="Bold" Foreground="#F6F8FC" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <Button x:Name="UpdateToastClose" Grid.Column="2" Style="{StaticResource Icon}" Content="&#xE8BB;" FontSize="9.5" Width="24" Height="24" Margin="6,-3,-4,-3"/>
+          </Grid>
+          <TextBlock x:Name="UpdateToastSub" FontSize="11.5" Foreground="#B7C2D9" TextWrapping="Wrap" Margin="17,5,0,0"/>
+          <Grid x:Name="UpdateToastProgRow" Visibility="Collapsed" Margin="17,10,0,2">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <ProgressBar x:Name="UpdateToastBar" Height="6" Minimum="0" Maximum="100" VerticalAlignment="Center" Foreground="#FF6B95" Background="#28FFFFFF" BorderThickness="0"/>
+            <TextBlock x:Name="UpdateToastPct" Grid.Column="1" FontSize="11" FontWeight="SemiBold" Foreground="#EFF3FA" Margin="10,0,0,0" VerticalAlignment="Center"/>
+          </Grid>
+          <StackPanel x:Name="UpdateToastActions" Visibility="Collapsed" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,11,0,0">
+            <Button x:Name="UpdateToastLater" Style="{StaticResource Ghost}" Uid="update.toast_later" Padding="12,5" FontSize="11.5" Margin="0,0,8,0"/>
+            <Button x:Name="UpdateToastInstall" Style="{StaticResource Primary}" Uid="update.toast_install" Padding="15,5" FontSize="11.5"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
       <!-- Layer 3: Full-Window Cinematic Liquid Glass Launch Sequence Overlay -->
       <Grid x:Name="LaunchOverlay" Visibility="Collapsed" Opacity="0">
         <Image x:Name="LaunchBlur" Margin="-28" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
@@ -3136,6 +3160,10 @@ function Update-InstallUi {
     $ui.InstallBar.IsIndeterminate = $null -eq $i.Percent
     if ($null -ne $i.Percent) { $ui.InstallBar.Value = $i.Percent }
     if (-not $script:Running) { $ui.HomeStatus.Text = $ui.InstallText.Text; $script:StatusHeld = $true }
+    if ($i.Id -eq 'update') {
+        $sub = if ($i.Line) { $i.Line } else { $ui.InstallText.Text }
+        Show-UpdateToast 'downloading' $sub $i.Percent
+    }
 }
 
 function Watch-Install {
@@ -3168,6 +3196,7 @@ function Watch-Install {
     $installTimer.Stop()
     $failed = $script:InstallErrors.Count -gt 0
     $after = $script:StartAfterInstall
+    $hadUpdate = $script:Updated -or $script:InstallFailed.ContainsKey('update')
     # An update that changed this window's script or texts: it starts again from them (and says what it was).
     if ($script:Updated -and -not $failed -and -not $after -and (Test-LauncherChanged)) { Restart-Launcher; return }
     $notes = @()
@@ -3180,9 +3209,13 @@ function Watch-Install {
     $ui.HomeStatus.Text = $notes -join ' '
     $script:StatusHeld = $true
     $script:StartAfterInstall = $false
+    if ($hadUpdate) {
+        if ($script:InstallFailed.ContainsKey('update')) { Show-UpdateToast 'error' ([string]$script:InstallFailed['update']) }
+        elseif (-not $failed) { Show-UpdateToast 'done' ($notes -join ' ') }
+    }
     if ($failed -and $after) {
         if ([Windows.MessageBox]::Show($win, (($notes -join "`n`n") + "`n`n" + (T 'install.start_anyway')), 'Launcher GTA VI', 'YesNo', 'Warning') -eq 'Yes') { Start-Game -NoAsk }
-    } elseif ($failed) { Show-Message ($notes -join "`n`n") 'Warning' }
+    } elseif ($failed -and -not $script:InstallFailed.ContainsKey('update')) { Show-Message ($notes -join "`n`n") 'Warning' }
     elseif ($after) { Start-Game -NoAsk }
 }
 
@@ -3194,6 +3227,9 @@ function Watch-Install {
 # it, rebuild included). Offline or GitHub down: nothing is said, the next start asks again.
 $script:Version = $null
 $script:UpdateCheck = $null
+$script:UpdateCheckLog = ''
+$script:UpdateAvailable = ''
+$script:UpdateToastTimer = $null
 $script:Updated = $false
 $launcherPath = $PSCommandPath
 
@@ -3228,10 +3264,84 @@ function Set-Channel([bool]$beta) {
     if (-not $script:Running) { Start-Update } else { Update-All }
 }
 
+function Hide-UpdateToast {
+    if ($script:UpdateToastTimer) { try { $script:UpdateToastTimer.Stop() } catch { }; $script:UpdateToastTimer = $null }
+    if (-not $ui.UpdateToast) { return }
+    try { $ui.UpdateToast.BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+    $ui.UpdateToast.Visibility = 'Collapsed'
+    $ui.UpdateToast.Opacity = 0.0
+}
+
+function Show-UpdateToast([string]$kind, [string]$sub = '', $pct = $null) {
+    if (-not $ui.UpdateToast -or $Snapshot) { return }
+    if ($script:UpdateToastTimer) { try { $script:UpdateToastTimer.Stop() } catch { }; $script:UpdateToastTimer = $null }
+    $wasHidden = $ui.UpdateToast.Visibility -ne 'Visible'
+    $ui.UpdateToastSub.Text = $sub
+    switch ($kind) {
+        'available' {
+            $ui.UpdateToastDot.Fill = Get-Brush '#FF6B95'
+            $ui.UpdateToastTitle.Text = T 'update.toast_avail'
+            $ui.UpdateToastInstall.Content = T 'update.toast_install'
+            $ui.UpdateToastProgRow.Visibility = 'Collapsed'
+            $ui.UpdateToastActions.Visibility = 'Visible'
+            $ui.UpdateToastClose.Visibility = 'Visible'
+        }
+        'downloading' {
+            $ui.UpdateToastDot.Fill = Get-Brush '#38BDF8'
+            $ui.UpdateToastTitle.Text = T 'update.toast_dl'
+            $ui.UpdateToastProgRow.Visibility = 'Visible'
+            $ui.UpdateToastBar.IsIndeterminate = $null -eq $pct
+            if ($null -ne $pct) {
+                $ui.UpdateToastBar.Value = [double]$pct
+                $ui.UpdateToastPct.Text = ('{0:N0} %' -f [double]$pct)
+            } else {
+                $ui.UpdateToastPct.Text = '...'
+            }
+            $ui.UpdateToastActions.Visibility = 'Collapsed'
+            $ui.UpdateToastClose.Visibility = 'Collapsed'
+        }
+        'done' {
+            $ui.UpdateToastDot.Fill = Get-Brush '#34D399'
+            $ui.UpdateToastTitle.Text = T 'update.toast_done'
+            $ui.UpdateToastProgRow.Visibility = 'Collapsed'
+            $ui.UpdateToastActions.Visibility = 'Collapsed'
+            $ui.UpdateToastClose.Visibility = 'Visible'
+            $dt = New-Object Windows.Threading.DispatcherTimer
+            $dt.Interval = [TimeSpan]::FromSeconds(9)
+            $dt.Add_Tick({ Hide-UpdateToast })
+            $script:UpdateToastTimer = $dt
+            $dt.Start()
+        }
+        'error' {
+            $ui.UpdateToastDot.Fill = Get-Brush '#F87171'
+            $ui.UpdateToastTitle.Text = T 'update.toast_err'
+            $ui.UpdateToastInstall.Content = T 'update.toast_retry'
+            $ui.UpdateToastProgRow.Visibility = 'Collapsed'
+            $ui.UpdateToastActions.Visibility = 'Visible'
+            $ui.UpdateToastClose.Visibility = 'Visible'
+        }
+    }
+    if ($wasHidden) {
+        $ui.UpdateToast.Visibility = 'Visible'
+        try {
+            $ui.UpdateToast.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 240 (New-CubicEase 'EaseOut') 0.0))
+            $ui.UpdateToastY.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 280 (New-QuintEase 'EaseOut') -12.0))
+        } catch {
+            $ui.UpdateToast.Opacity = 1.0
+            $ui.UpdateToastY.Y = 0.0
+        }
+    } else {
+        $ui.UpdateToast.Opacity = 1.0
+    }
+}
+
 function Start-UpdateCheck {
     $f = Join-Path $PSScriptRoot 'update.ps1'
     if (-not $script:State.autoUpdate -or -not (Test-Path -LiteralPath $f -PathType Leaf)) { return }
-    $script:UpdateCheck = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$f`"", '-Check', '-Branch', (Get-Channel)) -WindowStyle Hidden -PassThru
+    New-Item -ItemType Directory -Force $logsDir | Out-Null
+    $script:UpdateCheckLog = Join-Path $logsDir 'update-check.log'
+    Remove-Item -LiteralPath $script:UpdateCheckLog -Force -ErrorAction SilentlyContinue
+    $script:UpdateCheck = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$f`"", '-Check', '-Branch', (Get-Channel)) -WindowStyle Hidden -RedirectStandardOutput $script:UpdateCheckLog -PassThru
     $null = $script:UpdateCheck.Handle
 }
 
@@ -3239,24 +3349,47 @@ function Watch-UpdateCheck {
     $p = $script:UpdateCheck
     if (-not $p -or -not $p.HasExited) { return }
     $script:UpdateCheck = $null
-    # 2: something new. Not while the game runs: the rebuild could not replace its darner.exe.
-    if ($p.ExitCode -eq 2 -and -not $script:Running) { Start-Update }
+    # 2: something new. Show a clear Liquid Glass notification so the player can install and track progress.
+    if ($p.ExitCode -eq 2 -and -not $script:Running) {
+        $line = ''
+        if ($script:UpdateCheckLog -and (Test-Path -LiteralPath $script:UpdateCheckLog -PathType Leaf)) {
+            $line = ([string](Get-Content -LiteralPath $script:UpdateCheckLog -Raw -ErrorAction SilentlyContinue)).Trim()
+            if ($line -match '^New:\s*(.+)$') { $line = $Matches[1].Trim() }
+        }
+        if (-not $line) { $line = T 'update.toast_avail_sub' }
+        $script:UpdateAvailable = $line
+        Update-Side
+        Show-UpdateToast 'available' $line
+    }
 }
 
 function Start-Update {
     if (($script:Install -and $script:Install.Id -eq 'update') -or $script:InstallQueue.Contains('update')) { return }
+    $script:UpdateAvailable = ''
     $script:InstallQueue.Insert(0, 'update')
     if (-not $script:Install) { Start-NextInstall }
+    Show-UpdateToast 'downloading' (T 'update.toast_starting') $null
     Update-All
 }
 
-# What the last update brought, once per commit (-Always: "already up to date" when nothing).
+# What the last update brought, once per commit or darner.exe release (-Always: "already up to date" when nothing).
 function Get-UpdateNote([switch]$Always) {
     $v = $script:Version
-    if (-not $v -or $v.sha -eq $script:State.seenUpdate) { if ($Always) { return T 'update.none' } else { return '' } }
+    $exeTag = if ($v -and $v.exe -and $v.exe.tag) { [string]$v.exe.tag } else { '' }
+    $sameSha = [bool]($v -and $v.sha -eq $script:State.seenUpdate)
+    $sameExe = [bool]((-not $exeTag) -or ($exeTag -eq [string]$script:State.seenExeTag))
+    if (-not $v -or ($sameSha -and $sameExe)) {
+        if ($Always) {
+            if ($exeTag) { return (T 'update.none_ver' $exeTag) }
+            return T 'update.none'
+        }
+        return ''
+    }
     $script:State.seenUpdate = $v.sha
+    if ($exeTag) { $script:State.seenExeTag = $exeTag }
     Save-State
-    $s = T 'update.done' $v.sha.Substring(0, 7) $v.message
+    $s = if (-not $sameSha) { T 'update.done' $v.sha.Substring(0, 7) $v.message } else { T 'update.done_exe' $exeTag }
+    if ($exeTag -and -not $sameSha) { $s += " (darner.exe $exeTag)" }
     if ($v.kept) { $s += ' ' + (T 'update.kept' $v.kept $v.backup) }
     $s
 }
@@ -4728,7 +4861,7 @@ function Update-Side {
     $ui.UserInitials.Text = ($name.Substring(0, [math]::Min(2, $name.Length))).ToUpperInvariant()
     $ui.UserTier.Text = T 'side.tier' $script:Pc.Tier $script:Pc.Gpu.Name
     $todo = @(Get-Todo $script:Pc)
-    $ui.BellDot.Visibility = if (@($todo | Where-Object { $_.Level -eq 'fix' }).Count) { 'Visible' } else { 'Collapsed' }
+    $ui.BellDot.Visibility = if ($script:UpdateAvailable -or @($todo | Where-Object { $_.Level -eq 'fix' }).Count) { 'Visible' } else { 'Collapsed' }
 }
 
 function Update-Home {
@@ -5329,7 +5462,13 @@ $ui.TopTheme.Add_Click({
     Open-Path $d
 })
 $ui.TopFolder.Add_Click({ Open-Path $vhome })
-$ui.TopBell.Add_Click({ Show-Page 'auto' })
+$ui.TopBell.Add_Click({
+    if ($script:UpdateAvailable) { Show-UpdateToast 'available' $script:UpdateAvailable }
+    else { Show-Page 'auto' }
+})
+if ($ui.UpdateToastInstall) { $ui.UpdateToastInstall.Add_Click({ Invoke-Safe { Start-Update } }) }
+if ($ui.UpdateToastLater) { $ui.UpdateToastLater.Add_Click({ Hide-UpdateToast }) }
+if ($ui.UpdateToastClose) { $ui.UpdateToastClose.Add_Click({ Hide-UpdateToast }) }
 $ui.TopMin.Add_Click({ $win.WindowState = 'Minimized' })
 $ui.TopClose.Add_Click({ $win.Close() })
 $ui.GameTile.Add_MouseLeftButtonUp({ Show-Page 'system' })
@@ -5535,9 +5674,11 @@ $win.Add_ContentRendered({
         Play-EntranceAnim
         $timer.Start()
         if ($Snapshot) { Save-Snapshots $Snapshot; $win.Close(); return }
-        $note = Get-UpdateNote
+        $updNote = Get-UpdateNote
+        $note = $updNote
         if ($script:ConfigNote) { $note = (@($script:ConfigNote, $note) | Where-Object { $_ }) -join ' ' }
         if ($note) { $ui.HomeStatus.Text = $note; $script:StatusHeld = $true }
+        if ($updNote) { Show-UpdateToast 'done' $updNote }
         Start-UpdateCheck
     } catch {
         Set-Busy ''

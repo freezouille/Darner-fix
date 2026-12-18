@@ -1187,6 +1187,17 @@ function Get-Packs($pc, $profile) {
             Why = T 'pack.qol_start.why'; Recommended = $true
             Set = [ordered]@{ DARNER_SKIP_START = '1'; DARNER_PAUSE_IDLE_SECS = '60'; DARNER_PAUSE_IDLE_FPS = '20' } })
 
+        # Darner v2026.12.17.01 switches: long-frame log (read by STATISTICS), F1 as a left column, screenshots in Pictures.
+        $packs.Add([pscustomobject]@{ Id = 'long_frames'; Title = T 'pack.long_frames.title'; Sub = T 'pack.long_frames.sub'
+            Why = T 'pack.long_frames.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_LONG_FRAMES = '1' } })
+        $packs.Add([pscustomobject]@{ Id = 'menu_column'; Title = T 'pack.menu_column.title'; Sub = T 'pack.menu_column.sub'
+            Why = T 'pack.menu_column.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_MENU_LAYOUT = 'left' } })
+        $packs.Add([pscustomobject]@{ Id = 'shots_pictures'; Title = T 'pack.shots_pictures.title'; Sub = T 'pack.shots_pictures.sub'
+            Why = T 'pack.shots_pictures.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_SCREENSHOT_DIR = 'pictures' } })
+
         # DLSS Ray Reconstruction (Sobol + adaptive sparse reflections, NGX Auto preset F). Opt-in; needs nvngx_dlssd.dll.
         if ($pc.Rtx -ge 20 -and $profile.rt -ne 'off' -and $profile.dlss -ne 'off') {
             $rrSub = if ($pc.DlssRr) { T 'pack.rr.sub_ready' } else { T 'pack.rr.sub_missing' }

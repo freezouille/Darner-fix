@@ -46,6 +46,7 @@ $vhome = if ($env:DARNER_HOME) { $env:DARNER_HOME } elseif ($pickedFolders['DARN
 $cacheDir = if ($env:DARNER_CACHE_DIR) { $env:DARNER_CACHE_DIR } elseif ($pickedFolders['DARNER_CACHE_DIR']) { $pickedFolders['DARNER_CACHE_DIR'] } else { Join-Path $vhome 'cache' }
 # DARNER_DATA_DIR as Windows gave it to this window, before a start sets it (Get-DataDir).
 $script:EnvDataDir = $env:DARNER_DATA_DIR
+$script:EnvControlsIni = $env:DARNER_CONTROLS_INI
 $stateFile = Join-Path $vhome 'launcher.json'
 $settingsFile = Join-Path $vhome 'darner-settings.txt'
 $logsDir = Join-Path $vhome 'logs'
@@ -882,6 +883,20 @@ function Set-StartEnvironment($data, $pc) {
     Set-EnvValue 'DARNER_FIDELITYFX_DIR' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFidelityFx })
     Set-EnvValue 'DARNER_FSR_PATH' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFsrPath })
     Set-EnvValue 'DARNER_SDL_PATH' $(if ($pc -and $pc.Sdl3Pass) { $pc.Sdl3Dir } else { $script:EnvSdlPath })
+    $jfOn = [bool]($pc -and $pc.PSObject.Properties['FeaturedMods'] -and @($pc.FeaturedMods | Where-Object { $_.Id -eq 'jfcontrols' -and $_.Enabled }).Count -gt 0)
+    if ($jfOn) {
+        $noCtrlDir = Join-Path $vhome 'mods\native-input'
+        $noCtrl = Join-Path $noCtrlDir 'darner-no-controls.ini'
+        try {
+            New-Item -ItemType Directory -Force $noCtrlDir | Out-Null
+            if (-not (Test-Path -LiteralPath $noCtrl -PathType Leaf)) {
+                [System.IO.File]::WriteAllText($noCtrl, "enabled = 0`r`nkeyboard_driving = 0`r`n", [Text.UTF8Encoding]::new($false))
+            }
+            Set-EnvValue 'DARNER_CONTROLS_INI' $noCtrl
+        } catch { Set-EnvValue 'DARNER_CONTROLS_INI' $script:EnvControlsIni }
+    } else {
+        Set-EnvValue 'DARNER_CONTROLS_INI' $script:EnvControlsIni
+    }
 }
 
 # The DARNER_ switches this darner.exe knows: their names are in its bytes. A pack's switch that a build does not
@@ -1449,6 +1464,17 @@ function Get-RunEnvironment($pc, $profile, $set) {
     }
     $envMap['DARNER_FRAME_RATE'] = if ($profile.fps -ge 1000) { 'unlimited' } else { [string]$profile.fps }
     $envMap['DARNER_MENU_RT'] = if ($profile.rt) { [string]$profile.rt } else { 'off' }
+    if ($pc -and $pc.PSObject.Properties['FeaturedMods'] -and @($pc.FeaturedMods | Where-Object { $_.Id -eq 'jfcontrols' -and $_.Enabled }).Count -gt 0) {
+        # Silence Darner's built-in KB+M when JF PC Native Controls is active so WASD/Raw Input never double-fire.
+        $envMap['DARNER_MNK'] = '0'
+        $envMap['DARNER_CONTROLS'] = 'gamepad'
+        $envMap['DARNER_NATIVE_MOUSE'] = '0'
+        $envMap['DARNER_MENU_MOUSE'] = '0'
+        $envMap['DARNER_MAP_MOUSE'] = '0'
+        $envMap['DARNER_KEYBOARD_DRIVING'] = '0'
+        $envMap['DARNER_MOUSE_CAMERA'] = '0'
+        $envMap['DARNER_PROMPTS'] = 'xbox'
+    }
     if ($set) {
         foreach ($k in $set.Keys) { $envMap[$k] = [string]$set[$k] }
     }

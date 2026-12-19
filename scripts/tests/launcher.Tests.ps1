@@ -597,6 +597,14 @@ Describe 'F1 restarts through the launcher' {
         $plan2.Env['DARNER_UPSCALER_SCALE'] | Should Be 'ultra performance'
         $plan2.Env['DARNER_FG_BACKEND'] | Should Be 'ngx'
         $plan2.Env['DARNER_DISPLAY_MODE'] | Should Be 'windowed'
+        # When JF PC Native Controls is enabled, Get-RunEnvironment silences Darner's built-in KB+M automatically
+        $pc | Add-Member -NotePropertyName FeaturedMods -NotePropertyValue @([pscustomobject]@{ Id = 'jfcontrols'; Enabled = $true }) -Force
+        $planJf = Get-RunEnvironment $pc (Get-Profile $pc) @{}
+        $planJf['DARNER_MNK'] | Should Be '0'
+        $planJf['DARNER_CONTROLS'] | Should Be 'gamepad'
+        $planJf['DARNER_KEYBOARD_DRIVING'] | Should Be '0'
+        $planJf['DARNER_PROMPTS'] | Should Be 'xbox'
+        $pc.FeaturedMods = @()
         $cmd = Format-Command $exe $plan2.Args $plan2.Env
         ($cmd -like "*`$env:DARNER_RR='1'*") | Should Be $true
         ($cmd -like "*run E:\GTA6\game_scarlett_master.exe --execute --console series-x*") | Should Be $true

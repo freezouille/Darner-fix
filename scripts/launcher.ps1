@@ -311,14 +311,12 @@ function Find-Darner([string]$game) {
     $picked = [string]$script:State.darner
     if ($script:State.darnerManual -and $picked -and (Test-Path -LiteralPath $picked -PathType Leaf)) {
         $pickedPath = (Resolve-Path -LiteralPath $picked).Path
-        # Auto-heal stale manual path (e.g. old 20 MB Darner-fix-main exe) when the launcher folder already holds an official release exe.
+        # Auto-heal stale manual path (e.g. old play-mode Darner-fix-main exe) when the launcher folder holds a modern run-mode release exe (48 MB or 315 MB).
         if ((Test-Path -LiteralPath $repoExe -PathType Leaf) -and $pickedPath -ne (Resolve-Path -LiteralPath $repoExe).Path) {
-            $pi = Get-Item -LiteralPath $pickedPath
-            $ri = Get-Item -LiteralPath $repoExe
-            if ($pi.Length -lt 80MB -and $ri.Length -ge 80MB) {
+            if ((Get-DarnerCliMode $pickedPath) -eq 'play' -and (Get-DarnerCliMode $repoExe) -eq 'run') {
                 $script:State.darnerManual = $false
                 $script:State.darner = $null
-                return $ri.FullName
+                return (Resolve-Path -LiteralPath $repoExe).Path
             }
         }
         return $pickedPath
@@ -523,6 +521,17 @@ function Find-FidelityFx([string]$darnerDir) {
     @{ Fg = [bool]$fgDir; Upscaler = [bool]$upDir; Partial = ([bool]$fgDir -xor [bool]$upDir); Dir = $dir; Pass = [bool]($dir -and $dir -eq $repoDir) }
 }
 
+# DLSS 5 (nvngx_dlssnr.dll): moved out of darner.exe starting in v2026.12.17.01 (48 MB exe). Darner checks
+# next to darner.exe, inside dlss5-compat\, and in the game folder.
+function Find-Dlss5([string]$darnerDir, [string]$gameDir) {
+    $c = @()
+    if ($darnerDir) { $c += $darnerDir, (Join-Path $darnerDir 'dlss5-compat') }
+    if ($repo) { $c += $repo, (Join-Path $repo 'dlss5-compat') }
+    if ($gameDir) { $c += $gameDir, (Join-Path $gameDir 'dlss5-compat') }
+    $dir = $c | Where-Object { Test-File $_ 'nvngx_dlssnr.dll' } | Select-Object -First 1
+    @{ Present = [bool]$dir; Dir = $dir }
+}
+
 function Get-Pc([string]$game, [string]$darner) {
     $rig = Get-RigKeys $darner ''
     $os = Get-CimInstance Win32_OperatingSystem
@@ -600,6 +609,8 @@ function Get-Pc([string]$game, [string]$darner) {
     }
     $nvFiles = Find-Streamline $darnerDir
     $amdFiles = Find-FidelityFx $darnerDir
+    $gameDir = if ($game) { Split-Path $game -Parent } else { $null }
+    $dlss5 = Find-Dlss5 $darnerDir $gameDir
 
     $hwRt = Get-HwRt $darner $gpu $rtx
     $ramMB = if ($rig) { Get-IntOr $rig.Keys['ram_mb'] 0 } else { [int]($os.TotalVisibleMemorySize / 1KB) }
@@ -632,6 +643,8 @@ function Get-Pc([string]$game, [string]$darner) {
         DlssFiles = $nvFiles.Dlss
         DlssFg = $nvFiles.Fg
         DlssRr = $nvFiles.Rr
+        Dlss5 = $dlss5.Present
+        Dlss5Dir = $dlss5.Dir
         DlssPartial = $nvFiles.Partial
         StreamlineDir = $nvFiles.Dir
         StreamlinePass = $nvFiles.Pass
@@ -1037,7 +1050,7 @@ function Get-PcRows($pc) {
         , @((T 'pc.disk'), $disk)
         , @((T 'pc.power'), $(if ($pc.Plan) { $pc.Plan } else { '-' }))
         , @((T 'pc.windows'), (T 'pc.windows_value' $(if ($pc.Windows10) { 10 } else { 11 }) $pc.Build))
-        , @((T 'pc.dlss_fsr'), (T 'pc.dlss_fsr_value' $dlss $fsr))
+        , @((T 'pc.dlss_fsr'), $(if ($pc.Rtx -ge 20 -and $pc.Dlss5) { T 'pc.dlss_fsr_value_dlss5' $dlss $fsr } else { T 'pc.dlss_fsr_value' $dlss $fsr }))
         , @((T 'pc.nv_heap'), $(if (-not $pc.ShaderHeap) { '-' } elseif ($pc.ShaderHeap.Set) { T 'pc.nv_heap_set' $pc.ShaderHeap.MB } else { T 'pc.nv_heap_default' }))
         , @((T 'pc.tier'), $tier)
         , @((T 'pc.build'), (Format-DarnerOrigin (Get-DarnerOrigin $script:DarnerExe)))
@@ -1746,7 +1759,7 @@ function Format-Analysis($a) {
 # play-nvidia.ps1, darner-<name>-* from others), the names from before the rename, and benches'.
 function Get-RunLogs {
     @(Get-ChildItem -LiteralPath $logsDir -Filter '*.log' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like 'darner-*' -or $_.Name -like 'victory-*' -or $_.Name -like 'bench-*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 300)
+        Where-Object { ($_.Name -like 'darner-*' -or $_.Name -like 'victory-*' -or $_.Name -like 'bench-*') -and $_.Name -notlike 'darner-preload-*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 300)
 }
 
 # After a run: what to change for the next one, from what its log says. Notes for the player, in order.
@@ -5217,6 +5230,9 @@ function Update-System {
                 if ($ver) { "$($_.BaseName) $ver" } else { $_.BaseName }
             })
         if ($modList.Count) { $ui.HomePath.Text += "`n" + (T 'sys.mods' ($modList -join ', ')) }
+    }
+    if ($pc.Rtx -ge 20) {
+        $ui.HomePath.Text += "`n" + $(if ($pc.Dlss5) { T 'sys.dlss5_present' (Split-Path $pc.Dlss5Dir -Leaf) } else { T 'sys.dlss5_missing' })
     }
     $ui.ComponentList.Children.Clear()
     [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#38BDF8' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))

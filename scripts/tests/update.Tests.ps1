@@ -9,7 +9,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script = Join-Path (Split-Path -Parent $here) 'update.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-ExeOwed') -or
+foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed') -or
             ($n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$BuildInputs') }, $false)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
@@ -98,5 +98,24 @@ Describe 'darner.exe from GitHub''s build' {
         Test-ExeOwed $rb 'release' '' | Should Be $false
         Test-ExeOwed $rb 'fast' ('C' * 64) | Should Be $false
         Test-ExeOwed $null '' '' | Should Be $false
+    }
+    It 'handles 48 MB gtahub v2026.12.17+ releases without blocking upgrades or allowing github downgrades' {
+        $d = Join-Path $root 'exe-mode'
+        New-Item -ItemType Directory -Force $d | Out-Null
+        try {
+            $playExe = Join-Path $d 'play.exe'
+            $runExe = Join-Path $d 'run48.exe'
+            [IO.File]::WriteAllText($playExe, 'MZ.DARNER_POOL_SMALL.legacy')
+            [IO.File]::WriteAllText($runExe, 'MZ.DARNER_UPSCALER.DARNER_FRAME_GENERATION.modern')
+            $now = [datetimeoffset]::UtcNow
+            $rbGta48 = @{ source = 'gtahub'; tag = 'v2026.12.18.02'; sha = ''; sha256 = ''; size = 48MB; built = $now.AddHours(-6) }
+            $rbGh20 = @{ source = 'github'; tag = 'latest-main'; sha = ('a' * 40); sha256 = ('D' * 64); size = 20MB; built = $now }
+            # Legacy play-mode exe must upgrade to 48 MB gtahub release even if local timestamp is newer than release.
+            Test-ExeOwed $rbGta48 '' ('1' * 64) $playExe $null | Should Be $true
+            # Tracked v2026.12.16.03 (315 MB) upgrades to v2026.12.18.02 (48 MB).
+            Test-ExeOwed $rbGta48 '' ('1' * 64) $runExe @{ source = 'gtahub'; tag = 'v2026.12.16.03'; sha256 = ('1' * 64) } | Should Be $true
+            # GitHub 20 MB fallback must NEVER downgrade a 48 MB run-mode exe even without oldExe manifest.
+            Test-ExeOwed $rbGh20 '' ('1' * 64) $runExe $null | Should Be $false
+        } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

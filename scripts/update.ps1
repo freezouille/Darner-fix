@@ -191,6 +191,26 @@ function Get-ReleaseLabel($rb) {
     [string]$rb.tag
 }
 
+function Test-RunModeExe([string]$path) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    $hasUp = $false; $hasFg = $false
+    try {
+        $fs = [IO.File]::OpenRead($path)
+        try {
+            $buf = New-Object byte[] (4MB)
+            $tail = ''
+            while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                $chunk = $tail + [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                if (-not $hasUp -and $chunk.Contains('DARNER_UPSCALER')) { $hasUp = $true }
+                if (-not $hasFg -and $chunk.Contains('DARNER_FRAME_GENERATION')) { $hasFg = $true }
+                if ($hasUp -and $hasFg) { return $true }
+                $tail = if ($chunk.Length -gt 64) { $chunk.Substring($chunk.Length - 64) } else { $chunk }
+            }
+        } finally { $fs.Dispose() }
+    } catch { return $false }
+    $false
+}
+
 # Whether the folder's darner.exe should be replaced by the release build. Never downgrades a newer local darner.exe
 # and skips redundant downloads when the current darner.exe already matches this release.
 function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', $oldExe = $null) {
@@ -202,7 +222,7 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
         if ($oldExe -and $oldExe.sha256 -eq $have -and $oldExe.tag -ne $rb.tag) { return $true }
         if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
             $item = Get-Item -LiteralPath $exePath
-            if ($item.Length -lt 80MB -and $rb.size -ge 80MB) { return $true }
+            if (-not (Test-RunModeExe $exePath)) { return $true }
             if ($item.Length -eq $rb.size -and $rb.built -and $item.LastWriteTimeUtc -ge $rb.built.UtcDateTime.AddHours(-1)) { return $false }
             if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
             if ($rb.built -and $item.LastWriteTimeUtc -lt $rb.built.UtcDateTime.AddMinutes(-15)) { return $true }
@@ -214,7 +234,7 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
     if ($oldExe -and $oldExe.sha256 -eq $have) { return $true }
     if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         $item = Get-Item -LiteralPath $exePath
-        if ($item.Length -gt 80MB -and $rb.size -lt 80MB) { return $false }
+        if ((Test-RunModeExe $exePath) -and $rb.size -gt 0 -and $rb.size -lt 35MB) { return $false }
         if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
     }
     $true

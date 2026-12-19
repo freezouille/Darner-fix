@@ -13,7 +13,8 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Get-DarnerCliMode', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
-    'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel'
+    'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
+    'Test-File', 'Find-Dlss5', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -740,6 +741,41 @@ Describe 'F1 restarts through the launcher' {
         $pb[0].Usable | Should Be $true
         $pb[0].Recommended | Should Be $false
         $script:DarnerExe = 'C:\nowhere\darner.exe'
+    }
+
+    It 'auto-heals stale manual play-mode exe to 48 MB run-mode repo exe, detects DLSS 5, and filters preload logs' {
+        $oldRepo = $repo; $oldLogs = $logsDir
+        $subRepo = Join-Path $dir 'repo-48'
+        $subOld = Join-Path $dir 'old-main'
+        $subLogs = Join-Path $dir 'logs-filter'
+        New-Item -ItemType Directory -Force (Join-Path $subRepo 'dlss5-compat'), $subOld, $subLogs | Out-Null
+        $oldExe = Join-Path $subOld 'darner.exe'
+        $newExe = Join-Path $subRepo 'darner.exe'
+        [IO.File]::WriteAllText($oldExe, 'MZ.DARNER_POOL_SMALL.legacy')
+        [IO.File]::WriteAllText($newExe, 'MZ.DARNER_UPSCALER.DARNER_FRAME_GENERATION.v1802')
+        $repo = $subRepo; $script:KnownCache = $null
+        $script:State = @{ darnerManual = $true; darner = $oldExe }
+        $picked = Find-Darner ''
+        $picked | Should Be $newExe
+        $script:State.darnerManual | Should Be $false
+
+        # DLSS 5 detection in dlss5-compat\
+        (Find-Dlss5 $subRepo '').Present | Should Be $false
+        [IO.File]::WriteAllText((Join-Path $subRepo 'dlss5-compat\nvngx_dlssnr.dll'), 'MZ')
+        $d5 = Find-Dlss5 $subRepo ''
+        $d5.Present | Should Be $true
+        (Split-Path $d5.Dir -Leaf) | Should Be 'dlss5-compat'
+
+        # Preload logs excluded from Get-RunLogs
+        [IO.File]::WriteAllText((Join-Path $subLogs 'darner-play-20261219-100000-1.log'), 'play')
+        [IO.File]::WriteAllText((Join-Path $subLogs 'darner-preload-20261219-100000-2.log'), 'preload')
+        $logsDir = $subLogs
+        $runs = @(Get-RunLogs)
+        $runs.Count | Should Be 1
+        $runs[0].Name | Should Be 'darner-play-20261219-100000-1.log'
+
+        $repo = $oldRepo; $logsDir = $oldLogs; $script:KnownCache = $null
+        $script:State = @{ auto = $true; installSkip = @{} }
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

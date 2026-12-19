@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Test-GameFolder', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -71,8 +71,8 @@ Describe 'files offered for each graphics card' {
         }
     }
 
-    It "installs only the makers' own files (NVIDIA, AMD, Microsoft), never someone else's mod" {
-        (@(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10) | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1'
+    It "installs only official runtimes (NVIDIA, AMD, Microsoft, libsdl.org), never someone else's mod" {
+        (@(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10) | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1'
     }
 
     It 'needs the D3D12 runtime on Windows 10, whatever the card' {
@@ -776,6 +776,35 @@ Describe 'F1 restarts through the launcher' {
 
         $repo = $oldRepo; $logsDir = $oldLogs; $script:KnownCache = $null
         $script:State = @{ auto = $true; installSkip = @{} }
+    }
+
+    It 'detects SDL3.dll for DualSense and validates required Xbox files beside game_scarlett_master.exe' {
+        $oldRepo = $repo; $oldVhome = $vhome; $oldEnvSdl = $script:EnvSdlPath
+        $subSdl = Join-Path $dir 'sdl-repo'
+        $subGame = Join-Path $dir 'game-check'
+        New-Item -ItemType Directory -Force $subSdl, $subGame | Out-Null
+        $repo = $subSdl; $vhome = (Join-Path $dir 'vhome-sdl'); $script:EnvSdlPath = $null
+
+        (Find-Sdl3 $subSdl $subGame).Present | Should Be $false
+        [IO.File]::WriteAllText((Join-Path $subSdl 'SDL3.dll'), 'MZ')
+        $s3 = Find-Sdl3 $subSdl $subGame
+        $s3.Present | Should Be $true
+        $s3.Dir | Should Be $subSdl
+
+        $fakeExe = Join-Path $subGame 'game_scarlett_master.exe'
+        [IO.File]::WriteAllText($fakeExe, 'MZ')
+        $bad = Test-GameFolder $fakeExe
+        $bad.Ok | Should Be $false
+        $bad.Missing.Count | Should Be 5
+
+        foreach ($f in 'MicrosoftGame.Config', 'XboxBvhBuilder.dll', 'amd_fidelityfx_loader_xbox.dll', 'libHttpClient.GDK.dll', 'Bink2Scarlett.dll') {
+            [IO.File]::WriteAllText((Join-Path $subGame $f), 'x')
+        }
+        $good = Test-GameFolder $fakeExe
+        $good.Ok | Should Be $true
+        $good.Missing.Count | Should Be 0
+
+        $repo = $oldRepo; $vhome = $oldVhome; $script:EnvSdlPath = $oldEnvSdl
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

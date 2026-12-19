@@ -1,4 +1,4 @@
-# Darner launcher: a window over `darner.exe play` that works out the settings for the PC it runs on.
+﻿# Darner launcher: a window over `darner.exe play` that works out the settings for the PC it runs on.
 #
 #   .\Darner-Launcher.cmd                         double click: the window
 #   .\scripts\launcher.ps1 -Check                 the PC, the settings, the packs and the command, as text
@@ -490,6 +490,7 @@ function Test-File([string]$dir, [string]$name) { [bool]($dir -and (Test-Path -L
 # here (Pass: Set-StartEnvironment).
 $script:EnvStreamline = $env:DARNER_STREAMLINE_DIR
 $script:EnvDlssPath = $env:DARNER_DLSS_PATH
+$script:EnvSdlPath = $env:DARNER_SDL_PATH
 $script:EnvFidelityFx = $env:DARNER_FIDELITYFX_DIR
 $script:EnvFsrPath = $env:DARNER_FSR_PATH
 
@@ -530,6 +531,29 @@ function Find-Dlss5([string]$darnerDir, [string]$gameDir) {
     if ($gameDir) { $c += $gameDir, (Join-Path $gameDir 'dlss5-compat') }
     $dir = $c | Where-Object { Test-File $_ 'nvngx_dlssnr.dll' } | Select-Object -First 1
     @{ Present = [bool]$dir; Dir = $dir }
+}
+
+# SDL3 (SDL3.dll, zlib licence): enables native DualSense / DualShock 4 & Switch Pro controller support in Darner,
+# including DualSense adaptive triggers (DARNER_DS_TRIGGERS) and haptics (DARNER_DS_HAPTICS).
+function Find-Sdl3([string]$darnerDir, [string]$gameDir) {
+    $c = @()
+    if ($darnerDir) { $c += $darnerDir }
+    if ($script:EnvSdlPath) { $c += $script:EnvSdlPath }
+    if ($repo) { $c += $repo }
+    if ($vhome) { $c += (Join-Path $vhome 'sdl3') }
+    if ($gameDir) { $c += $gameDir }
+    $dir = $c | Where-Object { Test-File $_ 'SDL3.dll' } | Select-Object -First 1
+    @{ Present = [bool]$dir; Dir = $dir }
+}
+
+# Preflight check on the game folder beside game_scarlett_master.exe: missing MicrosoftGame.Config or Xbox title DLLs
+# causes title ID 00000000, 72 missing imports and an immediate 0x80000003 crash on boot.
+function Test-GameFolder([string]$gameExe) {
+    $req = @('MicrosoftGame.Config', 'XboxBvhBuilder.dll', 'amd_fidelityfx_loader_xbox.dll', 'libHttpClient.GDK.dll', 'Bink2Scarlett.dll')
+    if (-not $gameExe) { return @{ Ok = $false; Missing = $req } }
+    $dir = [IO.Path]::GetDirectoryName($gameExe)
+    $miss = @($req | Where-Object { -not (Test-File $dir $_) })
+    @{ Ok = ($miss.Count -eq 0); Missing = $miss }
 }
 
 function Get-Pc([string]$game, [string]$darner) {
@@ -611,6 +635,7 @@ function Get-Pc([string]$game, [string]$darner) {
     $amdFiles = Find-FidelityFx $darnerDir
     $gameDir = if ($game) { Split-Path $game -Parent } else { $null }
     $dlss5 = Find-Dlss5 $darnerDir $gameDir
+    $sdl3 = Find-Sdl3 $darnerDir $gameDir
 
     $hwRt = Get-HwRt $darner $gpu $rtx
     $ramMB = if ($rig) { Get-IntOr $rig.Keys['ram_mb'] 0 } else { [int]($os.TotalVisibleMemorySize / 1KB) }
@@ -645,6 +670,9 @@ function Get-Pc([string]$game, [string]$darner) {
         DlssRr = $nvFiles.Rr
         Dlss5 = $dlss5.Present
         Dlss5Dir = $dlss5.Dir
+        Sdl3 = $sdl3.Present
+        Sdl3Dir = $sdl3.Dir
+        Sdl3Pass = [bool]($sdl3.Dir -and $darnerDir -and $sdl3.Dir -ne $darnerDir)
         DlssPartial = $nvFiles.Partial
         StreamlineDir = $nvFiles.Dir
         StreamlinePass = $nvFiles.Pass
@@ -765,6 +793,7 @@ function Set-StartEnvironment($data, $pc) {
     Set-EnvValue 'DARNER_DLSS_PATH' $(if ($pc -and $pc.StreamlinePass) { $pc.StreamlineDir } else { $script:EnvDlssPath })
     Set-EnvValue 'DARNER_FIDELITYFX_DIR' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFidelityFx })
     Set-EnvValue 'DARNER_FSR_PATH' $(if ($pc -and $pc.FidelityFxPass) { $pc.FidelityFxDir } else { $script:EnvFsrPath })
+    Set-EnvValue 'DARNER_SDL_PATH' $(if ($pc -and $pc.Sdl3Pass) { $pc.Sdl3Dir } else { $script:EnvSdlPath })
 }
 
 # The DARNER_ switches this darner.exe knows: their names are in its bytes. A pack's switch that a build does not
@@ -1204,6 +1233,13 @@ function Get-Packs($pc, $profile) {
             Why = T 'pack.qol_start.why'; Recommended = $true
             Set = [ordered]@{ DARNER_SKIP_START = '1'; DARNER_PAUSE_IDLE_SECS = '60'; DARNER_PAUSE_IDLE_FPS = '20' } })
 
+        # Native PlayStation DualSense / DualShock 4 support via SDL3 (adaptive triggers, haptics, lightbar, touchpad).
+        # Hooks stay idle in standby when no PlayStation controller is connected (zero overhead on Xbox / keyboard).
+        $dsSub = if ($pc.Sdl3) { T 'pack.dualsense.sub_ready' } else { T 'pack.dualsense.sub_missing' }
+        $packs.Add([pscustomobject]@{ Id = 'dualsense'; Title = T 'pack.dualsense.title'; Sub = $dsSub
+            Why = T 'pack.dualsense.why'; Recommended = [bool]$pc.Sdl3
+            Set = [ordered]@{ DARNER_DS_TRIGGERS = '1'; DARNER_DS_HAPTICS = '1'; DARNER_DS_LIGHTBAR = '1'; DARNER_DS_TOUCHPAD = '1' } })
+
         # Darner v2026.12.17.01 switches: long-frame log (read by STATISTICS), F1 as a left column, screenshots in Pictures.
         $packs.Add([pscustomobject]@{ Id = 'long_frames'; Title = T 'pack.long_frames.title'; Sub = T 'pack.long_frames.sub'
             Why = T 'pack.long_frames.why'; Recommended = $true
@@ -1485,6 +1521,9 @@ function Get-Components($pc) {
         [pscustomobject]@{ Id = 'd3d12'; Name = 'D3D12 Agility SDK (Microsoft)'; Present = [bool]$pc.Agility; Partial = $false
             Useful = [bool]$pc.Windows10; Required = [bool]$pc.Windows10; Show = [bool]($pc.Windows10 -or $pc.Agility); Script = 'get-d3d12.ps1'; Verb = 'get-d3d12'; MB = 22
             To = $(if ($dDir) { Join-Path $dDir 'D3D12' } else { $null }); Declined = $null; About = 'comp.d3d12.about' }
+        [pscustomobject]@{ Id = 'sdl3'; Name = 'SDL3 — DualSense / DualShock 4 (libsdl.org)'; Present = [bool]$pc.Sdl3; Partial = $false
+            Useful = $false; Required = $false; Show = $true; Script = 'get-sdl3.ps1'; Verb = ''; MB = 3
+            To = $(if ($dDir) { $dDir } else { Join-Path $vhome 'sdl3' }); Declined = $null; About = 'comp.sdl3.about' }
     )
 }
 
@@ -5234,6 +5273,7 @@ function Update-System {
     if ($pc.Rtx -ge 20) {
         $ui.HomePath.Text += "`n" + $(if ($pc.Dlss5) { T 'sys.dlss5_present' (Split-Path $pc.Dlss5Dir -Leaf) } else { T 'sys.dlss5_missing' })
     }
+    $ui.HomePath.Text += "`n" + $(if ($pc.Sdl3) { T 'sys.sdl3_present' } else { T 'sys.sdl3_missing' })
     $ui.ComponentList.Children.Clear()
     [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#38BDF8' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))
     foreach ($c in @(Get-Components $pc | Where-Object Show)) {
@@ -5356,6 +5396,11 @@ function Close-HeavyApps {
 function Start-Game([switch]$NoAsk) {
     if ($script:Running) { return }
     if (-not $script:GameExe) { Show-Message (T 'home.status_nogame') 'Warning'; Show-Page 'system'; return }
+    $gameCheck = Test-GameFolder $script:GameExe
+    if (-not $gameCheck.Ok) {
+        $ansGame = [Windows.MessageBox]::Show($win, (T 'play.game_incomplete' ($gameCheck.Missing -join ', ')), 'Launcher GTA VI', 'YesNo', 'Warning')
+        if ($ansGame -ne 'Yes') { Show-Page 'system'; return }
+    }
     $now = Find-Darner $script:GameExe
     if ($now -and $now -ne $script:DarnerExe) { $script:DarnerExe = $now; $script:PreloadKey = $null }
     if (-not $script:DarnerExe) { Show-Message (Get-NoDarnerText) 'Warning'; Show-Page 'system'; return }

@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Find-Homestead', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -71,12 +71,14 @@ Describe 'files offered for each graphics card' {
         }
     }
 
-    It 'lists only pinned runtimes and opt-in Homestead (never auto-asked)' {
+    It 'lists only pinned runtimes and opt-in mods (never auto-asked)' {
         $comps = @(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10))
-        (($comps | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1,get-homestead.ps1'
-        $hm = $comps | Where-Object Id -eq 'homestead'
-        $hm.Useful | Should Be $false
-        $hm.Required | Should Be $false
+        (($comps | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1,get-homestead.ps1,get-samesky.ps1'
+        foreach ($opt in 'homestead', 'samesky') {
+            $c = $comps | Where-Object Id -eq $opt
+            $c.Useful | Should Be $false
+            $c.Required | Should Be $false
+        }
     }
 
     It 'needs the D3D12 runtime on Windows 10, whatever the card' {
@@ -573,8 +575,8 @@ Describe 'F1 restarts through the launcher' {
         $plan.Env['DARNER_NO_SCREEN_GRADIENT'] | Should Be '0'
         $plan.Env['DARNER_NO_SCREEN_OVERLAY'] | Should Be '0'
         $plan.Env['DARNER_PANEL_GPU_TEMP'] | Should Be '1'
-        $plan.Env['DARNER_SKIP_START'] | Should Be '1'
-        $plan.Env['DARNER_PAUSE_IDLE_SECS'] | Should Be '60'
+        $plan.Env.Contains('DARNER_SKIP_START') | Should Be $false
+        $plan.Env.Contains('DARNER_PAUSE_IDLE_SECS') | Should Be $false
         $plan.Env.Contains('DARNER_RR') | Should Be $false
         @($plan.Packs | Where-Object Id -eq 'measured').Count | Should Be 0
         @($plan.Packs | Where-Object Id -eq 'clean_sky').Count | Should Be 1
@@ -583,12 +585,15 @@ Describe 'F1 restarts through the launcher' {
         @($plan.Packs | Where-Object Id -eq 'qol_start').Count | Should Be 1
         @($plan.Packs | Where-Object Id -eq 'rr').Count | Should Be 1
 
-        # Opt-in Ray Reconstruction and extra overrides
+        # Opt-in Ray Reconstruction, qol_start and extra overrides
         $script:State.packs['rr'] = $true
+        $script:State.packs['qol_start'] = $true
         $script:State.profile.dlss = 'ultraperformance'
         $script:State.extra = 'DARNER_FG_BACKEND=ngx DARNER_DISPLAY_MODE=windowed'
         $plan2 = Get-Plan $pc 'E:\GTA6\game_scarlett_master.exe' $exe
         $plan2.Env['DARNER_RR'] | Should Be '1'
+        $plan2.Env['DARNER_SKIP_START'] | Should Be '1'
+        $plan2.Env['DARNER_PAUSE_IDLE_SECS'] | Should Be '60'
         $plan2.Env['DARNER_UPSCALER_SCALE'] | Should Be 'ultra performance'
         $plan2.Env['DARNER_FG_BACKEND'] | Should Be 'ngx'
         $plan2.Env['DARNER_DISPLAY_MODE'] | Should Be 'windowed'
@@ -849,6 +854,47 @@ Describe 'F1 restarts through the launcher' {
         # ViceHook and traversal names are refused
         (Set-ModEnabled $mDir 'ViceHook.dll' $false) | Should Be $false
         (Set-ModEnabled $mDir '..\evil.dll' $false) | Should Be $false
+
+        # Find-SameSky and Get-FeaturedMods catalog stay save-safe and toggle cleanly
+        $fms = @(Get-FeaturedMods $mDir)
+        (($fms | ForEach-Object Id) -join ',') | Should Be 'homestead,samesky'
+        foreach ($fm in $fms) {
+            $fm.FileName | Should Match '(?i)\.(dll|asi)$'
+            $fm.FileName | Should Not Be 'ViceHook.dll'
+            $fm.Script | Should Match '^get-[a-z0-9-]+\.ps1$'
+        }
+        (Find-SameSky $mDir).Installed | Should Be $false
+        [IO.File]::WriteAllText((Join-Path $mDir 'SameSky.asi'), 'SS')
+        (Find-SameSky $mDir).Enabled | Should Be $true
+        (Set-ModEnabled $mDir 'SameSky.asi' $false) | Should Be $true
+        $ss = Find-SameSky $mDir
+        $ss.Installed | Should Be $true
+        $ss.Enabled | Should Be $false
+        # Ensure all featured mods have matching locale keys, fetcher scripts, and update.ps1 allowlist entries
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        $allowLine = (Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\update.ps1') -Raw)
+        $allowMatch = [regex]::Match($allowLine, '\$StandaloneAllow\s*=\s*''([^'']+)''')
+        $allowMatch.Success | Should Be $true
+        $allowRe = $allowMatch.Groups[1].Value
+        (Test-Path -LiteralPath (Join-Path $repoRoot 'scripts\get-vicehook.ps1') -PathType Leaf) | Should Be $true
+        ('scripts\get-vicehook.ps1' -match $allowRe) | Should Be $true
+        foreach ($fm in $fms) {
+            (Test-Path -LiteralPath (Join-Path $repoRoot "scripts\$($fm.Script)") -PathType Leaf) | Should Be $true
+            ("scripts\$($fm.Script)" -match $allowRe) | Should Be $true
+        }
+        foreach ($lang in 'fr', 'en') {
+            $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
+            foreach ($fm in $fms) {
+                $msgs."mod.$($fm.Id).title" | Should Not BeNullOrEmpty
+                $msgs."mod.$($fm.Id).sub_on" | Should Not BeNullOrEmpty
+                $msgs."mod.$($fm.Id).sub_off" | Should Not BeNullOrEmpty
+                $msgs."mod.$($fm.Id).sub_missing" | Should Not BeNullOrEmpty
+                $msgs."sys.$($fm.Id)_on" | Should Not BeNullOrEmpty
+                $msgs."sys.$($fm.Id)_off" | Should Not BeNullOrEmpty
+                $msgs."sys.$($fm.Id)_missing" | Should Not BeNullOrEmpty
+                $msgs."comp.$($fm.Id).about" | Should Not BeNullOrEmpty
+            }
+        }
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

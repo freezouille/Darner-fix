@@ -193,12 +193,12 @@ function Get-BuiltinPresets {
         }
         'ddr4-1080p-sx' = @{
             profile = @{ console = 'series-x'; res = '1080'; dlss = 'balanced'; fg = 2; fgType = 'auto'; fps = 30; rt = 'off' }
-            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $true; rr = $false; sharpener = $false; fidelity = $false }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $false; rr = $false; sharpener = $false; fidelity = $false }
             extra = 'DARNER_PIPELINE_WAIT_MS=8 DARNER_PRELOAD_THREADS=4 DARNER_DS_HAPTICS=0'
         }
         'rtx4080-1440-rt' = @{
             profile = @{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 60; rt = 'hardware' }
-            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $true; rr = $false; sharpener = $false; fidelity = $false }
+            packs = @{ measured = $true; vram = $true; ramcpu = $true; stutter = $true; clean_sky = $true; fg_streamline = $true; rebar_upload = $true; nv_telemetry = $true; qol_start = $false; rr = $false; sharpener = $false; fidelity = $false }
             extra = ''
         }
     }
@@ -547,16 +547,31 @@ function Find-Sdl3([string]$darnerDir, [string]$gameDir) {
     @{ Present = [bool]$dir; Dir = $dir }
 }
 
-# Homestead solo real-estate mod and toggleable mods in %LOCALAPPDATA%\darner\mods.
-# Disabling renames <mod>.dll/.asi to <mod>.dll.disabled/.asi.disabled so Darner skips it without touching saves.
-function Find-Homestead([string]$modsDir) {
-    if (-not $modsDir) { return @{ Installed = $false; Enabled = $false; Dir = $null; ActivePath = $null; DisabledPath = $null } }
-    $active = Join-Path $modsDir 'homestead.dll'
-    $off = Join-Path $modsDir 'homestead.dll.disabled'
-    $on = Test-Path -LiteralPath $active -PathType Leaf
-    $dis = Test-Path -LiteralPath $off -PathType Leaf
-    @{ Installed = ($on -or $dis); Enabled = $on; Dir = $modsDir; ActivePath = $active; DisabledPath = $off }
+# Launcher-managed mods catalog: add 1 entry (+ scripts\get-<id>.ps1 + locale keys) to ship a new mod
+# with its save-safe ON/OFF switch (.disabled), 1-click installer, System status, and running-game guard.
+function Get-FeaturedMods([string]$modsDir) {
+    $hasVh = [bool]($modsDir -and (Test-Path -LiteralPath (Join-Path $modsDir 'ViceHook.dll') -PathType Leaf))
+    $defs = @(
+        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead v0.2.0-rc.20 — Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null }
+        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky v0.3.1 — Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n" }
+    )
+    $out = @()
+    foreach ($d in $defs) {
+        $active = if ($modsDir) { Join-Path $modsDir $d.FileName } else { $null }
+        $off = if ($modsDir) { Join-Path $modsDir "$($d.FileName).disabled" } else { $null }
+        $on = [bool]($active -and (Test-Path -LiteralPath $active -PathType Leaf))
+        $dis = [bool]($off -and (Test-Path -LiteralPath $off -PathType Leaf))
+        $out += [pscustomobject]@{
+            Id = $d.Id; FileName = $d.FileName; Name = $d.Name; Script = $d.Script; MB = $d.MB
+            DefaultIni = $d.DefaultIni; DefaultIniContent = $d.DefaultIniContent
+            Installed = ($on -or $dis); Enabled = $on; Dir = $(if ($modsDir) { $modsDir } else { $null }); ActivePath = $active; DisabledPath = $off
+        }
+    }
+    $out
 }
+
+function Find-Homestead([string]$modsDir) { Get-FeaturedMods $modsDir | Where-Object Id -eq 'homestead' }
+function Find-SameSky([string]$modsDir) { Get-FeaturedMods $modsDir | Where-Object Id -eq 'samesky' }
 
 function Get-InstalledMods([string]$modsDir) {
     if (-not $modsDir -or -not (Test-Path -LiteralPath $modsDir -PathType Container)) { return @() }
@@ -703,7 +718,7 @@ function Get-Pc([string]$game, [string]$darner) {
     $gameDir = if ($game) { Split-Path $game -Parent } else { $null }
     $dlss5 = Find-Dlss5 $darnerDir $gameDir
     $sdl3 = Find-Sdl3 $darnerDir $gameDir
-    $homestead = Find-Homestead (Join-Path $vhome 'mods')
+    $featuredMods = @(Get-FeaturedMods (Join-Path $vhome 'mods'))
 
     $hwRt = Get-HwRt $darner $gpu $rtx
     $ramMB = if ($rig) { Get-IntOr $rig.Keys['ram_mb'] 0 } else { [int]($os.TotalVisibleMemorySize / 1KB) }
@@ -741,8 +756,7 @@ function Get-Pc([string]$game, [string]$darner) {
         Sdl3 = $sdl3.Present
         Sdl3Dir = $sdl3.Dir
         Sdl3Pass = [bool]($sdl3.Dir -and $darnerDir -and $sdl3.Dir -ne $darnerDir)
-        HomesteadInstalled = [bool]$homestead.Installed
-        HomesteadEnabled = [bool]$homestead.Enabled
+        FeaturedMods = $featuredMods
         DlssPartial = $nvFiles.Partial
         StreamlineDir = $nvFiles.Dir
         StreamlinePass = $nvFiles.Pass
@@ -1302,7 +1316,7 @@ function Get-Packs($pc, $profile) {
         # Quality-of-life: auto-skip start screen until world loads (never while F1 is open) + gentle 20 FPS idle power saver
         # after 60 s on pause/map/F1 (keeps Map at full 60 FPS while active; instant wake on any input).
         $packs.Add([pscustomobject]@{ Id = 'qol_start'; Title = T 'pack.qol_start.title'; Sub = T 'pack.qol_start.sub'
-            Why = T 'pack.qol_start.why'; Recommended = $true
+            Why = T 'pack.qol_start.why'; Recommended = $false
             Set = [ordered]@{ DARNER_SKIP_START = '1'; DARNER_PAUSE_IDLE_SECS = '60'; DARNER_PAUSE_IDLE_FPS = '20' } })
 
         # Native PlayStation DualSense / DualShock 4 support via SDL3 (adaptive triggers, haptics, lightbar, touchpad).
@@ -1583,7 +1597,9 @@ function Get-Components($pc) {
     $dDir = if ($script:DarnerExe) { Split-Path $script:DarnerExe -Parent } else { $null }
     $kind = Get-CardKind $pc
     $fsrPicked = (Get-Profile $pc).fgType -in 'fsr', 'fsr4'
-    @(
+    $modsDir = Join-Path $vhome 'mods'
+    $fms = if ($pc.PSObject.Properties['FeaturedMods'] -and $pc.FeaturedMods) { @($pc.FeaturedMods) } else { @(Get-FeaturedMods $modsDir) }
+    $comps = @(
         [pscustomobject]@{ Id = 'dlss'; Name = 'DLSS + Ray Reconstruction + Frame Generation (NVIDIA)'; Present = [bool]($pc.DlssFiles -and $pc.DlssFg); Partial = [bool]$pc.DlssPartial
             Useful = ($pc.Rtx -ge 20); Required = $false; Show = ($pc.Rtx -ge 20 -or $pc.DlssFiles); Script = 'get-nvidia-sdks.ps1'; Verb = 'get-dlss'; MB = 120
             To = (Join-Path $vhome 'nvidia-sdk'); Declined = (Join-Path $vhome 'nvidia-sdk\declined'); About = 'comp.dlss.about' }
@@ -1596,10 +1612,13 @@ function Get-Components($pc) {
         [pscustomobject]@{ Id = 'sdl3'; Name = 'SDL3 — DualSense / DualShock 4 (libsdl.org)'; Present = [bool]$pc.Sdl3; Partial = $false
             Useful = $false; Required = $false; Show = $true; Script = 'get-sdl3.ps1'; Verb = ''; MB = 3
             To = $(if ($dDir) { $dDir } else { Join-Path $vhome 'sdl3' }); Declined = $null; About = 'comp.sdl3.about' }
-        [pscustomobject]@{ Id = 'homestead'; Name = 'Homestead v0.2.0-rc.20 — Solo Real Estate (seven/homestead)'; Present = [bool]$pc.HomesteadInstalled; Partial = $false
-            Useful = $false; Required = $false; Show = $true; Script = 'get-homestead.ps1'; Verb = ''; MB = 75
-            To = (Join-Path $vhome 'mods'); Declined = $null; About = 'comp.homestead.about' }
     )
+    foreach ($fm in $fms) {
+        $comps += [pscustomobject]@{ Id = $fm.Id; Name = $fm.Name; Present = [bool]$fm.Installed; Partial = $false
+            Useful = $false; Required = $false; Show = $true; Script = $fm.Script; Verb = ''; MB = $fm.MB
+            To = $modsDir; Declined = $null; About = "comp.$($fm.Id).about" }
+    }
+    $comps
 }
 
 # Each maker's own driver page, opened in the browser (the launcher fetches no driver, and nothing but the makers'
@@ -5234,50 +5253,60 @@ function Update-Settings {
 
         $ui.ModList.Children.Clear()
         $modsDir = Join-Path $vhome 'mods'
-        $hm = Find-Homestead $modsDir
-        $hmCard = New-Object Windows.Controls.Border
-        $hmCard.CornerRadius = '12'; $hmCard.Padding = '12,9'; $hmCard.Margin = '0,0,0,8'; $hmCard.BorderThickness = '1'
-        $hmCard.Background = Get-Brush $(if ($hm.Enabled) { '#441C253B' } else { '#2A121726' })
-        $hmCard.BorderBrush = Get-Brush $(if ($hm.Enabled) { '#44FF6B95' } else { '#24FFFFFF' })
-        $hmGrid = New-Object Windows.Controls.Grid
-        $hmGrid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
-        $hmCol = New-Object Windows.Controls.ColumnDefinition; $hmCol.Width = 'Auto'; $hmGrid.ColumnDefinitions.Add($hmCol)
-        $hmCb = New-Object Windows.Controls.CheckBox
-        $hmCb.Style = $win.FindResource('Check'); $hmCb.IsChecked = [bool]$hm.Enabled; $hmCb.Margin = '0'
-        $hmSp = New-Object Windows.Controls.StackPanel
-        [void]$hmSp.Children.Add((New-Text (T 'mod.homestead.title') 12.5 '#FFFFFF' -Bold))
-        $hmSub = if ($hm.Enabled) { T 'mod.homestead.sub_on' } elseif ($hm.Installed) { T 'mod.homestead.sub_off' } else { T 'mod.homestead.sub_missing' }
-        $hmSubTb = New-Text $hmSub 10.8 $(if ($hm.Enabled) { '#86EFAC' } else { '#BAC6DC' }) -Wrap
-        $hmSubTb.Margin = '0,2,0,0'
-        [void]$hmSp.Children.Add($hmSubTb)
-        $hmCb.Content = $hmSp
-        $hmCb.Add_Click({ param($s, $e) Invoke-Safe {
-            $want = [bool]$s.IsChecked
-            if ($script:Running) {
-                $s.IsChecked = -not $want
-                [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
-                return
-            }
-            $mDir = Join-Path $vhome 'mods'
-            $cur = Find-Homestead $mDir
-            if (-not $cur.Installed) {
-                $s.IsChecked = $false
-                [void](Start-Install @('homestead') -Confirm)
-                return
-            }
-            [void](Set-ModEnabled $mDir 'homestead.dll' $want)
-            $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
-            Update-All
-        } })
-        [void]$hmGrid.Children.Add($hmCb)
-        $hmBtn = New-InstallButton 'homestead'
-        $hmBtn.Margin = '8,0,0,0'; $hmBtn.VerticalAlignment = 'Center'
-        [Windows.Controls.Grid]::SetColumn($hmBtn, 1)
-        [void]$hmGrid.Children.Add($hmBtn)
-        $hmCard.Child = $hmGrid
-        [void]$ui.ModList.Children.Add($hmCard)
+        $featured = @(Get-FeaturedMods $modsDir)
+        $featuredFiles = @($featured | ForEach-Object { $_.FileName.ToLowerInvariant() })
+        foreach ($fm in $featured) {
+            $fCard = New-Object Windows.Controls.Border
+            $fCard.CornerRadius = '12'; $fCard.Padding = '12,9'; $fCard.Margin = '0,0,0,8'; $fCard.BorderThickness = '1'
+            $fCard.Background = Get-Brush $(if ($fm.Enabled) { '#441C253B' } else { '#2A121726' })
+            $fCard.BorderBrush = Get-Brush $(if ($fm.Enabled) { '#44FF6B95' } else { '#24FFFFFF' })
+            $fGrid = New-Object Windows.Controls.Grid
+            $fGrid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+            $fCol = New-Object Windows.Controls.ColumnDefinition; $fCol.Width = 'Auto'; $fGrid.ColumnDefinitions.Add($fCol)
+            $fCb = New-Object Windows.Controls.CheckBox
+            $fCb.Style = $win.FindResource('Check'); $fCb.Tag = $fm; $fCb.IsChecked = [bool]$fm.Enabled; $fCb.Margin = '0'
+            $fSp = New-Object Windows.Controls.StackPanel
+            [void]$fSp.Children.Add((New-Text (T "mod.$($fm.Id).title") 12.5 '#FFFFFF' -Bold))
+            $fSub = if ($fm.Enabled) { T "mod.$($fm.Id).sub_on" } elseif ($fm.Installed) { T "mod.$($fm.Id).sub_off" } else { T "mod.$($fm.Id).sub_missing" }
+            $fSubTb = New-Text $fSub 10.8 $(if ($fm.Enabled) { '#86EFAC' } else { '#BAC6DC' }) -Wrap
+            $fSubTb.Margin = '0,2,0,0'
+            [void]$fSp.Children.Add($fSubTb)
+            $fCb.Content = $fSp
+            $fCb.Add_Click({ param($s, $e) Invoke-Safe {
+                $mod = $s.Tag
+                $want = [bool]$s.IsChecked
+                if ($script:Running) {
+                    $s.IsChecked = -not $want
+                    [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
+                    return
+                }
+                $mDir = Join-Path $vhome 'mods'
+                $cur = Get-FeaturedMods $mDir | Where-Object Id -eq $mod.Id
+                if (-not $cur -or -not $cur.Installed) {
+                    $s.IsChecked = $false
+                    [void](Start-Install @($mod.Id) -Confirm)
+                    return
+                }
+                [void](Set-ModEnabled $mDir $mod.FileName $want)
+                if ($want -and $mod.DefaultIni -and $mod.DefaultIniContent) {
+                    $iniPath = Join-Path $mDir $mod.DefaultIni
+                    if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) {
+                        [System.IO.File]::WriteAllText($iniPath, $mod.DefaultIniContent, [Text.UTF8Encoding]::new($false))
+                    }
+                }
+                $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+                Update-All
+            } })
+            [void]$fGrid.Children.Add($fCb)
+            $fBtn = New-InstallButton $fm.Id
+            $fBtn.Margin = '8,0,0,0'; $fBtn.VerticalAlignment = 'Center'
+            [Windows.Controls.Grid]::SetColumn($fBtn, 1)
+            [void]$fGrid.Children.Add($fBtn)
+            $fCard.Child = $fGrid
+            [void]$ui.ModList.Children.Add($fCard)
+        }
 
-        foreach ($m in @(Get-InstalledMods $modsDir | Where-Object { $_.Id -ne 'homestead' })) {
+        foreach ($m in @(Get-InstalledMods $modsDir | Where-Object { $_.FileName.ToLowerInvariant() -notin $featuredFiles })) {
             $mCard = New-Object Windows.Controls.Border
             $mCard.CornerRadius = '12'; $mCard.Padding = '12,8'; $mCard.Margin = '0,0,0,8'; $mCard.BorderThickness = '1'
             $mCard.Background = Get-Brush $(if ($m.Enabled) { '#441C253B' } else { '#2A121726' })
@@ -5424,7 +5453,9 @@ function Update-System {
         $ui.HomePath.Text += "`n" + $(if ($pc.Dlss5) { T 'sys.dlss5_present' (Split-Path $pc.Dlss5Dir -Leaf) } else { T 'sys.dlss5_missing' })
     }
     $ui.HomePath.Text += "`n" + $(if ($pc.Sdl3) { T 'sys.sdl3_present' } else { T 'sys.sdl3_missing' })
-    $ui.HomePath.Text += "`n" + $(if ($pc.HomesteadEnabled) { T 'sys.homestead_on' } elseif ($pc.HomesteadInstalled) { T 'sys.homestead_off' } else { T 'sys.homestead_missing' })
+    foreach ($fm in @($pc.FeaturedMods)) {
+        $ui.HomePath.Text += "`n" + $(if ($fm.Enabled) { T "sys.$($fm.Id)_on" } elseif ($fm.Installed) { T "sys.$($fm.Id)_off" } else { T "sys.$($fm.Id)_missing" })
+    }
     $ui.ComponentList.Children.Clear()
     [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#38BDF8' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))
     foreach ($c in @(Get-Components $pc | Where-Object Show)) {

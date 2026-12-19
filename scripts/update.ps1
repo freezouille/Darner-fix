@@ -268,7 +268,7 @@ function Invoke-Update {
         $latest = Get-Latest $tmp $UiBranch
         $prof = Get-BuildProfile $To
         $short = $latest.sha.Substring(0, 7)
-        $missingStandalone = $standalone -and (@('scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0
+        $missingStandalone = $standalone -and (@('scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-dws.ps1', 'scripts\get-jfcontrols.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0
         $newFiles = -not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch -or $missingStandalone
         $owed = [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
         $exePath = Join-Path $To 'darner.exe'

@@ -73,8 +73,8 @@ Describe 'files offered for each graphics card' {
 
     It 'lists only pinned runtimes and opt-in mods (never auto-asked)' {
         $comps = @(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10))
-        (($comps | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1,get-homestead.ps1,get-samesky.ps1'
-        foreach ($opt in 'homestead', 'samesky') {
+        (($comps | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1,get-homestead.ps1,get-samesky.ps1,get-dws.ps1,get-jfcontrols.ps1'
+        foreach ($opt in 'homestead', 'samesky', 'dws', 'jfcontrols') {
             $c = $comps | Where-Object Id -eq $opt
             $c.Useful | Should Be $false
             $c.Required | Should Be $false
@@ -857,7 +857,7 @@ Describe 'F1 restarts through the launcher' {
 
         # Find-SameSky and Get-FeaturedMods catalog stay save-safe and toggle cleanly
         $fms = @(Get-FeaturedMods $mDir)
-        (($fms | ForEach-Object Id) -join ',') | Should Be 'homestead,samesky'
+        (($fms | ForEach-Object Id) -join ',') | Should Be 'homestead,samesky,dws,jfcontrols'
         foreach ($fm in $fms) {
             $fm.FileName | Should Match '(?i)\.(dll|asi)$'
             $fm.FileName | Should Not Be 'ViceHook.dll'

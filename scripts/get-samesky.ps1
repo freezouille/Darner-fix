@@ -31,10 +31,19 @@ function Ensure-ViceHook([string]$modsDir) {
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "ViceHook install failed ($LASTEXITCODE)" }
 }
 
+function Disable-Dws([string]$modsDir) {
+    $dws = Join-Path $modsDir 'DynamicWeatherSeasons.asi'
+    if (Test-Path -LiteralPath $dws -PathType Leaf) {
+        Move-Item -LiteralPath $dws -Destination "$dws.disabled" -Force
+        Write-Host '  DynamicWeatherSeasons.asi disabled automatically (weather conflict prevented)'
+    }
+}
+
 if ((Test-Path -LiteralPath $target) -and (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -eq $asiHash) {
     Remove-Item -LiteralPath $disabled -Force -ErrorAction SilentlyContinue
     Ensure-SameSkyIni $iniPath
     Ensure-ViceHook $dir
+    Disable-Dws $dir
     Write-Host "SameSky v$Version (real-world weather) is already installed in $dir"
     exit 0
 }
@@ -55,6 +64,7 @@ try {
     Remove-Item -LiteralPath $disabled -Force -ErrorAction SilentlyContinue
     Ensure-SameSkyIni $iniPath
     Ensure-ViceHook $dir
+    Disable-Dws $dir
 } finally {
     Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
 }

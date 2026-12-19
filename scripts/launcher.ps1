@@ -552,8 +552,10 @@ function Find-Sdl3([string]$darnerDir, [string]$gameDir) {
 function Get-FeaturedMods([string]$modsDir) {
     $hasVh = [bool]($modsDir -and (Test-Path -LiteralPath (Join-Path $modsDir 'ViceHook.dll') -PathType Leaf))
     $defs = @(
-        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead v0.2.0-rc.20 — Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null }
-        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky v0.3.1 — Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n" }
+        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead v0.2.0-rc.20 — Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
+        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky v0.3.1 — Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n"; ConflictsWith = @('DynamicWeatherSeasons.asi') }
+        @{ Id = 'dws'; FileName = 'DynamicWeatherSeasons.asi'; Name = 'Dynamic Weather & Seasons v0.7.0 — Snow & Seasons (kGierek)'; Script = 'get-dws.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @('SameSky.asi') }
+        @{ Id = 'jfcontrols'; FileName = 'native_input.dll'; Name = 'JF PC Native Controls v1.3.0 — Keyboard & Mouse (jfmmm)'; Script = 'get-jfcontrols.ps1'; MB = 2; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
     )
     $out = @()
     foreach ($d in $defs) {
@@ -563,7 +565,7 @@ function Get-FeaturedMods([string]$modsDir) {
         $dis = [bool]($off -and (Test-Path -LiteralPath $off -PathType Leaf))
         $out += [pscustomobject]@{
             Id = $d.Id; FileName = $d.FileName; Name = $d.Name; Script = $d.Script; MB = $d.MB
-            DefaultIni = $d.DefaultIni; DefaultIniContent = $d.DefaultIniContent
+            DefaultIni = $d.DefaultIni; DefaultIniContent = $d.DefaultIniContent; ConflictsWith = $d.ConflictsWith
             Installed = ($on -or $dis); Enabled = $on; Dir = $(if ($modsDir) { $modsDir } else { $null }); ActivePath = $active; DisabledPath = $off
         }
     }
@@ -5288,6 +5290,9 @@ function Update-Settings {
                     return
                 }
                 [void](Set-ModEnabled $mDir $mod.FileName $want)
+                if ($want -and $mod.ConflictsWith) {
+                    foreach ($cf in @($mod.ConflictsWith)) { [void](Set-ModEnabled $mDir $cf $false) }
+                }
                 if ($want -and $mod.DefaultIni -and $mod.DefaultIniContent) {
                     $iniPath = Join-Path $mDir $mod.DefaultIni
                     if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) {

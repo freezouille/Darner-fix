@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Test-GameFolder', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Find-Homestead', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -71,8 +71,12 @@ Describe 'files offered for each graphics card' {
         }
     }
 
-    It "installs only official runtimes (NVIDIA, AMD, Microsoft, libsdl.org), never someone else's mod" {
-        (@(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10) | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1'
+    It 'lists only pinned runtimes and opt-in Homestead (never auto-asked)' {
+        $comps = @(Get-Components (New-Pc 'NVIDIA GeForce RTX 3080 Ti' 'NVIDIA' -Windows10))
+        (($comps | ForEach-Object Script) -join ',') | Should Be 'get-nvidia-sdks.ps1,get-amd-fsr.ps1,get-d3d12.ps1,get-sdl3.ps1,get-homestead.ps1'
+        $hm = $comps | Where-Object Id -eq 'homestead'
+        $hm.Useful | Should Be $false
+        $hm.Required | Should Be $false
     }
 
     It 'needs the D3D12 runtime on Windows 10, whatever the card' {
@@ -249,14 +253,15 @@ Describe 'what adapts to the PC, the build and the player' {
     }
 
     It "hands darner.exe the saves and this source's NVIDIA files, and takes them back" {
-        $before = $env:DARNER_DATA_DIR, $env:DARNER_STREAMLINE_DIR
+        $before = $env:DARNER_DATA_DIR, $env:DARNER_STREAMLINE_DIR, $env:LARP_DATA_DIR
         try {
-            $script:EnvDataDir = $null; $script:EnvStreamline = $null; $script:EnvFidelityFx = $null
+            $script:EnvDataDir = $null; $script:EnvStreamline = $null; $script:EnvFidelityFx = $null; $script:EnvLarpDataDir = $null
             Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\v\data'; Why = 'victory' }) ([pscustomobject]@{ StreamlinePass = $true; StreamlineDir = 'C:\src\nvidia-sdk' })
-            ($env:DARNER_DATA_DIR, $env:DARNER_STREAMLINE_DIR) -join '|' | Should Be 'C:\v\data|C:\src\nvidia-sdk'
+            ($env:DARNER_DATA_DIR, $env:DARNER_STREAMLINE_DIR, $env:LARP_DATA_DIR) -join '|' | Should Be 'C:\v\data|C:\src\nvidia-sdk|C:\v\data'
             Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\d'; Why = 'default' }) ([pscustomobject]@{ StreamlinePass = $false; StreamlineDir = 'C:\x' })
             [string]$env:DARNER_DATA_DIR | Should Be ''
             [string]$env:DARNER_STREAMLINE_DIR | Should Be ''
+            [string]$env:LARP_DATA_DIR | Should Be 'C:\d'
             # A folder named in Windows without the files in it: this source's folder, where they were found, wins.
             $script:EnvStreamline = 'C:\empty'
             Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\d'; Why = 'default' }) ([pscustomobject]@{ StreamlinePass = $true; StreamlineDir = 'C:\src\nvidia-sdk' })
@@ -264,7 +269,7 @@ Describe 'what adapts to the PC, the build and the player' {
             Set-StartEnvironment ([pscustomobject]@{ Path = 'C:\d'; Why = 'default' }) ([pscustomobject]@{ StreamlinePass = $false; StreamlineDir = 'C:\empty' })
             [string]$env:DARNER_STREAMLINE_DIR | Should Be 'C:\empty'
             $script:EnvStreamline = $null
-        } finally { $env:DARNER_DATA_DIR = $before[0]; $env:DARNER_STREAMLINE_DIR = $before[1] }
+        } finally { $env:DARNER_DATA_DIR = $before[0]; $env:DARNER_STREAMLINE_DIR = $before[1]; $env:LARP_DATA_DIR = $before[2] }
     }
 
     It 'saves named configurations and goes back to one' {
@@ -805,6 +810,45 @@ Describe 'F1 restarts through the launcher' {
         $good.Missing.Count | Should Be 0
 
         $repo = $oldRepo; $vhome = $oldVhome; $script:EnvSdlPath = $oldEnvSdl
+    }
+
+    It 'Find-Homestead, Get-InstalledMods and Set-ModEnabled toggle mods safely without touching ViceHook or saves' {
+        $mDir = Join-Path $dir 'mods-test'
+        New-Item -ItemType Directory -Force $mDir | Out-Null
+
+        $h0 = Find-Homestead $mDir
+        $h0.Installed | Should Be $false
+        $h0.Enabled | Should Be $false
+
+        [IO.File]::WriteAllText((Join-Path $mDir 'ViceHook.dll'), 'VH')
+        [IO.File]::WriteAllText((Join-Path $mDir 'homestead.dll'), 'HM')
+        [IO.File]::WriteAllText((Join-Path $mDir 'Kerosene.asi'), 'KR')
+        [IO.File]::WriteAllText((Join-Path $mDir 'viceradio.asi.disabled'), 'VR')
+        [IO.File]::WriteAllText((Join-Path $mDir 'homestead-owned.tsv'), 'save')
+
+        $h1 = Find-Homestead $mDir
+        $h1.Installed | Should Be $true
+        $h1.Enabled | Should Be $true
+
+        $mods = @(Get-InstalledMods $mDir)
+        (($mods | ForEach-Object BaseName) -join ',') | Should Be 'homestead,Kerosene,viceradio'
+        ($mods | Where-Object Id -eq 'viceradio').Enabled | Should Be $false
+        ($mods | Where-Object Id -eq 'kerosene').Enabled | Should Be $true
+
+        # Disable Homestead -> renamed to .disabled, saves untouched
+        (Set-ModEnabled $mDir 'homestead.dll' $false) | Should Be $true
+        $h2 = Find-Homestead $mDir
+        $h2.Installed | Should Be $true
+        $h2.Enabled | Should Be $false
+        (Test-Path -LiteralPath (Join-Path $mDir 'homestead-owned.tsv')) | Should Be $true
+
+        # Re-enable Homestead -> back to homestead.dll
+        (Set-ModEnabled $mDir 'homestead.dll' $true) | Should Be $true
+        (Find-Homestead $mDir).Enabled | Should Be $true
+
+        # ViceHook and traversal names are refused
+        (Set-ModEnabled $mDir 'ViceHook.dll' $false) | Should Be $false
+        (Set-ModEnabled $mDir '..\evil.dll' $false) | Should Be $false
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

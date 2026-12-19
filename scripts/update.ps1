@@ -39,7 +39,7 @@ function Resolve-Branch([string]$asked, $old) {
 # What darner.exe is built from: a change there needs a rebuild (locales\launcher\ is the launcher's only).
 $BuildInputs = '^(apps|crates|\.cargo)\\|^locales\\[^\\]+\.json$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'
 # Files synced into a standalone Discord launcher folder (no Cargo.toml): never dumps Rust sources, never touches theme\.
-$StandaloneAllow = '^(Launcher-GTA-VI\.cmd|Darner-Launcher\.cmd|Creer-Raccourci-Bureau\.cmd|\.darner-root|apps\\darner\\darner\.ico|locales\\launcher\\[^\\]+\.json|scripts\\(launcher|update|get-nvidia-sdks|get-amd-fsr|get-d3d12|get-sdl3)\.ps1)$'
+$StandaloneAllow = '^(Launcher-GTA-VI\.cmd|Darner-Launcher\.cmd|Creer-Raccourci-Bureau\.cmd|\.darner-root|apps\\darner\\darner\.ico|locales\\launcher\\[^\\]+\.json|scripts\\(launcher|update|get-nvidia-sdks|get-amd-fsr|get-d3d12|get-sdl3|get-homestead)\.ps1)$'
 
 function Get-Sha256([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 

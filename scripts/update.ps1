@@ -39,7 +39,7 @@ function Resolve-Branch([string]$asked, $old) {
 # What darner.exe is built from: a change there needs a rebuild (locales\launcher\ is the launcher's only).
 $BuildInputs = '^(apps|crates|\.cargo)\\|^locales\\[^\\]+\.json$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'
 # Files synced into a standalone Discord launcher folder (no Cargo.toml): never dumps Rust sources, never touches theme\.
-$StandaloneAllow = '^(Launcher-GTA-VI\.cmd|Darner-Launcher\.cmd|Creer-Raccourci-Bureau\.cmd|\.darner-root|apps\\darner\\darner\.ico|locales\\launcher\\[^\\]+\.json|scripts\\(launcher|update|get-nvidia-sdks|get-amd-fsr|get-d3d12|get-sdl3|get-vicehook|get-homestead|get-samesky)\.ps1)$'
+$StandaloneAllow = '^(Launcher-GTA-VI\.cmd|Darner-Launcher\.cmd|Creer-Raccourci-Bureau\.cmd|\.darner-root|apps\\darner\\darner\.ico|locales\\launcher\\[^\\]+\.json|scripts\\(launcher|update|get-[a-z0-9-]+)\.ps1)$'
 
 function Get-Sha256([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 
@@ -268,7 +268,8 @@ function Invoke-Update {
         $latest = Get-Latest $tmp $UiBranch
         $prof = Get-BuildProfile $To
         $short = $latest.sha.Substring(0, 7)
-        $newFiles = -not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch
+        $missingStandalone = $standalone -and (@('scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0
+        $newFiles = -not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch -or $missingStandalone
         $owed = [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
         $exePath = Join-Path $To 'darner.exe'
         $have = if (Test-Path -LiteralPath $exePath -PathType Leaf) { Get-Sha256 $exePath } else { '' }

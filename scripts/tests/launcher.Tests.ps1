@@ -12,7 +12,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$token
 $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile', 'Get-Profile', 'Get-CardKind', 'Get-Components', 'Get-MissingComponents',
     'Read-KeyFile', 'Get-SavedRt', 'Get-KnownSwitches', 'Test-WholeName', 'Get-DarnerCliMode', 'Test-HasSaves', 'Get-DataDir', 'Set-EnvValue', 'Set-StartEnvironment',
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
-    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
+    'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -659,6 +659,87 @@ Describe 'F1 restarts through the launcher' {
         ($null -ne $fn) | Should Be $true
         ($fn.Extent.Text -match 'GetNewClosure') | Should Be $false
         ($fn.Extent.Text -match '\$script:Launching\s*=\s*\$false') | Should Be $true
+    }
+
+    It 'summarizes DARNER_LONG_FRAMES lines in Get-RunAnalysis and Format-Analysis and keeps fg_present_queue opt-in' {
+        $logLf = Join-Path $dir 'darner-play-20261218-220000-7777.log'
+        [IO.File]::WriteAllLines($logLf, @(
+            'log            C:\logs\darner-play-20261218-220000-7777.log',
+            'launch         --console series-x --execute; DARNER_UPSCALER=dlss DARNER_FRAME_GENERATION=2x DARNER_LONG_FRAMES=1',
+            '2026-12-18T22:00:00.050Z  INFO darner_gpu::host::long_frame: long frame ms=61.50 preparing_ms=12.00 gpu_wait_ms=0.0 copy_ms=0.03 copy_mb=0.2 copy_back_ms=0.0',
+            '2026-12-18T22:00:01.050Z  INFO darner_gpu::host::long_frame: long frame ms=125.00 preparing_ms=25.50 gpu_wait_ms=42.10 copy_ms=21.00 copy_mb=1.0 copy_back_ms=0.0',
+            '2026-12-18T22:00:02.050Z  INFO darner_gpu::host::long_frame: long frame ms=1234.50 preparing_ms=5.00 gpu_wait_ms=30.00 copy_ms=0.00 copy_mb=0.0 copy_back_ms=0.0',
+            '2026-12-18T22:00:03.000Z  INFO darner: title: ending (suspended)'
+        ))
+        $a = Get-RunAnalysis $logLf
+        ($a.LongFrames.Count, $a.LongFrames.Over100, $a.LongFrames.Over1000, $a.LongFrames.Prep, $a.LongFrames.GpuWait, $a.LongFrames.Copy) -join ',' | Should Be '3,2,1,1,2,1'
+        $a.LongFrames.MaxMs | Should Be 1234.5
+        $script:Culture = $inv; $script:Msg = @{}
+        $text = Format-Analysis $a
+        ($text -match 'stats\.long_frames') | Should Be $true
+
+        $fakeExe = Join-Path $dir 'fake-darner-19.exe'
+        [IO.File]::WriteAllText($fakeExe, 'DARNER_UPSCALER DARNER_FRAME_GENERATION DARNER_FG_BACKEND DARNER_FG_PRESENT_QUEUE DARNER_LONG_FRAMES')
+        $script:DarnerExe = $fakeExe
+        $script:State = @{ packs = @{}; auto = $true }
+        $fakePc = [pscustomobject]@{
+            Vendor = 'nvidia'; Rtx = 40; HwRt = $true; DlssFiles = $true; DlssFg = $true; DlssRr = $true; FsrFiles = $true; Fsr4 = $false
+            Gpu = [pscustomobject]@{ Vendor = 'nvidia'; Name = 'RTX 4080'; BudgetMB = 15280 }; RamFreeGB = 20; CommitFreeGB = 50; Threads = 24
+        }
+        $fakeProf = [pscustomobject]@{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 30; rt = 'hardware' }
+        $packs = Get-Packs $fakePc $fakeProf
+        $fgq = @($packs | Where-Object Id -eq 'fg_present_queue')
+        $fgq.Count | Should Be 1
+        $fgq[0].Usable | Should Be $true
+        $fgq[0].Recommended | Should Be $false
+        $fgq[0].On | Should Be $false
+        @($packs | Where-Object Id -eq 'pause_bars_off').Count | Should Be 0
+        $script:DarnerExe = 'C:\nowhere\darner.exe'
+    }
+
+    It 'detects Breakpad and DXGI 0x887A002B crashes, hides empty RAM stats, warns on RR, and gates pause_bars_off to ultrawide' {
+        $logBp = Join-Path $dir 'darner-play-20261218-185540-23068.log'
+        [IO.File]::WriteAllLines($logBp, @(
+            'launch         --console series-x --execute; DARNER_FRAME_GENERATION=2x',
+            '2026-12-18T19:00:00.000Z  WARN darner_gpu::dlss::rr: Ray Reconstruction: camera mismatch',
+            '2026-12-18T19:00:01.000Z  INFO darner_gpu::host: in use 12000 MB of a budget of 15000 MB',
+            '2026-12-18T19:27:22.868Z  INFO title: BacktraceBreakpad:Added file ''crashcontext.log'''
+        ))
+        $aBp = Get-RunAnalysis $logBp
+        $aBp.Ended | Should Be 'crashed'
+        $aBp.RrWarns | Should Be 1
+        $txtBp = Format-Analysis $aBp
+        ($txtBp -match 'stats\.memory_vram') | Should Be $true
+        ($txtBp -match 'stats\.rr_warns') | Should Be $true
+
+        $logDx = Join-Path $dir 'darner-play-20261218-230000-9999.log'
+        [IO.File]::WriteAllLines($logDx, @(
+            'launch         --console series-x --execute; DARNER_FRAME_GENERATION=2x',
+            '2026-12-18T23:00:05.000Z ERROR darner_gpu::host: present failed 0x887A002B'
+        ))
+        $aDx = Get-RunAnalysis $logDx
+        $aDx.Ended | Should Be 'crashed'
+        $aDx.FgAccessDenied | Should Be $true
+        $script:State = @{ adjust = @{}; lastRun = $null }
+        function Save-State { }
+        $notes = @(Update-FromRun $aDx $false '')
+        ($notes -contains 'adjust.fg_access_denied') | Should Be $true
+
+        $fakeUw = Join-Path $dir 'fake-darner-uw.exe'
+        [IO.File]::WriteAllText($fakeUw, 'DARNER_UPSCALER DARNER_FRAME_GENERATION DARNER_PAUSE_BARS')
+        $script:DarnerExe = $fakeUw
+        $script:State = @{ packs = @{}; auto = $true }
+        $uwPc = [pscustomobject]@{
+            Vendor = 'nvidia'; Rtx = 40; HwRt = $true; DlssFiles = $true; DlssFg = $true; DlssRr = $true; FsrFiles = $true; Fsr4 = $false
+            Width = 3440; Height = 1440
+            Gpu = [pscustomobject]@{ Vendor = 'nvidia'; Name = 'RTX 4080'; BudgetMB = 15280 }; RamFreeGB = 20; CommitFreeGB = 50; Threads = 24
+        }
+        $prof = [pscustomobject]@{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 30; rt = 'hardware' }
+        $pb = @(Get-Packs $uwPc $prof | Where-Object Id -eq 'pause_bars_off')
+        $pb.Count | Should Be 1
+        $pb[0].Usable | Should Be $true
+        $pb[0].Recommended | Should Be $false
+        $script:DarnerExe = 'C:\nowhere\darner.exe'
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

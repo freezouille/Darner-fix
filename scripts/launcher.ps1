@@ -1168,6 +1168,10 @@ function Get-Packs($pc, $profile) {
             $packs.Add([pscustomobject]@{ Id = 'fg_streamline'; Title = T 'pack.fg_streamline.title'; Sub = T 'pack.fg_streamline.sub'
                 Why = T 'pack.fg_streamline.why'; Recommended = [bool]($pc.DlssFiles -and $pc.DlssFg)
                 Set = [ordered]@{ DARNER_FG_BACKEND = 'streamline' } })
+            # Opt-in in Darner main (eb2c5177) after #1147 Optimus/1660 Ti 0x887A002B reports; greyed on builds without it.
+            $packs.Add([pscustomobject]@{ Id = 'fg_present_queue'; Title = T 'pack.fg_present_queue.title'; Sub = T 'pack.fg_present_queue.sub'
+                Why = T 'pack.fg_present_queue.why'; Recommended = $false
+                Set = [ordered]@{ DARNER_FG_PRESENT_QUEUE = '1' } })
         }
 
         # v2026.12.14.08 leaves ReBAR GPU_UPLOAD off by default (DARNER_GPU_UPLOAD=0); turn it on for 12+ GB cards.
@@ -1197,6 +1201,11 @@ function Get-Packs($pc, $profile) {
         $packs.Add([pscustomobject]@{ Id = 'shots_pictures'; Title = T 'pack.shots_pictures.title'; Sub = T 'pack.shots_pictures.sub'
             Why = T 'pack.shots_pictures.why'; Recommended = $false
             Set = [ordered]@{ DARNER_SCREENSHOT_DIR = 'pictures' } })
+        if ($pc.Height -gt 0 -and ($pc.Width / [double]$pc.Height) -ge 2.0) {
+            $packs.Add([pscustomobject]@{ Id = 'pause_bars_off'; Title = T 'pack.pause_bars_off.title'; Sub = T 'pack.pause_bars_off.sub'
+                Why = T 'pack.pause_bars_off.why'; Recommended = $false
+                Set = [ordered]@{ DARNER_PAUSE_BARS = '0' } })
+        }
 
         # DLSS Ray Reconstruction (Sobol + adaptive sparse reflections, NGX Auto preset F). Opt-in; needs nvngx_dlssd.dll.
         if ($pc.Rtx -ge 20 -and $profile.rt -ne 'off' -and $profile.dlss -ne 'off') {
@@ -1568,6 +1577,8 @@ function Get-RunAnalysis([string]$path) {
     }
     $first = $null; $last = $null; $current = 'menu'; $pendingPresent = $null; $budget = $null; $filled = $null; $physMin = $null; $commitMin = $null
     $made = 0; $beingMade = 0; $pressure = 0; $oom = 0; $errors = 0; $ended = $false
+    $lfCount = 0; $lfOver100 = 0; $lfOver1000 = 0; $lfMax = 0.0; $lfPrep = 0; $lfWait = 0; $lfCopy = 0
+    $breakpad = $false; $dxgiRemoved = $false; $fgAccessDenied = $false; $rrWarns = 0
     $lineNo = 0
     $esc = [string][char]27
     foreach ($line in [IO.File]::ReadLines($path)) {
@@ -1627,8 +1638,23 @@ function Get-RunAnalysis([string]$path) {
             if ($line -match 'vram_budget_mb=(\d+)') { $budget = [int]$Matches[1] }
         } elseif ($line.Contains('pipelines all made')) {
             if ($line -match ' made=(\d+)') { $made = [math]::Max($made, [int]$Matches[1]) }
+        } elseif ($line.Contains('long frame ms=')) {
+            if ($line -match 'long frame ms=([\d.]+) preparing_ms=([\d.]+) gpu_wait_ms=([\d.]+) copy_ms=([\d.]+)') {
+                $ms = ConvertTo-Double $Matches[1]
+                $lfCount++
+                if ($ms -ge 100.0) { $lfOver100++ }
+                if ($ms -ge 1000.0) { $lfOver1000++ }
+                if ($ms -gt $lfMax) { $lfMax = $ms }
+                if ((ConvertTo-Double $Matches[2]) -ge 20.0) { $lfPrep++ }
+                if ((ConvertTo-Double $Matches[3]) -ge 20.0) { $lfWait++ }
+                if ((ConvertTo-Double $Matches[4]) -ge 20.0) { $lfCopy++ }
+            }
         }
         if ($line.Contains('0x8007000E')) { $oom++ }
+        if ($line.Contains('0x887A002B')) { $dxgiRemoved = $true; $fgAccessDenied = $true }
+        elseif ($line.Contains('0x887A0005') -or $line.Contains('0x887A0006') -or $line.Contains('DEVICE_REMOVED')) { $dxgiRemoved = $true }
+        if ($line.Contains('BacktraceBreakpad:') -and ($line.Contains('crashcontext.log') -or $line.Contains('upload_file_minidump'))) { $breakpad = $true }
+        if ($line.Contains(' WARN ') -and $line.Contains('Ray Reconstruction:')) { $rrWarns++ }
         if ($line.Contains(' ERROR ')) { $errors++ }
         if ($line.Contains('title suspended; ending the title') -or $line.Contains('window closed: suspending the title') -or $line.Contains('title: ending (suspended)')) { $ended = $true }
     }
@@ -1655,11 +1681,18 @@ function Get-RunAnalysis([string]$path) {
             for ($i = 0; $i -lt $text.Count; $i++) { if ($text[$i] -match "^unix time \d+, process $procId\s*$" -and $i + 1 -lt $text.Count) { $crash = $text[$i + 1] } }
         }
     }
+    if (-not $crash -and -not $ended) {
+        if ($fgAccessDenied) { $crash = 'DXGI 0x887A002B (device removed during present)' }
+        elseif ($dxgiRemoved) { $crash = 'DXGI device removed / hung' }
+        elseif ($breakpad) { $crash = 'Title crashed (Breakpad minidump)' }
+    }
     $a = [pscustomobject]@{
         Path = $path; Name = $item.Name; When = $item.LastWriteTime; SizeMB = $item.Length / 1MB; Seconds = $seconds; Switches = $switches; FgX = $fgx
         Rows = @($rows); World = @($rows)[2]; BudgetMB = $budget; FilledMB = $filled; PhysMinMB = $physMin; CommitMinMB = $commitMin
-        Made = $made; BeingMade = $beingMade; Pressure = $pressure; Oom = $oom; Errors = $errors
-        Ended = if ($crash -or ($oom -gt 0 -and -not $ended)) { 'crashed' } elseif ($ended) { 'closed' } else { 'unknown' }; Crash = $crash
+        Made = $made; BeingMade = $beingMade; Pressure = $pressure; Oom = $oom; Errors = $errors; RrWarns = $rrWarns
+        FgAccessDenied = $fgAccessDenied
+        LongFrames = [pscustomobject]@{ Count = $lfCount; Over100 = $lfOver100; Over1000 = $lfOver1000; MaxMs = $lfMax; Prep = $lfPrep; GpuWait = $lfWait; Copy = $lfCopy }
+        Ended = if ($crash -or (($oom -gt 0 -or $breakpad -or $dxgiRemoved) -and -not $ended)) { 'crashed' } elseif ($ended) { 'closed' } else { 'unknown' }; Crash = $crash
     }
     $script:RunCache[$ck] = $a
     $a
@@ -1692,9 +1725,18 @@ function Format-Analysis($a) {
     if ($null -ne $a.World.P95) {
         [void]$sb.AppendLine((T 'stats.pacing' (Format-Num $a.World.P95) (Format-Num $a.World.DeltaP95) (Format-Num $a.World.Longest) (Format-Num $a.World.GpuBusy 'N0')))
     }
-    [void]$sb.AppendLine((T 'stats.memory' (Format-Num $a.FilledMB 'N0') (Format-Num $a.BudgetMB 'N0') (Format-Num $a.PhysMinMB 'N0') (Format-Num $a.CommitMinMB 'N0')))
+    if ($a.LongFrames -and $a.LongFrames.Count -gt 0) {
+        $lf = $a.LongFrames
+        [void]$sb.AppendLine((T 'stats.long_frames' $lf.Count $lf.Over100 $lf.Over1000 (Format-Num $lf.MaxMs) $lf.Prep $lf.GpuWait $lf.Copy))
+    }
+    if ($null -ne $a.PhysMinMB -or $null -ne $a.CommitMinMB) {
+        [void]$sb.AppendLine((T 'stats.memory' (Format-Num $a.FilledMB 'N0') (Format-Num $a.BudgetMB 'N0') (Format-Num $a.PhysMinMB 'N0') (Format-Num $a.CommitMinMB 'N0')))
+    } else {
+        [void]$sb.AppendLine((T 'stats.memory_vram' (Format-Num $a.FilledMB 'N0') (Format-Num $a.BudgetMB 'N0')))
+    }
     [void]$sb.AppendLine((T 'stats.pipelines' $a.Made $a.BeingMade))
     [void]$sb.AppendLine((T 'stats.pressure' $a.Pressure $a.Oom $a.Errors))
+    if ($a.RrWarns -gt 0) { [void]$sb.AppendLine((T 'stats.rr_warns' $a.RrWarns)) }
     [void]$sb.AppendLine((T "stats.end_$($a.Ended)"))
     if ($a.Crash) { [void]$sb.AppendLine("  $($a.Crash)") }
     $sb.ToString()
@@ -1724,6 +1766,7 @@ function Update-FromRun($a, [bool]$preloaded, [string]$key) {
     if ($a.World.Samples -and $a.World.Over100PerMin -gt 6 -and -not $preloaded) {
         $adj.preload = $true; $notes.Add((T 'adjust.done_preload' $a.World.Over100PerMin))
     }
+    if ($a.FgAccessDenied -and $a.FgX -ge 2) { $notes.Add((T 'adjust.fg_access_denied')) }
     if ($preloaded -and $a.Made -gt 0 -and $key) { $script:State.preloaded = $key; $adj.Remove('preload') }
     $script:State.lastRun = @{ name = $a.Name; fps = $a.World.Fps; fpsFg = $a.World.FpsFg; seconds = $a.Seconds; ended = $a.Ended; at = (Get-Date).ToString('o') }
     Save-State
@@ -5166,6 +5209,15 @@ function Update-System {
     $ui.SavesWhy.Text = T "sys.saves_$($data.Why)" $data.Path
     $ui.DefaultSaves.Visibility = if ($data.Why -eq 'picked') { 'Visible' } else { 'Collapsed' }
     $ui.HomePath.Text = (T 'sys.home' $vhome) + "`n" + (T 'sys.cache_line' $cacheDir)
+    $modsDir = Join-Path $vhome 'mods'
+    if (Test-Path -LiteralPath $modsDir -PathType Container) {
+        $modList = @(Get-ChildItem -LiteralPath $modsDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in '.asi', '.dll' } | Sort-Object Name | ForEach-Object {
+                $ver = try { [string]$_.VersionInfo.FileVersion } catch { '' }
+                if ($ver) { "$($_.BaseName) $ver" } else { $_.BaseName }
+            })
+        if ($modList.Count) { $ui.HomePath.Text += "`n" + (T 'sys.mods' ($modList -join ', ')) }
+    }
     $ui.ComponentList.Children.Clear()
     [void]$ui.ComponentList.Children.Add((New-Line ([string][char]0xE7F4) '#38BDF8' (T "comp.card.$(Get-CardKind $pc)" $pc.Gpu.Name)))
     foreach ($c in @(Get-Components $pc | Where-Object Show)) {
@@ -5193,6 +5245,7 @@ function Update-System {
     $v = $script:Version
     $ui.VersionText.Text = if ($v) { T 'sys.version' $v.sha.Substring(0, 7) $(try { ([datetime]$v.date).ToString('d', $script:Culture) } catch { $v.date }) $v.message } else { T 'sys.version_unknown' }
     if ($v -and $v.branch -eq 'beta') { $ui.VersionText.Text += ' ' + (T 'sys.channel_beta') }
+    if ($v -and $v.exe -and $v.exe.tag) { $ui.VersionText.Text += " | darner.exe $($v.exe.tag)" }
     $ui.AutoUpdate.IsChecked = [bool]$script:State.autoUpdate
     $ui.BetaChannel.IsChecked = (Get-Channel) -eq 'beta'
     $ui.UpdateNow.IsEnabled = -not (($script:Install -and $script:Install.Id -eq 'update') -or $script:InstallQueue.Contains('update'))

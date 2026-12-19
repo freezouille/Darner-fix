@@ -110,8 +110,21 @@ function Get-BuildProfile([string]$to) {
 
 function Save-Url([string]$url, [string]$file, [switch]$Quiet) {
     $bar = if ($Quiet) { '--silent' } else { '--progress-bar' }
-    & curl.exe --location --fail --show-error --connect-timeout 10 --retry 2 --retry-delay 2 $bar -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $file $url
-    if ($LASTEXITCODE -ne 0) { throw "could not get $url (curl exit $LASTEXITCODE)" }
+    $last = 0
+    for ($try = 1; $try -le 3; $try++) {
+        $curlArgs = @('--location', '--fail', '--show-error', '--connect-timeout', '10', '--retry', '1', '--retry-delay', '2', $bar,
+            '-H', 'User-Agent: darner-update', '-H', 'Accept: application/vnd.github+json')
+        if ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-Item -LiteralPath $file).Length -gt 0) {
+            $curlArgs += @('--continue-at', '-')
+        }
+        $curlArgs += @('--output', $file, $url)
+        & curl.exe @curlArgs
+        $last = $LASTEXITCODE
+        if ($last -eq 0) { return }
+        if ($last -eq 33 -or $try -eq 2) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        if ($try -lt 3) { Start-Sleep -Seconds 1 }
+    }
+    throw "could not get $url (curl exit $last)"
 }
 
 # The newest commit of a branch: sha, date, the message's first line.
@@ -253,7 +266,12 @@ function Invoke-Update {
             $zip = Join-Path $tmp 'source.zip'
             Save-Url "https://codeload.github.com/$Repo/zip/$($latest.sha)" $zip
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $tmp 'x'))
+            try {
+                [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $tmp 'x'))
+            } catch {
+                Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+                throw "the downloaded archive is truncated or corrupt (try again): $($_.Exception.Message)"
+            }
             $top = @(Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Directory)
             if ($top.Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $top[0].FullName '.darner-root'))) { throw 'the download is not a Darner source tree' }
             if (-not (Test-Path -LiteralPath (Join-Path $top[0].FullName 'Launcher-GTA-VI.cmd') -PathType Leaf)) {

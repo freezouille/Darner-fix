@@ -116,6 +116,10 @@ Describe 'darner.exe from GitHub''s build' {
             Test-ExeOwed $rbGta48 '' ('1' * 64) $runExe @{ source = 'gtahub'; tag = 'v2026.12.16.03'; sha256 = ('1' * 64) } | Should Be $true
             # GitHub 20 MB fallback must NEVER downgrade a 48 MB run-mode exe even without oldExe manifest.
             Test-ExeOwed $rbGh20 '' ('1' * 64) $runExe $null | Should Be $false
+            # Curated github-liquid 50 MB build upgrades a tracked gtahub v2026.12.18.02 exe and skips once SHA matches.
+            $rbLiq50 = @{ source = 'github-liquid'; tag = 'v2026.12.19-nolan-opti'; sha = ('2' * 40); sha256 = ('E' * 64); size = 50MB; built = $now }
+            Test-ExeOwed $rbLiq50 '' ('1' * 64) $runExe @{ source = 'gtahub'; tag = 'v2026.12.18.02'; sha256 = ('1' * 64) } | Should Be $true
+            Test-ExeOwed $rbLiq50 '' ('E' * 64) $runExe @{ source = 'github-liquid'; tag = 'v2026.12.19-nolan-opti'; sha256 = ('E' * 64) } | Should Be $false
         } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

@@ -905,5 +905,43 @@ Describe 'F1 restarts through the launcher' {
         }
     }
 
+    It 'exposes pipeline_cap (recommended), frame_warp and weather_dynamic (opt-in) packs with FR/EN locales' {
+        $oldExe = $script:DarnerExe; $oldCache = $script:KnownCache; $oldState = $script:State
+        $fakeExe = Join-Path $dir 'fake-darner-mega.exe'
+        [IO.File]::WriteAllText($fakeExe, 'DARNER_UPSCALER DARNER_FRAME_GENERATION DARNER_PIPELINE_WAIT_MS DARNER_PRELOAD_NO_DEPTH DARNER_FRAME_WARP DARNER_WEATHER')
+        $script:DarnerExe = $fakeExe; $script:KnownCache = $null
+        $script:State = @{ auto = $true; packs = @{}; adjust = @{} }
+        $fakePc = [pscustomobject]@{ Gpu = [pscustomobject]@{ Vendor = 'NVIDIA'; BudgetMB = 15280 }; Tier = 'high'; Rtx = 40; RamGB = 32; Threads = 24; CommitFreeGB = 40; DlssFiles = $true; DlssFg = $true; DlssRr = $true; Sdl3 = $true; Width = 2560; Height = 1440; HwRt = $true; Rig = $null }
+        $fakeProf = @{ fg = 2; fgType = 'dlss'; rt = 'hardware'; dlss = 'quality' }
+        $packs = Get-Packs $fakePc $fakeProf
+        $pcCap = @($packs | Where-Object Id -eq 'pipeline_cap')
+        $pcCap.Count | Should Be 1
+        $pcCap[0].Usable | Should Be $true
+        $pcCap[0].Recommended | Should Be $true
+        $pcCap[0].On | Should Be $true
+        $pcCap[0].Set['DARNER_PIPELINE_WAIT_MS'] | Should Be '8'
+        $pcCap[0].Set['DARNER_PRELOAD_NO_DEPTH'] | Should Be 'auto'
+        $fw = @($packs | Where-Object Id -eq 'frame_warp')
+        $fw.Count | Should Be 1
+        $fw[0].Usable | Should Be $true
+        $fw[0].Recommended | Should Be $false
+        $fw[0].On | Should Be $false
+        $wd = @($packs | Where-Object Id -eq 'weather_dynamic')
+        $wd.Count | Should Be 1
+        $wd[0].Usable | Should Be $true
+        $wd[0].Recommended | Should Be $false
+        $wd[0].On | Should Be $false
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        foreach ($lang in 'fr', 'en') {
+            $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
+            foreach ($packId in 'pipeline_cap', 'frame_warp', 'weather_dynamic') {
+                $msgs."pack.$packId.title" | Should Not BeNullOrEmpty
+                $msgs."pack.$packId.sub" | Should Not BeNullOrEmpty
+                $msgs."pack.$packId.why" | Should Not BeNullOrEmpty
+            }
+        }
+        $script:DarnerExe = $oldExe; $script:KnownCache = $oldCache; $script:State = $oldState
+    }
+
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -1370,6 +1370,23 @@ function Get-Packs($pc, $profile) {
         $packs.Add([pscustomobject]@{ Id = 'sharpener'; Title = T 'pack.sharpener.title'; Sub = T 'pack.sharpener.sub'
             Why = T 'pack.sharpener.why'; Recommended = $false
             Set = [ordered]@{ DARNER_SHARPENER = 'cas' } })
+
+        # Non-blocking pipeline wait cap (8 ms) + smart PSO preload tier (auto: drawn + shadows, avoids 89k stall).
+        $packs.Add([pscustomobject]@{ Id = 'pipeline_cap'; Title = T 'pack.pipeline_cap.title'; Sub = T 'pack.pipeline_cap.sub'
+            Why = T 'pack.pipeline_cap.why'; Recommended = $true
+            Set = [ordered]@{ DARNER_PIPELINE_WAIT_MS = '8'; DARNER_PRELOAD_NO_DEPTH = 'auto' } })
+
+        # NVIDIA Reflex 2 Frame Warp (PR #1164 adds Streamline DLSS FG compatibility; requires nvngx_latewarp.dll).
+        if ($pc.Rtx -ge 40 -and $profile.dlss -ne 'off') {
+            $packs.Add([pscustomobject]@{ Id = 'frame_warp'; Title = T 'pack.frame_warp.title'; Sub = T 'pack.frame_warp.sub'
+                Why = T 'pack.frame_warp.why'; Recommended = $false
+                Set = [ordered]@{ DARNER_FRAME_WARP = '1' } })
+        }
+
+        # Native Darner LARP dynamic weather fix (PR #1126): opt-in, no ASI mod needed; leave off if using SameSky/DWS.
+        $packs.Add([pscustomobject]@{ Id = 'weather_dynamic'; Title = T 'pack.weather_dynamic.title'; Sub = T 'pack.weather_dynamic.sub'
+            Why = T 'pack.weather_dynamic.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_WEATHER = 'dynamic' } })
     } else {
         $packs.Add([pscustomobject]@{ Id = 'stutter'; Title = T 'pack.stutter.title'; Sub = T 'pack.stutter.sub'; Why = T 'pack.stutter.why'; Recommended = $true
             Set = [ordered]@{ DARNER_FAST_PUBLISH = '1'; DARNER_DUE_INDEX = '1'; DARNER_PLACED_FILLS = '1' } })

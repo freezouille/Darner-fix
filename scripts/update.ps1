@@ -158,9 +158,9 @@ function Get-OfficialDarnerRelease([string]$tmp, [string]$ch) {
     $null
 }
 
-# Fallback: darner.exe built by GitHub Actions on freezouille/Darner-fix (release latest-<channel>).
+# Fallback or newer curated Liquid build: darner.exe published on freezouille/Darner-fix (release latest-<channel>).
 function Get-GitHubReleaseBuild([string]$tmp, [string]$ch) {
-    $f = Join-Path $tmp 'release.json'
+    $f = Join-Path $tmp "release-$ch.json"
     & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $f "https://api.github.com/repos/$Repo/releases/tags/latest-$ch" 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     $rel = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -169,24 +169,30 @@ function Get-GitHubReleaseBuild([string]$tmp, [string]$ch) {
     if (-not $exe -or -not $info) { return $null }
     $from = "https://github.com/$Repo/releases/download/"
     if (-not ([string]$exe.browser_download_url).StartsWith($from) -or -not ([string]$info.browser_download_url).StartsWith($from)) { return $null }
-    $g = Join-Path $tmp 'build.json'
+    $g = Join-Path $tmp "build-$ch.json"
     try { Save-Url ([string]$info.browser_download_url) $g -Quiet } catch { return $null }
     $b = Get-Content -LiteralPath $g -Raw -Encoding UTF8 | ConvertFrom-Json
     if ([string]$b.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$b.sha -notmatch '^[0-9a-f]{40}$') { return $null }
     $built = $null
     if ($b.built) { try { $built = [datetimeoffset]::Parse([string]$b.built) } catch { $built = $null } }
-    @{ source = 'github'; tag = "latest-$ch"; sha = [string]$b.sha; sha256 = ([string]$b.sha256).ToUpperInvariant(); url = [string]$exe.browser_download_url; built = $built; size = [int64]$exe.size }
+    $tag = if ($b.tag) { [string]$b.tag } else { "latest-$ch" }
+    $src = if ($ch -eq 'liquid') { 'github-liquid' } else { 'github' }
+    @{ source = $src; tag = $tag; sha = [string]$b.sha; sha256 = ([string]$b.sha256).ToUpperInvariant(); url = [string]$exe.browser_download_url; built = $built; size = [int64]$exe.size }
 }
 
 function Get-ReleaseBuild([string]$tmp, [string]$ch) {
     $off = Get-OfficialDarnerRelease $tmp $ch
+    $liq = Get-GitHubReleaseBuild $tmp 'liquid'
+    if ($liq -and $liq.size -ge 35MB) {
+        if (-not $off -or ($liq.built -and $off.built -and $liq.built -gt $off.built)) { return $liq }
+    }
     if ($off) { return $off }
     Get-GitHubReleaseBuild $tmp $ch
 }
 
 function Get-ReleaseLabel($rb) {
     if (-not $rb) { return '' }
-    if ($rb.tag -and $rb.source -eq 'gtahub') { return $rb.tag }
+    if ($rb.tag -and ($rb.source -eq 'gtahub' -or $rb.source -eq 'github-liquid')) { return $rb.tag }
     if ($rb.sha -and $rb.sha.Length -ge 7) { return $rb.sha.Substring(0, 7) }
     [string]$rb.tag
 }
@@ -227,6 +233,14 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
             if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
             if ($rb.built -and $item.LastWriteTimeUtc -lt $rb.built.UtcDateTime.AddMinutes(-15)) { return $true }
             return $false
+        }
+        return $true
+    }
+    if ($rb.source -eq 'github-liquid') {
+        if ($rb.size -gt 0 -and $rb.size -lt 35MB) { return $false }
+        if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            $item = Get-Item -LiteralPath $exePath
+            if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
         }
         return $true
     }

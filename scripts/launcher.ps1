@@ -6099,7 +6099,8 @@ function Update-Workshop {
         $shown++
         $qid = "ws:mod:$($m.id)"
         $busy = ($script:Install -and $script:Install.Id -eq $qid) -or $script:InstallQueue.Contains($qid)
-        $feedEntry = Get-LatestFeedEntry ([string]$m.id) $newsCache
+        $pinnedTag = if ($m.releaseTag -and [string]$m.releaseTag -ne 'latest') { [string]$m.releaseTag } else { '' }
+        $feedEntry = if ($pinnedTag) { [pscustomobject]@{ sourceId = [string]$m.id; version = $pinnedTag; published = '' } } else { Get-LatestFeedEntry ([string]$m.id) $newsCache }
         $latestVer = if ($feedEntry -and $feedEntry.version) { [string]$feedEntry.version } else { '' }
         $modDiskFile = if ($st.Enabled) { $st.Active } else { $st.Disabled }
         $hasUpdate = Test-WorkshopItemHasUpdate ([bool]$st.Installed) ([string]$st.Version) ([string]$modDiskFile) $feedEntry
@@ -6364,7 +6365,8 @@ function Sync-EcosystemNotifications([switch]$AllowToast) {
     foreach ($m in $mods) {
         $st = Get-WorkshopModState $m $modsDir $repo $vhome $instMap
         if (-not $st.Installed) { continue }
-        $fe = Get-LatestFeedEntry ([string]$m.id) $cache
+        $pinnedTag = if ($m.releaseTag -and [string]$m.releaseTag -ne 'latest') { [string]$m.releaseTag } else { '' }
+        $fe = if ($pinnedTag) { [pscustomobject]@{ sourceId = [string]$m.id; version = $pinnedTag; published = '' } } else { Get-LatestFeedEntry ([string]$m.id) $cache }
         $df = if ($st.Enabled) { $st.Active } else { $st.Disabled }
         if (Test-WorkshopItemHasUpdate $true ([string]$st.Version) ([string]$df) $fe) {
             $modUpdList += [pscustomobject]@{ Id = [string]$m.id; Name = [string]$m.name; Version = [string]$fe.version; TargetPage = 'workshop' }

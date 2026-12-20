@@ -451,7 +451,7 @@ function Invoke-Update {
         }
         $shortcutReady = [bool]($old -and $old.shortcutReady)
         $launcherExeBuilt = $false
-        if ($standalone -and (Test-Path -LiteralPath (Join-Path $To 'scripts\LauncherStub.cs') -PathType Leaf)) {
+        if (Test-Path -LiteralPath (Join-Path $To 'scripts\LauncherStub.cs') -PathType Leaf) {
             $needStub = (-not (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf)) -or
                         ($r.Changed -contains 'scripts\LauncherStub.cs') -or
                         ($r.Changed -contains 'apps\darner\launcher-gtavi.ico')
@@ -462,7 +462,7 @@ function Invoke-Update {
                 }
             }
         }
-        if ($standalone -and (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf)) {
+        if (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf) {
             $createSc = (-not $shortcutReady) -or $launcherExeBuilt
             $scRes = Sync-DesktopShortcut $To '' -CreateIfMissing:$createSc
             if ($scRes.Upgraded -gt 0) { Write-Host ("Desktop shortcut upgraded to Launcher-GTA-VI.exe ({0})" -f $scRes.Upgraded) }

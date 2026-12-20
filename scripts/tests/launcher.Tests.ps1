@@ -1239,6 +1239,39 @@ Describe 'F1 restarts through the launcher' {
         $anPack[0].Recommended | Should Be $false
         $anPack[0].Set['DARNER_ANISO'] | Should Be '16'
         $script:DarnerExe = 'C:\nowhere\darner.exe'
+
+        # VI Emotes: full-package asset pattern, companion plugin toggling, and VISE overlay auto-config
+        $wsCatalog = (Get-Content -LiteralPath (Join-Path $repoRoot 'catalogs\workshop.json') -Raw -Encoding UTF8 | ConvertFrom-Json).mods
+        $viMod = $wsCatalog | Where-Object { $_.id -eq 'vi-emotes' } | Select-Object -First 1
+        $viMod | Should Not BeNullOrEmpty
+        ('VI-Emotes-v1.2.1.zip' -match $viMod.assetPattern) | Should Be $true
+        ('VI-Emotes-v1.2.1-hotfix.zip' -match $viMod.assetPattern) | Should Be $false
+        ('VI-Emotes-v1.2-update.zip' -match $viMod.assetPattern) | Should Be $false
+        $viMod.requiresViseOverlay | Should Be $true
+
+        $viRun = Join-Path $dir 'vi-emotes-run'
+        $viMods = Join-Path $dir 'vi-emotes-mods'
+        New-Item -ItemType Directory -Force (Join-Path $viRun 'scripts'), (Join-Path $viRun 'plugins'), $viMods | Out-Null
+        [IO.File]::WriteAllText((Join-Path $viRun 'scripts\vi_emotes.luau'), '-- emotes')
+        [IO.File]::WriteAllText((Join-Path $viRun 'plugins\vi-emotes-pose.asi'), 'MZ')
+        (Set-WorkshopModEnabled $viMod $viMods $viRun $dir $false) | Should Be $true
+        (Test-Path (Join-Path $viRun 'scripts\vi_emotes.luau.disabled')) | Should Be $true
+        (Test-Path (Join-Path $viRun 'plugins\vi-emotes-pose.asi.disabled')) | Should Be $true
+        (Set-WorkshopModEnabled $viMod $viMods $viRun $dir $true) | Should Be $true
+        (Test-Path (Join-Path $viRun 'scripts\vi_emotes.luau')) | Should Be $true
+        (Test-Path (Join-Path $viRun 'plugins\vi-emotes-pose.asi')) | Should Be $true
+
+        $gwAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\get-workshop.ps1'), [ref]$tokens, [ref]$errors)
+        foreach ($gfn in $gwAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Enable-ViseOverlayForHud' }, $false)) {
+            . ([scriptblock]::Create($gfn.Extent.Text))
+        }
+        [IO.File]::WriteAllText((Join-Path $viRun 'vise.ini'), "[vise]`r`ntick_hz = 30`r`nenable_overlay = false`r`n")
+        Enable-ViseOverlayForHud -TargetRunnerDir $viRun
+        (Test-Path (Join-Path $viRun 'vise.ini.bak-no-overlay')) | Should Be $true
+        $viIni = Get-Content (Join-Path $viRun 'vise.ini') -Raw
+        ($viIni -match 'enable_overlay = true') | Should Be $true
+        ($viIni -match 'frame_gen_compat = off') | Should Be $true
+        ($viIni -match 'tick_hz = 30') | Should Be $true
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

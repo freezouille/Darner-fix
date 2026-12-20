@@ -764,14 +764,28 @@ function Set-WorkshopModEnabled($mod, [string]$modsDir, [string]$runnerDir, [str
     $paths = Resolve-WorkshopModPaths $mod $modsDir $runnerDir $baseDir
     $hasOn = Test-Path -LiteralPath $paths.Active -PathType Leaf
     $hasOff = Test-Path -LiteralPath $paths.Disabled -PathType Leaf
+    $ok = $false
     if ($enable) {
-        if ($hasOn) { return $true }
-        if ($hasOff) { Move-Item -LiteralPath $paths.Disabled -Destination $paths.Active -Force; return $true }
-        return $false
+        if ($hasOn) { $ok = $true }
+        elseif ($hasOff) { Move-Item -LiteralPath $paths.Disabled -Destination $paths.Active -Force; $ok = $true }
     } else {
-        if ($hasOn) { Move-Item -LiteralPath $paths.Active -Destination $paths.Disabled -Force; return $true }
-        return $hasOff
+        if ($hasOn) { Move-Item -LiteralPath $paths.Active -Destination $paths.Disabled -Force; $ok = $true }
+        elseif ($hasOff) { $ok = $true }
     }
+    if ($ok -and $mod.companionFiles) {
+        foreach ($cp in @($mod.companionFiles)) {
+            $crel = ([string]$cp) -replace '/', '\'
+            if ($crel.Contains('..') -or $crel.Contains(':')) { continue }
+            $cOn = Join-Path $runnerDir $crel
+            $cOff = "$cOn.disabled"
+            if ($enable -and (Test-Path -LiteralPath $cOff -PathType Leaf) -and -not (Test-Path -LiteralPath $cOn -PathType Leaf)) {
+                Move-Item -LiteralPath $cOff -Destination $cOn -Force
+            } elseif ((-not $enable) -and (Test-Path -LiteralPath $cOn -PathType Leaf)) {
+                Move-Item -LiteralPath $cOn -Destination $cOff -Force
+            }
+        }
+    }
+    return $ok
 }
 
 function Get-EngineInstallState($eng, [string]$baseDir, [string]$runnerDir, $installedMap) {

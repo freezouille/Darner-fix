@@ -38,6 +38,33 @@ function Test-AllowedUrl {
     }
 }
 
+function Enable-ViseOverlayForHud {
+    param([string]$TargetRunnerDir)
+    if (-not $TargetRunnerDir) { return }
+    $iniPath = Join-Path $TargetRunnerDir 'vise.ini'
+    if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) {
+        New-Item -ItemType Directory -Force -Path $TargetRunnerDir | Out-Null
+        [IO.File]::WriteAllText($iniPath, "[vise]`r`ntick_hz = 30`r`ngame_tick = frame`r`npoll_interval_ms = 1000`r`nlog_level = warn`r`nenable_luau_watch = true`r`nenable_plugin_watch = false`r`nenable_overlay = true`r`nframe_gen_compat = off`r`n", [Text.UTF8Encoding]::new($false))
+        return
+    }
+    $bakPath = Join-Path $TargetRunnerDir 'vise.ini.bak-no-overlay'
+    if (-not (Test-Path -LiteralPath $bakPath -PathType Leaf)) {
+        Copy-Item -LiteralPath $iniPath -Destination $bakPath -Force
+    }
+    $txt = Get-Content -LiteralPath $iniPath -Raw -Encoding UTF8
+    if ($txt -match '(?m)^enable_overlay\s*=') {
+        $txt = $txt -replace '(?m)^enable_overlay\s*=.*$', 'enable_overlay = true'
+    } else {
+        $txt = $txt.TrimEnd() + "`r`nenable_overlay = true"
+    }
+    if ($txt -match '(?m)^frame_gen_compat\s*=') {
+        $txt = $txt -replace '(?m)^frame_gen_compat\s*=.*$', 'frame_gen_compat = off'
+    } else {
+        $txt = $txt.TrimEnd() + "`r`nframe_gen_compat = off"
+    }
+    [IO.File]::WriteAllText($iniPath, ($txt.TrimEnd() + "`r`n"), [Text.UTF8Encoding]::new($false))
+}
+
 function Test-SafeRelativePath {
     param([string]$Rel)
     if ([string]::IsNullOrWhiteSpace($Rel)) { return $false }
@@ -544,7 +571,18 @@ try {
                     Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
                 }
             }
-            Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path (Join-Path $RunnerDir ($item.primaryFile -replace '/', '\'))
+            $primaryPath = Join-Path $RunnerDir ($item.primaryFile -replace '/', '\')
+            if (Test-Path -LiteralPath "$primaryPath.disabled") { Remove-Item -LiteralPath "$primaryPath.disabled" -Force -ErrorAction SilentlyContinue }
+            if ($item.companionFiles) {
+                foreach ($cp in @($item.companionFiles)) {
+                    $cdis = (Join-Path $RunnerDir (([string]$cp) -replace '/', '\')) + '.disabled'
+                    if (Test-Path -LiteralPath $cdis) { Remove-Item -LiteralPath $cdis -Force -ErrorAction SilentlyContinue }
+                }
+            }
+            if ($item.requiresViseOverlay) {
+                Enable-ViseOverlayForHud -TargetRunnerDir $RunnerDir
+            }
+            Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path $primaryPath
         }
         'vise-luau-single' {
             $dst = Join-Path $RunnerDir ($item.primaryFile -replace '/', '\')

@@ -123,6 +123,25 @@
       "feedUrl": "https://github.com/0xAuro/NativeFirstPerson/releases.atom"
     },
     {
+      "id": "vi-emotes",
+      "name": "VI Emotes (129 Emotes Fortnite + Party Mode PNJ)",
+      "category": "gameplay",
+      "summaryFr": "Roue de 129 emotes Fortnite avec musique synchronisée et Party Mode qui fait danser jusqu'à 500 PNJ autour de toi (maintenir Flèche Gauche / B, Triangle / Y pour les PNJ). Zéro modification des .rpf.",
+      "summaryEn": "129 Fortnite emotes with synced music and Party Mode to make up to 500 nearby NPCs dance with you (hold D-Pad Left / B, Triangle / Y for Party Mode). Zero .rpf edits.",
+      "provider": "github",
+      "repo": "skicarver522/VI-Emotes",
+      "assetPattern": "^VI-Emotes-v[0-9]+\\.[0-9]+(?:\\.[0-9]+)?\\.zip$",
+      "installType": "vise-pack",
+      "primaryFile": "scripts/vi_emotes.luau",
+      "companionFiles": ["plugins/vi-emotes-pose.asi"],
+      "requiresViseOverlay": true,
+      "toggleable": true,
+      "deps": ["vise"],
+      "sizeMB": 522,
+      "url": "https://github.com/skicarver522/VI-Emotes/releases",
+      "feedUrl": "https://github.com/skicarver522/VI-Emotes/releases.atom"
+    },
+    {
       "id": "brians-boatworks",
       "name": "Brian's Boatworks & Marina (Bateaux Perso & Atelier Naval)",
       "category": "world",

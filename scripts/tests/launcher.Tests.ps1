@@ -1138,6 +1138,16 @@ Describe 'F1 restarts through the launcher' {
         (Set-WorkshopModEnabled $fakeNfp $compDir $dir $dir $true) | Should Be $true
         (Test-Path -LiteralPath (Join-Path $plugDir 'NativeFirstPerson.asi')) | Should Be $true
 
+        # Single VISE Luau script (Sorry Officer!) resolves inside runnerDir\scripts and toggles safely
+        $scrDir = Join-Path $dir 'scripts'
+        New-Item -ItemType Directory -Force $scrDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $scrDir 'sorryofficer.luau'), '-- luau')
+        $fakeSo = [pscustomobject]@{ id = 'sorry-officer'; installType = 'vise-luau-single'; primaryFile = 'scripts/sorryofficer.luau'; toggleable = $true }
+        (Set-WorkshopModEnabled $fakeSo $compDir $dir $dir $false) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $scrDir 'sorryofficer.luau.disabled')) | Should Be $true
+        (Set-WorkshopModEnabled $fakeSo $compDir $dir $dir $true) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $scrDir 'sorryofficer.luau')) | Should Be $true
+
         # Update check parser separates launcher software fixes from optional darner.exe updates
         $pBoth = Parse-UpdateCheckLine 'New: 4a12dac (fix UI) | Engine: v2026.12.20-nolan-opti'
         $pBoth.HasLauncher | Should Be $true

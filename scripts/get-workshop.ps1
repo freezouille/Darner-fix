@@ -515,6 +515,9 @@ try {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
             $root = Get-SingleNestedRoot $extDir
+            if ((-not (Test-Path -LiteralPath (Join-Path $root 'scripts'))) -and (Test-Path -LiteralPath (Join-Path $root 'bin\scripts'))) {
+                $root = Join-Path $root 'bin'
+            }
             $hasStructured = (Test-Path -LiteralPath (Join-Path $root 'scripts')) -or (Test-Path -LiteralPath (Join-Path $root 'plugins'))
             if ($hasStructured) {
                 foreach ($sub in @('scripts', 'plugins', 'mods')) {
@@ -542,6 +545,14 @@ try {
                 }
             }
             Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path (Join-Path $RunnerDir ($item.primaryFile -replace '/', '\'))
+        }
+        'vise-luau-single' {
+            $dst = Join-Path $RunnerDir ($item.primaryFile -replace '/', '\')
+            $dp = Split-Path $dst -Parent
+            if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
+            Copy-Item -LiteralPath $dlPath -Destination $dst -Force
+            if (Test-Path -LiteralPath "$dst.disabled") { Remove-Item -LiteralPath "$dst.disabled" -Force -ErrorAction SilentlyContinue }
+            Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path $dst
         }
         'vise-plugin' {
             $extDir = Join-Path $work 'ext'

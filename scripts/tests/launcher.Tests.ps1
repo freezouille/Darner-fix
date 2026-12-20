@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedVersion', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -940,7 +940,153 @@ Describe 'F1 restarts through the launcher' {
                 $msgs."pack.$packId.why" | Should Not BeNullOrEmpty
             }
         }
-        $script:DarnerExe = $oldExe; $script:KnownCache = $oldCache; $script:State = $oldState
+        $script:DarnerExe = $oldExe; $oldCache = $null; $script:KnownCache = $oldCache; $script:State = $oldState
+    }
+
+    It 'verifies all 12 .rpf archives and Xbox DLLs with Test-GameRpfPack' {
+        $gdir = Join-Path $dir 'rpf-game'
+        New-Item -ItemType Directory -Force -Path $gdir | Out-Null
+        $gexe = Join-Path $gdir 'game_scarlett_master.exe'
+        [IO.File]::WriteAllText($gexe, 'exe')
+        $empty = Test-GameRpfPack $gexe
+        $empty.Ok | Should Be $false
+        $empty.FoundRpf | Should Be 0
+        $empty.TotalRpf | Should Be 12
+        foreach ($f in @('MicrosoftGame.Config', 'XboxBvhBuilder.dll', 'amd_fidelityfx_loader_xbox.dll', 'libHttpClient.GDK.dll', 'Bink2Scarlett.dll',
+            'anim.rpf', 'appdata0.rpf', 'audio.rpf', 'common.rpf', 'data.rpf', 'levels.rpf', 'movies.rpf', 'navmeshes.rpf', 'packs.rpf', 'script.rpf', 'shaders.rpf', 'textures.rpf')) {
+            [IO.File]::WriteAllText((Join-Path $gdir $f), 'x')
+        }
+        $full = Test-GameRpfPack $gexe
+        $full.Ok | Should Be $true
+        $full.FoundRpf | Should Be 12
+        $full.MissingRpf.Count | Should Be 0
+        $full.MissingCore.Count | Should Be 0
+    }
+
+    It 'recommends the right engine for RTX 16GB, RTX 8GB, GTX, AMD RDNA, and Intel Arc' {
+        $rtx16 = [pscustomobject]@{ Gpu = @{ Name = 'NVIDIA GeForce RTX 4080'; Vendor = 'NVIDIA'; VramMB = 16384 }; Rtx = 40; HwRt = $true }
+        (Get-RecommendedEngineId $rtx16) | Should Be 'darner-liquid'
+        $rtx8 = [pscustomobject]@{ Gpu = @{ Name = 'NVIDIA GeForce RTX 4060'; Vendor = 'NVIDIA'; VramMB = 8192 }; Rtx = 40; HwRt = $true }
+        (Get-RecommendedEngineId $rtx8) | Should Be 'tequila'
+        $gtx = [pscustomobject]@{ Gpu = @{ Name = 'NVIDIA GeForce GTX 1080 Ti'; Vendor = 'NVIDIA'; VramMB = 11264 }; Rtx = 0; HwRt = $false }
+        (Get-RecommendedEngineId $gtx) | Should Be 'vodka-legacy'
+        $amd = [pscustomobject]@{ Gpu = @{ Name = 'AMD Radeon RX 7900 XTX'; Vendor = 'AMD'; VramMB = 24576 }; Rtx = 0; HwRt = $true }
+        (Get-RecommendedEngineId $amd) | Should Be 'vodka-rdna'
+        $arc = [pscustomobject]@{ Gpu = @{ Name = 'Intel Arc B580'; Vendor = 'Intel'; VramMB = 12288 }; Rtx = 0; HwRt = $true }
+        (Get-RecommendedEngineId $arc) | Should Be 'darner-official'
+    }
+
+    It 'ships valid engines.json and workshop.json catalogs with plain summaries, allowlist sync, and zero magnet links' {
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        $engines = @(Get-WorkshopCatalog 'engine' '' $repoRoot)
+        $mods = @(Get-WorkshopCatalog 'mod' '' $repoRoot)
+        ($engines.Count -ge 6) | Should Be $true
+        ($mods.Count -ge 15) | Should Be $true
+        foreach ($cf in @('catalogs\engines.json', 'catalogs\workshop.json')) {
+            $raw = Get-Content -LiteralPath (Join-Path $repoRoot $cf) -Raw -Encoding UTF8
+            ($raw -match 'magnet:\?|\.torrent') | Should Be $false
+        }
+        foreach ($e in $engines) {
+            $e.id | Should Not BeNullOrEmpty
+            $e.name | Should Not BeNullOrEmpty
+            $e.summaryFr | Should Not BeNullOrEmpty
+            $e.summaryEn | Should Not BeNullOrEmpty
+            $e.assetPattern | Should Not BeNullOrEmpty
+        }
+        foreach ($m in $mods) {
+            $m.id | Should Not BeNullOrEmpty
+            $m.name | Should Not BeNullOrEmpty
+            $m.summaryFr | Should Not BeNullOrEmpty
+            $m.summaryEn | Should Not BeNullOrEmpty
+            $m.assetPattern | Should Not BeNullOrEmpty
+        }
+        $allowLine = (Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\update.ps1') -Raw)
+        $allowRe = ([regex]::Match($allowLine, '\$StandaloneAllow\s*=\s*''([^'']+)''')).Groups[1].Value
+        ('catalogs\engines.json' -match $allowRe) | Should Be $true
+        ('catalogs\workshop.json' -match $allowRe) | Should Be $true
+        ('scripts\get-workshop.ps1' -match $allowRe) | Should Be $true
+        ('scripts\get-news.ps1' -match $allowRe) | Should Be $true
+        foreach ($lang in 'fr', 'en') {
+            $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
+            foreach ($k in @('nav.workshop', 'nav.engines', 'nav.news', 'ws.title', 'ws.sub', 'eng.title', 'eng.rec_title', 'eng.game_ok', 'news.title', 'news.refresh', 'news.open')) {
+                $msgs.$k | Should Not BeNullOrEmpty
+            }
+        }
+    }
+
+    It 'parses GitHub Atom and gtahub RSS feeds cleanly in get-news.ps1 and blocks unsafe URLs/paths in get-workshop.ps1' {
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        $newsScript = Join-Path $repoRoot 'scripts\get-news.ps1'
+        $nt = $null; $ne = $null
+        $nAst = [Management.Automation.Language.Parser]::ParseFile($newsScript, [ref]$nt, [ref]$ne)
+        $ne.Count | Should Be 0
+        foreach ($fn in $nAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Convert-HtmlToPlain', 'Extract-VersionTag', 'Parse-FeedXml') }, $false)) {
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        $atomXml = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Tequila v0.4.3</title><updated>2026-12-19T03:27:29Z</updated><link href="https://github.com/recompdev/tequila/releases/tag/v0.4.3"/><content type="html">&lt;p&gt;Fixed &lt;b&gt;T-pose&lt;/b&gt; bug https://github.com/recompdev/tequila/compare/v0.4.2...v0.4.3&lt;/p&gt;</content></entry></feed>'
+        $aRes = @(Parse-FeedXml -XmlText $atomXml -SourceId 'tequila' -SourceName 'Tequila' -Kind 'engine' -FallbackUrl 'https://github.com/recompdev/tequila' -Take 1)
+        $aRes.Count | Should Be 1
+        $aRes[0].title | Should Be 'Tequila v0.4.3'
+        $aRes[0].version | Should Be 'v0.4.3'
+        $aRes[0].summary | Should Match 'Fixed T-pose bug'
+        ($aRes[0].summary -match 'https?://') | Should Be $false
+
+        $rssXml = '<rss><channel><item><title>Homestead rc.21</title><pubDate>Sat, 19 Dec 2026 20:39:49 GMT</pubDate><link>https://git.gtahub.st/seven/homestead/releases/tag/v0.2.0-rc.21</link><description>Garages fix</description></item></channel></rss>'
+        $rRes = @(Parse-FeedXml -XmlText $rssXml -SourceId 'homestead' -SourceName 'Homestead' -Kind 'mod' -FallbackUrl 'https://git.gtahub.st/seven/homestead' -Take 1)
+        $rRes.Count | Should Be 1
+        $rRes[0].title | Should Be 'Homestead rc.21'
+        $rRes[0].version | Should Be 'v0.2.0-rc.21'
+
+        $wsScript = Join-Path $repoRoot 'scripts\get-workshop.ps1'
+        $wt = $null; $we = $null
+        $wAst = [Management.Automation.Language.Parser]::ParseFile($wsScript, [ref]$wt, [ref]$we)
+        $we.Count | Should Be 0
+        $script:AllowedHosts = @('github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'raw.githubusercontent.com', 'git.gtahub.st')
+        foreach ($fn in $wAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-AllowedUrl', 'Test-SafeRelativePath') }, $false)) {
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        (Test-AllowedUrl 'https://github.com/recompdev/tequila/releases/download/v0.4.3/tequila-win64.zip') | Should Be $true
+        (Test-AllowedUrl 'https://git.gtahub.st/TrustNo1/Darner/releases/download/v1/darner.exe') | Should Be $true
+        (Test-AllowedUrl 'http://github.com/evil/file.zip') | Should Be $false
+        (Test-AllowedUrl 'https://evil.example.com/payload.exe') | Should Be $false
+        (Test-AllowedUrl 'magnet:?xt=urn:btih:1234') | Should Be $false
+        (Test-SafeRelativePath 'mods\homestead.dll') | Should Be $true
+        (Test-SafeRelativePath '..\evil.dll') | Should Be $false
+        (Test-SafeRelativePath 'C:\Windows\evil.dll') | Should Be $false
+    }
+
+    It 'normalizes version tags, resolves latest feed versions, ships Launcher-GTA-VI.exe, and covers pro-polish locales' {
+        (Normalize-VersionTag 'v1.13') | Should Be '1.13'
+        (Normalize-VersionTag 'V0.2.0-RC.21') | Should Be '0.2.0-rc.21'
+        (Normalize-VersionTag '  1.0.0  ') | Should Be '1.0.0'
+        (Normalize-VersionTag '') | Should Be ''
+
+        $fakeFeed = [pscustomobject]@{
+            items = @(
+                [pscustomobject]@{ sourceId = 'tequila'; version = 'v0.4.3' },
+                [pscustomobject]@{ sourceId = 'vise'; version = 'v0.9.1' }
+            )
+        }
+        (Get-LatestFeedVersion 'tequila' $fakeFeed) | Should Be 'v0.4.3'
+        (Get-LatestFeedVersion 'vise' $fakeFeed) | Should Be 'v0.9.1'
+        (Get-LatestFeedVersion 'unknown' $fakeFeed) | Should Be ''
+        (Get-LatestFeedVersion 'tequila' $null) | Should Be ''
+
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        (Test-Path -LiteralPath (Join-Path $repoRoot 'scripts\LauncherStub.cs') -PathType Leaf) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $repoRoot 'apps\darner\launcher-gtavi.ico') -PathType Leaf) | Should Be $true
+        $allowLine = (Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\update.ps1') -Raw)
+        $allowRe = ([regex]::Match($allowLine, '\$StandaloneAllow\s*=\s*''([^'']+)''')).Groups[1].Value
+        ('scripts\LauncherStub.cs' -match $allowRe) | Should Be $true
+        ('apps\darner\launcher-gtavi.ico' -match $allowRe) | Should Be $true
+        ('Launcher-GTA-VI.cmd' -match $allowRe) | Should Be $true
+
+        foreach ($lang in 'fr', 'en') {
+            $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
+            foreach ($k in @('tab.workshop', 'tab.engines', 'tab.news', 'home.onboard_title', 'home.step1_ok', 'home.step1_todo', 'home.step2_ok', 'home.step2_todo', 'home.step3', 'ws.cat.installed', 'ws.stats', 'ws.badge.uptodate', 'ws.badge.update_avail', 'ws.toast_on', 'ws.toast_off')) {
+                $msgs.$k | Should Not BeNullOrEmpty
+            }
+        }
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

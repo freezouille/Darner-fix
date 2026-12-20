@@ -137,7 +137,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30 }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = '' }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -639,6 +639,163 @@ function Test-GameFolder([string]$gameExe) {
     $dir = [IO.Path]::GetDirectoryName($gameExe)
     $miss = @($req | Where-Object { -not (Test-File $dir $_) })
     @{ Ok = ($miss.Count -eq 0); Missing = $miss }
+}
+
+# Full 12-RPF + Xbox DLL verification for the multi-engine launcher header (never alters Test-GameFolder contract).
+function Test-GameRpfPack([string]$gameExe) {
+    $rpfs = @('anim.rpf', 'appdata0.rpf', 'audio.rpf', 'common.rpf', 'data.rpf', 'levels.rpf', 'movies.rpf', 'navmeshes.rpf', 'packs.rpf', 'script.rpf', 'shaders.rpf', 'textures.rpf')
+    $core = Test-GameFolder $gameExe
+    if (-not $gameExe) {
+        return @{ Ok = $false; FoundRpf = 0; TotalRpf = $rpfs.Count; MissingRpf = $rpfs; MissingCore = $core.Missing }
+    }
+    $dir = [IO.Path]::GetDirectoryName($gameExe)
+    $missRpf = @($rpfs | Where-Object { -not (Test-File $dir $_) })
+    $found = $rpfs.Count - $missRpf.Count
+    @{
+        Ok          = ($core.Ok -and $missRpf.Count -eq 0)
+        FoundRpf    = $found
+        TotalRpf    = $rpfs.Count
+        MissingRpf  = $missRpf
+        MissingCore = $core.Missing
+    }
+}
+
+# Hardware-based multi-engine recommendation for the Engines Workshop.
+function Get-RecommendedEngineId($pc) {
+    if (-not $pc) { return 'darner-liquid' }
+    $kind = Get-CardKind $pc
+    $vram = if ($pc.Gpu -and $pc.Gpu.VramMB) { [int]$pc.Gpu.VramMB } else { 0 }
+    if ($kind -in @('amd_fsr4', 'amd')) {
+        if ($pc.HwRt -or $vram -ge 8000) { return 'vodka-rdna' }
+        return 'vodka-legacy'
+    }
+    if ($kind -eq 'nvidia') { return 'vodka-legacy' }
+    if ($kind -in @('rtx_fg', 'rtx')) {
+        if ($vram -gt 0 -and $vram -lt 11000) { return 'tequila' }
+        return 'darner-liquid'
+    }
+    if ($kind -eq 'intel') { return 'darner-official' }
+    return 'vodka'
+}
+
+function Get-WorkshopCatalog([string]$kind, [string]$baseDir, [string]$repoDir) {
+    $file = if ($kind -eq 'engine') { 'engines.json' } else { 'workshop.json' }
+    $paths = @()
+    if ($baseDir) { $paths += (Join-Path (Join-Path $baseDir 'catalogs') $file) }
+    if ($repoDir) { $paths += (Join-Path (Join-Path $repoDir 'catalogs') $file) }
+    foreach ($p in $paths) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            try {
+                $obj = (Get-Content -LiteralPath $p -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                if ($kind -eq 'engine' -and $obj.engines) { return @($obj.engines) }
+                if ($kind -eq 'mod' -and $obj.mods) { return @($obj.mods) }
+            } catch { }
+        }
+    }
+    @()
+}
+
+function Get-WorkshopInstalledMap([string]$baseDir) {
+    $map = @{ engines = @{}; mods = @{} }
+    if (-not $baseDir) { return $map }
+    $p = Join-Path $baseDir 'workshop-installed.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $map }
+    try {
+        $raw = (Get-Content -LiteralPath $p -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        foreach ($k in @('engines', 'mods')) {
+            if ($raw.$k) {
+                foreach ($prop in $raw.$k.PSObject.Properties) { $map[$k][$prop.Name] = $prop.Value }
+            }
+        }
+    } catch { }
+    $map
+}
+
+function Resolve-WorkshopModPaths($mod, [string]$modsDir, [string]$runnerDir, [string]$baseDir) {
+    $rel = ([string]$mod.primaryFile) -replace '/', '\'
+    if ($mod.installType -in @('vise-core', 'phone-kit', 'app-dock', 'vise-luau', 'vise-pack', 'discord-rpc')) {
+        $active = Join-Path $runnerDir $rel
+        return @{ Active = $active; Disabled = "$active.disabled"; Dir = (Split-Path $active -Parent) }
+    }
+    if ($mod.installType -eq 'external-tool') {
+        $pkgDir = Join-Path (Join-Path $baseDir 'workshop-packages') $mod.id
+        $active = if ($rel -match '^(plugins|scripts)\\') { Join-Path $runnerDir $rel } else { Join-Path $modsDir $rel }
+        return @{ Active = $active; Disabled = "$active.disabled"; Dir = $pkgDir }
+    }
+    $active = Join-Path $modsDir $rel
+    @{ Active = $active; Disabled = "$active.disabled"; Dir = $modsDir }
+}
+
+function Get-WorkshopModState($mod, [string]$modsDir, [string]$runnerDir, [string]$baseDir, $installedMap) {
+    $paths = Resolve-WorkshopModPaths $mod $modsDir $runnerDir $baseDir
+    $hasOn = Test-Path -LiteralPath $paths.Active -PathType Leaf
+    $hasOff = Test-Path -LiteralPath $paths.Disabled -PathType Leaf
+    $pkgExists = ($mod.installType -eq 'external-tool') -and (Test-Path -LiteralPath $paths.Dir -PathType Container)
+    $rec = if ($installedMap -and $installedMap.mods -and $installedMap.mods.ContainsKey($mod.id)) { $installedMap.mods[$mod.id] } else { $null }
+    $ver = if ($rec -and $rec.version) { [string]$rec.version } else { '' }
+    @{
+        Installed = ($hasOn -or $hasOff -or $pkgExists)
+        Enabled   = $hasOn
+        Version   = $ver
+        Active    = $paths.Active
+        Disabled  = $paths.Disabled
+        Dir       = $paths.Dir
+    }
+}
+
+function Set-WorkshopModEnabled($mod, [string]$modsDir, [string]$runnerDir, [string]$baseDir, [bool]$enable) {
+    if (-not $mod -or -not $mod.toggleable) { return $false }
+    $rel = ([string]$mod.primaryFile) -replace '/', '\'
+    if ($rel.Contains('..') -or $rel.Contains(':')) { return $false }
+    if ($mod.installType -in @('dll-mods', 'asi-mods', 'asi-single', 'dll-single', 'vice-living')) {
+        $ok = Set-ModEnabled $modsDir $rel $enable
+        if ($enable -and $mod.conflictsWith) {
+            foreach ($cf in @($mod.conflictsWith)) { [void](Set-ModEnabled $modsDir ([string]$cf) $false) }
+        }
+        return $ok
+    }
+    $paths = Resolve-WorkshopModPaths $mod $modsDir $runnerDir $baseDir
+    $hasOn = Test-Path -LiteralPath $paths.Active -PathType Leaf
+    $hasOff = Test-Path -LiteralPath $paths.Disabled -PathType Leaf
+    if ($enable) {
+        if ($hasOn) { return $true }
+        if ($hasOff) { Move-Item -LiteralPath $paths.Disabled -Destination $paths.Active -Force; return $true }
+        return $false
+    } else {
+        if ($hasOn) { Move-Item -LiteralPath $paths.Active -Destination $paths.Disabled -Force; return $true }
+        return $hasOff
+    }
+}
+
+function Get-EngineInstallState($eng, [string]$baseDir, [string]$runnerDir, $installedMap) {
+    $rec = if ($installedMap -and $installedMap.engines -and $installedMap.engines.ContainsKey($eng.id)) { $installedMap.engines[$eng.id] } else { $null }
+    $ver = if ($rec -and $rec.version) { [string]$rec.version } else { '' }
+    if ($eng.installType -eq 'darner-root') {
+        $exe = Join-Path $runnerDir $eng.launchExe
+        return @{ Installed = (Test-Path -LiteralPath $exe -PathType Leaf); Exe = $exe; Dir = $runnerDir; Version = $ver }
+    }
+    $dir = Join-Path (Join-Path $baseDir 'engines') $eng.id
+    $exe = Join-Path $dir $eng.launchExe
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -and $eng.fallbackExe) {
+        $fb = Join-Path $dir $eng.fallbackExe
+        if (Test-Path -LiteralPath $fb -PathType Leaf) { $exe = $fb }
+    }
+    @{ Installed = (Test-Path -LiteralPath $exe -PathType Leaf); Exe = $exe; Dir = $dir; Version = $ver }
+}
+
+function Normalize-VersionTag([string]$v) {
+    if ([string]::IsNullOrWhiteSpace($v)) { return '' }
+    return ($v.Trim() -replace '^[vV]', '').ToLowerInvariant()
+}
+
+function Get-LatestFeedVersion([string]$sourceId, $newsCache) {
+    if (-not $sourceId -or -not $newsCache -or -not $newsCache.items) { return '' }
+    foreach ($it in $newsCache.items) {
+        if ([string]$it.sourceId -eq $sourceId -and $it.version) {
+            return [string]$it.version
+        }
+    }
+    ''
 }
 
 function Get-Pc([string]$game, [string]$darner) {
@@ -2103,14 +2260,14 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
       <Setter Property="Padding" Value="20,16"/>
     </Style>
     <Style x:Key="Nav" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="#CBD4E6"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Margin" Value="10,2"/><Setter Property="GroupName" Value="nav"/>
+      <Setter Property="Foreground" Value="#CBD4E6"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="10,1.5"/><Setter Property="GroupName" Value="nav"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="11" Height="38">
+        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="10" Height="33">
           <Grid>
-            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="2,9,0,9" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
+            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="2,7,0,7" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
-              <TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="14" Width="26" Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
+              <TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Width="25" Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
               <ContentPresenter VerticalAlignment="Center"/>
             </StackPanel>
           </Grid>
@@ -2194,6 +2351,49 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Switch" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+        <Border x:Name="track" Width="54" Height="24" CornerRadius="12" Background="#301E293B" BorderBrush="#48FFFFFF" BorderThickness="1">
+          <Grid>
+            <TextBlock x:Name="lbl" Text="OFF" FontSize="9" FontWeight="Bold" Foreground="#94A3B8" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,7,0"/>
+            <Ellipse x:Name="knob" Width="18" Height="18" Fill="#E2E8F0" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="2,0,0,0"/>
+          </Grid>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="track" Property="BorderBrush" Value="#99FFFFFF"/>
+          </Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="track" Property="Background" Value="#CC10B981"/>
+            <Setter TargetName="track" Property="BorderBrush" Value="#AA6EE7B7"/>
+            <Setter TargetName="knob" Property="HorizontalAlignment" Value="Right"/>
+            <Setter TargetName="knob" Property="Margin" Value="0,0,2,0"/>
+            <Setter TargetName="knob" Property="Fill" Value="White"/>
+            <Setter TargetName="lbl" Property="Text" Value="ON"/>
+            <Setter TargetName="lbl" Property="Foreground" Value="White"/>
+            <Setter TargetName="lbl" Property="HorizontalAlignment" Value="Left"/>
+            <Setter TargetName="lbl" Property="Margin" Value="8,0,0,0"/>
+          </Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="WsCard" TargetType="Border">
+      <Setter Property="CornerRadius" Value="13"/>
+      <Setter Property="Padding" Value="14,11"/>
+      <Setter Property="Margin" Value="0,0,0,9"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Background" Value="#2C12192B"/>
+      <Setter Property="BorderBrush" Value="#26FFFFFF"/>
+      <Style.Triggers>
+        <Trigger Property="IsMouseOver" Value="True">
+          <Setter Property="Background" Value="#461E2942"/>
+          <Setter Property="BorderBrush" Value="#70FF6B95"/>
+        </Trigger>
+      </Style.Triggers>
     </Style>
     <Style x:Key="Primary" TargetType="Button">
       <Setter Property="Foreground" Value="White"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Cursor" Value="Hand"/>
@@ -2527,15 +2727,18 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 </StackPanel>
               </Grid>
 
-              <StackPanel Grid.Row="1" Margin="0,6,0,0">
+              <StackPanel Grid.Row="1" Margin="0,4,0,0">
                 <RadioButton x:Name="NavHome" Style="{StaticResource Nav}" Tag="&#xE80F;" Uid="nav.home"/>
                 <RadioButton x:Name="NavAuto" Style="{StaticResource Nav}" Tag="&#xE945;" Uid="nav.auto"/>
                 <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Uid="nav.settings"/>
+                <RadioButton x:Name="NavWorkshop" Style="{StaticResource Nav}" Tag="&#xE7B8;" Uid="nav.workshop"/>
+                <RadioButton x:Name="NavEngines" Style="{StaticResource Nav}" Tag="&#xE950;" Uid="nav.engines"/>
+                <RadioButton x:Name="NavNews" Style="{StaticResource Nav}" Tag="&#xE789;" Uid="nav.news"/>
                 <RadioButton x:Name="NavStats" Style="{StaticResource Nav}" Tag="&#xE9D2;" Uid="nav.stats"/>
                 <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F8;" Uid="nav.system"/>
               </StackPanel>
 
-              <StackPanel Grid.Row="2" Margin="14,18,14,0">
+              <StackPanel Grid.Row="2" Margin="14,10,14,0">
                 <Rectangle Height="1" Fill="#22FFFFFF" Margin="2,0,2,14"/>
                 <TextBlock Uid="side.library" FontSize="10" FontWeight="Bold" Foreground="#8E9AB4" Margin="4,0,0,9"/>
                 <Border x:Name="GameTile" Background="#24FFFFFF" BorderBrush="#36FFFFFF" BorderThickness="1" CornerRadius="13" Padding="8" Cursor="Hand" RenderTransformOrigin="0.5,0.5">
@@ -2593,9 +2796,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
             <Border HorizontalAlignment="Left" VerticalAlignment="Center" Height="38" CornerRadius="19" Padding="4" Background="#960B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <RadioButton x:Name="TabHome" Style="{StaticResource Tab}" Uid="tab.home"/>
-                <RadioButton x:Name="TabAuto" Style="{StaticResource Tab}" Uid="tab.auto"/>
+                <RadioButton x:Name="TabWorkshop" Style="{StaticResource Tab}" Uid="tab.workshop"/>
+                <RadioButton x:Name="TabEngines" Style="{StaticResource Tab}" Uid="tab.engines"/>
+                <RadioButton x:Name="TabNews" Style="{StaticResource Tab}" Uid="tab.news"/>
                 <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
-                <RadioButton x:Name="TabStats" Style="{StaticResource Tab}" Uid="tab.stats"/>
               </StackPanel>
             </Border>
 
@@ -2676,6 +2880,19 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               <!-- Bottom-Left Liquid Glass Play Dock -->
               <StackPanel x:Name="HeroPlayDock" VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="28,0,0,28">
                 <StackPanel.RenderTransform><TranslateTransform x:Name="HeroDockSlide" Y="0"/></StackPanel.RenderTransform>
+                <!-- First-launch 3-step guided setup bar (hidden once game folder & engine are ready) -->
+                <Border x:Name="OnboardingBar" Visibility="Collapsed" HorizontalAlignment="Left" CornerRadius="13" Padding="12,9" Background="#AA0D1324" BorderBrush="#66FF6B95" BorderThickness="1" Margin="0,0,0,10">
+                  <StackPanel>
+                    <TextBlock Uid="home.onboard_title" FontSize="9.5" FontWeight="Bold" Foreground="#FF8FA3" Margin="0,0,0,6"/>
+                    <StackPanel Orientation="Horizontal">
+                      <Button x:Name="OnboardStep1" Style="{StaticResource Ghost}" Padding="10,5" FontSize="11" Margin="0,0,6,0"/>
+                      <Button x:Name="OnboardStep2" Style="{StaticResource Ghost}" Padding="10,5" FontSize="11" Margin="0,0,6,0"/>
+                      <Border CornerRadius="10" Padding="10,5" Background="#20FFFFFF" VerticalAlignment="Center">
+                        <TextBlock Uid="home.step3" FontSize="11" Foreground="#CBD5E8" FontWeight="SemiBold"/>
+                      </Border>
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
                 <Border x:Name="HeroProfilePill" HorizontalAlignment="Left" CornerRadius="11" Padding="11,5" Background="#880B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,0,11" Cursor="Hand">
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse Width="6" Height="6" Margin="0,0,8,0">
@@ -3071,6 +3288,101 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               </StackPanel>
             </ScrollViewer>
 
+            <!-- PAGE WORKSHOP MODS -->
+            <ScrollViewer x:Name="PageWorkshop" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="24,10,24,22" RenderTransformOrigin="0.5,0.5">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel>
+                <Border Style="{StaticResource Card}">
+                  <StackPanel>
+                    <TextBlock Uid="ws.title" Style="{StaticResource Caption}"/>
+                    <TextBlock Uid="ws.sub" FontSize="12" Foreground="#DCE3F0" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <TextBlock x:Name="WsStatsText" FontSize="11" FontWeight="SemiBold" Foreground="#86EFAC" Margin="0,0,0,8"/>
+                    <Grid Margin="0,0,0,8">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBox x:Name="WsSearch" Padding="10,7" FontSize="12"/>
+                      <TextBlock x:Name="WsSearchHint" Uid="ws.search_hint" FontSize="11.5" Foreground="#7A87A0" IsHitTestVisible="False" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                      <Button x:Name="WsOpenModsDir" Grid.Column="1" Style="{StaticResource Ghost}" Uid="ws.btn.open_dir" Margin="8,0,0,0"/>
+                    </Grid>
+                    <WrapPanel x:Name="WsFilterRow" Margin="0,2,0,0"/>
+                    <Border x:Name="WsProgressPanel" Visibility="Collapsed" Background="#28162138" BorderBrush="#44FF6B95" BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,8,0,0">
+                      <StackPanel>
+                        <TextBlock x:Name="WsProgressText" FontSize="12" FontWeight="SemiBold" Foreground="White"/>
+                        <ProgressBar x:Name="WsProgressBar" Height="6" Margin="0,6,0,3" Background="#26FFFFFF" Foreground="{StaticResource Accent}" BorderThickness="0"/>
+                        <TextBlock x:Name="WsProgressLine" FontSize="10.5" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </Border>
+                <StackPanel x:Name="WsList"/>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- PAGE ENGINES & LAUNCHERS WORKSHOP -->
+            <ScrollViewer x:Name="PageEngines" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="24,10,24,22" RenderTransformOrigin="0.5,0.5">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel>
+                <Border Style="{StaticResource Card}">
+                  <StackPanel>
+                    <TextBlock Uid="eng.title" Style="{StaticResource Caption}"/>
+                    <TextBlock Uid="eng.sub" FontSize="12" Foreground="#DCE3F0" TextWrapping="Wrap" Margin="0,0,0,12"/>
+                    <Border Background="#381A243C" BorderBrush="#55FF6B95" BorderThickness="1" CornerRadius="12" Padding="14,11" Margin="0,0,0,10">
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                          <TextBlock Uid="eng.rec_title" FontSize="10.5" FontWeight="Bold" Foreground="#FF8FA3"/>
+                          <TextBlock x:Name="EngRecText" FontSize="12.5" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <Button x:Name="EngRecBtn" Grid.Column="1" Style="{StaticResource Primary}" Uid="eng.rec_cta" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                      </Grid>
+                    </Border>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock x:Name="EngGameStatus" FontSize="11.5" Foreground="#86EFAC" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                      <Button x:Name="EngPickGame" Grid.Column="1" Style="{StaticResource Ghost}" Uid="eng.pick_game" Margin="10,0,0,0"/>
+                    </Grid>
+                    <Border x:Name="EngProgressPanel" Visibility="Collapsed" Background="#28162138" BorderBrush="#44FF6B95" BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,10,0,0">
+                      <StackPanel>
+                        <TextBlock x:Name="EngProgressText" FontSize="12" FontWeight="SemiBold" Foreground="White"/>
+                        <ProgressBar x:Name="EngProgressBar" Height="6" Margin="0,6,0,3" Background="#26FFFFFF" Foreground="{StaticResource Accent}" BorderThickness="0"/>
+                        <TextBlock x:Name="EngProgressLine" FontSize="10.5" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </Border>
+                <StackPanel x:Name="EngList"/>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- PAGE NEWS (DAILY AUTO-UPDATED) -->
+            <ScrollViewer x:Name="PageNews" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="24,10,24,22" RenderTransformOrigin="0.5,0.5">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel>
+                <Border Style="{StaticResource Card}">
+                  <StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel>
+                        <TextBlock Uid="news.title" Style="{StaticResource Caption}"/>
+                        <TextBlock Uid="news.sub" FontSize="12" Foreground="#DCE3F0" TextWrapping="Wrap"/>
+                      </StackPanel>
+                      <Button x:Name="NewsRefreshBtn" Grid.Column="1" Style="{StaticResource Primary}" Uid="news.refresh" VerticalAlignment="Top" Margin="12,0,0,0"/>
+                    </Grid>
+                    <TextBlock x:Name="NewsMeta" FontSize="11" Foreground="{StaticResource Muted}" Margin="0,8,0,8"/>
+                    <WrapPanel x:Name="NewsFilterRow"/>
+                  </StackPanel>
+                </Border>
+                <StackPanel x:Name="NewsList"/>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- Subtle Action Toast (bottom-right, non-blocking) -->
+            <Border x:Name="ActionToast" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,18" CornerRadius="12" Padding="14,9" Background="#E610182B" BorderBrush="#6634D399" BorderThickness="1" IsHitTestVisible="False">
+              <StackPanel Orientation="Horizontal">
+                <Ellipse Width="7" Height="7" Fill="#34D399" Margin="0,0,9,0" VerticalAlignment="Center"/>
+                <TextBlock x:Name="ActionToastText" FontSize="11.5" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Border>
+
             <!-- Frosted Busy Overlay -->
             <Border x:Name="Busy" Background="#A0070910" Visibility="Collapsed">
               <Border HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="18" Padding="32,24" Background="#CC0F1422" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
@@ -3362,10 +3674,52 @@ function Start-Install([string[]]$ids, [switch]$Confirm) {
     $true
 }
 
+$script:WorkshopJobs = @{}
+$script:WsCategory = 'all'
+$script:NewsFilter = 'all'
+$script:NewsJob = $null
+$script:NewsLastRefresh = [DateTime]::MinValue
+
+function Start-WorkshopInstall([string]$kind, $item) {
+    if (-not $item) { return $false }
+    if ($script:Running) {
+        [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
+        return $false
+    }
+    $qid = "ws:$kind`:$($item.id)"
+    if ($script:InstallQueue.Contains($qid) -or ($script:Install -and $script:Install.Id -eq $qid)) { return $false }
+    $script:WorkshopJobs[$qid] = @{ Kind = $kind; Id = [string]$item.id; Name = [string]$item.name }
+    $script:InstallQueue.Add($qid)
+    if (-not $script:Install) { Start-NextInstall }
+    Update-InstallUi
+    if ($script:Page -eq 'workshop') { Update-Workshop }
+    if ($script:Page -eq 'engines') { Update-Engines }
+    $true
+}
+
 function Start-NextInstall {
     $script:Install = $null
     while ($script:InstallQueue.Count) {
         $id = $script:InstallQueue[0]; $script:InstallQueue.RemoveAt(0)
+        if ($id -like 'ws:*') {
+            $wj = $script:WorkshopJobs[$id]
+            if (-not $wj) { continue }
+            Initialize-Home
+            New-Item -ItemType Directory -Force $logsDir | Out-Null
+            $safeLog = ($id -replace '[^a-zA-Z0-9_-]', '-')
+            $log = Join-Path $logsDir "install-$safeLog.log"
+            foreach ($f in $log, "$log.err") { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+            $fetcher = Join-Path $PSScriptRoot 'get-workshop.ps1'
+            if (-not (Test-Path -LiteralPath $fetcher -PathType Leaf)) { $script:InstallFailed[$id] = 'get-workshop.ps1 missing'; continue }
+            $catDir = Join-Path $repo 'catalogs'
+            $wArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fetcher`"", '-Kind', $wj.Kind, '-Id', $wj.Id, '-To', "`"$vhome`"", '-RunnerDir', "`"$repo`"", '-CatalogDir', "`"$catDir`"")
+            $proc = Start-Process -FilePath $psExe -ArgumentList $wArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+            $null = $proc.Handle
+            $script:InstallFailed.Remove($id)
+            $script:Install = @{ Id = $id; Name = $wj.Name; Proc = $proc; Log = $log; Percent = $null; Line = '' }
+            $installTimer.Start()
+            return
+        }
         $c = if ($id -eq 'update') { Get-UpdateJob } else { Get-Components $script:Pc | Where-Object Id -eq $id | Select-Object -First 1 }
         if (-not $c -or -not $c.To) { continue }
         Initialize-Home
@@ -3415,11 +3769,26 @@ function Format-InstallStatus {
 function Update-InstallUi {
     $i = $script:Install
     $ui.InstallPanel.Visibility = if ($i) { 'Visible' } else { 'Collapsed' }
+    $isWsMod = ($i -and $i.Id -like 'ws:mod:*')
+    $isWsEng = ($i -and $i.Id -like 'ws:engine:*')
+    if ($ui.WsProgressPanel) { $ui.WsProgressPanel.Visibility = if ($isWsMod) { 'Visible' } else { 'Collapsed' } }
+    if ($ui.EngProgressPanel) { $ui.EngProgressPanel.Visibility = if ($isWsEng) { 'Visible' } else { 'Collapsed' } }
     if (-not $i) { return }
-    $ui.InstallText.Text = Format-InstallStatus
+    $txt = Format-InstallStatus
+    $ui.InstallText.Text = $txt
     $ui.InstallLine.Text = $i.Line
     $ui.InstallBar.IsIndeterminate = $null -eq $i.Percent
     if ($null -ne $i.Percent) { $ui.InstallBar.Value = $i.Percent }
+    if ($isWsMod -and $ui.WsProgressText) {
+        $ui.WsProgressText.Text = $txt; $ui.WsProgressLine.Text = $i.Line
+        $ui.WsProgressBar.IsIndeterminate = $null -eq $i.Percent
+        if ($null -ne $i.Percent) { $ui.WsProgressBar.Value = $i.Percent }
+    }
+    if ($isWsEng -and $ui.EngProgressText) {
+        $ui.EngProgressText.Text = $txt; $ui.EngProgressLine.Text = $i.Line
+        $ui.EngProgressBar.IsIndeterminate = $null -eq $i.Percent
+        if ($null -ne $i.Percent) { $ui.EngProgressBar.Value = $i.Percent }
+    }
     if (-not $script:Running) { $ui.HomeStatus.Text = $ui.InstallText.Text; $script:StatusHeld = $true }
     if ($i.Id -eq 'update') {
         $sub = if ($i.Line) { $i.Line } else { $ui.InstallText.Text }
@@ -3454,7 +3823,16 @@ function Watch-Install {
         }
     }
     $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
-    if ($i.Id -ne 'update') {
+    if ($i.Id -like 'ws:*') {
+        $ok = ($i.Proc.ExitCode -eq 0)
+        if ($ok) {
+            $script:InstallDone += @($i.Name)
+            if ($i.Id -eq 'ws:engine:darner-liquid') {
+                $script:DarnerExe = Find-Darner $script:GameExe
+                $script:Version = Read-Version
+            }
+        }
+    } elseif ($i.Id -ne 'update') {
         $c = Get-Components $script:Pc | Where-Object Id -eq $i.Id | Select-Object -First 1
         $ok = [bool]($c -and $c.Present)
         if ($ok) { $script:InstallDone += @($i.Name) }
@@ -3670,11 +4048,17 @@ function Get-UpdateNote([switch]$Always) {
 }
 
 function Test-LauncherChanged {
-    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) |
+    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'catalogs') -File -ErrorAction SilentlyContinue) |
         Where-Object { $_.LastWriteTime -gt $launchedAt }).Count -gt 0
 }
 
 function Restart-Launcher {
+    $exe = Join-Path $repo 'Launcher-GTA-VI.exe'
+    if (-not $Language -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        Start-Process -FilePath $exe -WorkingDirectory $repo
+        $win.Close()
+        return
+    }
     $a = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$launcherPath`"")
     if ($Language) { $a += @('-Language', $Language) }
     Start-Process -FilePath $psExe -ArgumentList $a
@@ -5080,9 +5464,9 @@ function Stop-HeroMedia {
 # ---------------------------------------------------------------------------------------------------------------
 # Pages
 # ---------------------------------------------------------------------------------------------------------------
-$script:Pages = [ordered]@{ home = 'PageHome'; auto = 'PageAuto'; settings = 'PageSettings'; stats = 'PageStats'; system = 'PageSystem' }
-$script:NavFor = @{ home = 'NavHome'; auto = 'NavAuto'; settings = 'NavSettings'; stats = 'NavStats'; system = 'NavSystem' }
-$script:TabFor = @{ home = 'TabHome'; auto = 'TabAuto'; settings = 'TabSettings'; stats = 'TabStats' }
+$script:Pages = [ordered]@{ home = 'PageHome'; auto = 'PageAuto'; settings = 'PageSettings'; workshop = 'PageWorkshop'; engines = 'PageEngines'; news = 'PageNews'; stats = 'PageStats'; system = 'PageSystem' }
+$script:NavFor = @{ home = 'NavHome'; auto = 'NavAuto'; settings = 'NavSettings'; workshop = 'NavWorkshop'; engines = 'NavEngines'; news = 'NavNews'; stats = 'NavStats'; system = 'NavSystem' }
+$script:TabFor = @{ home = 'TabHome'; workshop = 'TabWorkshop'; engines = 'TabEngines'; news = 'TabNews'; settings = 'TabSettings' }
 $script:Switching = $false
 $script:Building = $false
 $script:Page = 'home'
@@ -5117,6 +5501,13 @@ function Show-Page([string]$page) {
         }
         $script:Page = $page
         if ($page -eq 'stats') { Update-Stats }
+        elseif ($page -eq 'workshop') { Update-Workshop }
+        elseif ($page -eq 'engines') { Update-Engines }
+        elseif ($page -eq 'news') {
+            $script:State.newsSeenAt = [DateTimeOffset]::UtcNow.ToString('o')
+            Save-State
+            Update-News
+        }
     } finally { $script:Switching = $false }
 }
 
@@ -5159,6 +5550,19 @@ function Update-Home {
     if ($script:Pc.Disk) { $parts += T 'home.info_free' $script:Pc.Disk.FreeGB }
     if ($script:GameExe) { $parts += (Split-Path $script:GameExe -Parent) } else { $parts += T 'home.info_nogame' }
     $ui.HomeInfo.Text = [string]::Join('   |   ', $parts)
+    if ($ui.OnboardingBar) {
+        $gOk = ($script:GameExe -and (Test-GameRpfPack $script:GameExe).Ok)
+        $eOk = [bool]$script:DarnerExe
+        if ($gOk -and $eOk) {
+            $ui.OnboardingBar.Visibility = 'Collapsed'
+        } else {
+            $ui.OnboardingBar.Visibility = 'Visible'
+            $ui.OnboardStep1.Content = if ($gOk) { T 'home.step1_ok' } else { T 'home.step1_todo' }
+            $ui.OnboardStep1.Foreground = Get-Brush $(if ($gOk) { '#6EE7B7' } else { '#FFFFFF' })
+            $ui.OnboardStep2.Content = if ($eOk) { T 'home.step2_ok' } else { T 'home.step2_todo' }
+            $ui.OnboardStep2.Foreground = Get-Brush $(if ($eOk) { '#6EE7B7' } else { '#FFFFFF' })
+        }
+    }
     if (-not $script:Running -and -not $script:StatusHeld) {
         $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
     }
@@ -5311,7 +5715,7 @@ function Update-Settings {
             $fCb = New-Object Windows.Controls.CheckBox
             $fCb.Style = $win.FindResource('Check'); $fCb.Tag = $fm; $fCb.IsChecked = [bool]$fm.Enabled; $fCb.Margin = '0'
             $fSp = New-Object Windows.Controls.StackPanel
-            [void]$fSp.Children.Add((New-Text (T "mod.$($fm.Id).title") 12.5 '#FFFFFF' -Bold))
+            [void]$fSp.Children.Add((New-Text (T "mod.$($fm.Id).title") 12.5 '#FFFFFF' -Bold -Wrap))
             $fSub = if ($fm.Enabled) { T "mod.$($fm.Id).sub_on" } elseif ($fm.Installed) { T "mod.$($fm.Id).sub_off" } else { T "mod.$($fm.Id).sub_missing" }
             $fSubTb = New-Text $fSub 10.8 $(if ($fm.Enabled) { '#86EFAC' } else { '#BAC6DC' }) -Wrap
             $fSubTb.Margin = '0,2,0,0'
@@ -5474,7 +5878,7 @@ function Update-System {
     $ui.DarnerPath.Text = if ($script:DarnerExe) { $script:DarnerExe } else { T 'sys.no_darner' }
     $origin = Get-DarnerOrigin $script:DarnerExe
     $ui.DarnerOrigin.Text = Format-DarnerOrigin $origin
-    $ui.DarnerOrigin.Foreground = if ($origin -and $origin.Kind -eq 'source' -and -not $origin.Stale) { '#34D399' } else { '#FBBF24' }
+    $ui.DarnerOrigin.Foreground = if ($origin -and -not $origin.Stale) { '#34D399' } else { '#FBBF24' }
     $ui.UseSourceBuild.Visibility = if ($origin -and $origin.Kind -ne 'source' -and @(Get-SourceBuilds).Count) { 'Visible' } else { 'Collapsed' }
     # No darner.exe at all: the releases page, for a player who did not build this source, and the one the
     # browser left in Downloads or on the Desktop, which the player takes with the button.
@@ -5544,6 +5948,454 @@ function Update-System {
     }
 }
 
+function New-Badge([string]$text, [string]$bgHex, [string]$fgHex, [string]$borderHex = '#28FFFFFF') {
+    $b = New-Object Windows.Controls.Border
+    $b.CornerRadius = '6'; $b.Padding = '7,2'; $b.Margin = '6,0,0,0'; $b.BorderThickness = '1'
+    $b.Background = Get-Brush $bgHex; $b.BorderBrush = Get-Brush $borderHex; $b.VerticalAlignment = 'Center'
+    $b.Child = New-Text $text 10 $fgHex -Bold
+    $b
+}
+
+$script:ActionToastTimer = $null
+function Show-ActionToast([string]$msg) {
+    if (-not $ui.ActionToast -or -not $msg) { return }
+    $ui.ActionToastText.Text = $msg
+    $ui.ActionToast.Visibility = 'Visible'
+    if (-not $script:ActionToastTimer) {
+        $script:ActionToastTimer = New-Object Windows.Threading.DispatcherTimer
+        $script:ActionToastTimer.Interval = [TimeSpan]::FromSeconds(3.2)
+        $script:ActionToastTimer.Add_Tick({
+            $script:ActionToastTimer.Stop()
+            if ($ui.ActionToast) { $ui.ActionToast.Visibility = 'Collapsed' }
+        })
+    }
+    $script:ActionToastTimer.Stop()
+    $script:ActionToastTimer.Start()
+}
+
+function Update-Workshop {
+    if (-not $ui.WsList) { return }
+    $isFr = ([string]$script:LangTag -like 'fr*')
+    if ($ui.WsSearchHint) { $ui.WsSearchHint.Visibility = if ($ui.WsSearch.Text) { 'Collapsed' } else { 'Visible' } }
+
+    # Category filter pills (including Installed quick filter)
+    $ui.WsFilterRow.Children.Clear()
+    foreach ($cat in @('all', 'installed', 'core', 'world', 'phone', 'visual', 'gameplay', 'tools')) {
+        $p = New-Pill (T "ws.cat.$cat") ($script:WsCategory -eq $cat)
+        $p.Tag = $cat
+        $p.Add_Click({ param($s, $e) Invoke-Safe { $script:WsCategory = [string]$s.Tag; Update-Workshop } })
+        [void]$ui.WsFilterRow.Children.Add($p)
+    }
+
+    $ui.WsList.Children.Clear()
+    $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
+    $instMap = Get-WorkshopInstalledMap $vhome
+    $newsCache = Read-NewsCache
+    $modsDir = Join-Path $vhome 'mods'
+    $q = ([string]$ui.WsSearch.Text).Trim().ToLowerInvariant()
+
+    $totalOn = 0; $totalInst = 0
+    $states = @{}
+    foreach ($m in $mods) {
+        $s0 = Get-WorkshopModState $m $modsDir $repo $vhome $instMap
+        $states[$m.id] = $s0
+        if ($s0.Installed) { $totalInst++ }
+        if ($s0.Enabled) { $totalOn++ }
+    }
+    if ($ui.WsStatsText) { $ui.WsStatsText.Text = T 'ws.stats' $totalOn $totalInst $mods.Count }
+
+    $shown = 0
+    foreach ($m in $mods) {
+        $st = $states[$m.id]
+        if ($script:WsCategory -eq 'installed' -and -not $st.Installed) { continue }
+        if ($script:WsCategory -notin @('all', 'installed') -and [string]$m.category -ne $script:WsCategory) { continue }
+        $sum = if ($isFr -and $m.summaryFr) { [string]$m.summaryFr } else { [string]$m.summaryEn }
+        if ($q) {
+            $hay = ("$($m.name) $($m.id) $($m.category) $sum").ToLowerInvariant()
+            if (-not $hay.Contains($q)) { continue }
+        }
+        $shown++
+        $qid = "ws:mod:$($m.id)"
+        $busy = ($script:Install -and $script:Install.Id -eq $qid) -or $script:InstallQueue.Contains($qid)
+        $latestVer = Get-LatestFeedVersion ([string]$m.id) $newsCache
+        $hasUpdate = $false
+        if ($st.Installed -and $st.Version -and $latestVer) {
+            $hasUpdate = (Normalize-VersionTag $st.Version) -ne (Normalize-VersionTag $latestVer)
+        }
+
+        $card = New-Object Windows.Controls.Border
+        $card.Style = $win.FindResource('WsCard')
+        if ($st.Enabled) { $card.BorderBrush = Get-Brush '#48FF6B95' }
+
+        $grid = New-Object Windows.Controls.Grid
+        $grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $cRight = New-Object Windows.Controls.ColumnDefinition; $cRight.Width = 'Auto'; $grid.ColumnDefinitions.Add($cRight)
+
+        $left = New-Object Windows.Controls.StackPanel
+        $hdr = New-Object Windows.Controls.WrapPanel
+        [void]$hdr.Children.Add((New-Text ([string]$m.name) 13 '#FFFFFF' -Bold))
+        [void]$hdr.Children.Add((New-Badge (T "ws.cat.$($m.category)") '#262B3A55' '#CBD5E1'))
+        if ($st.Enabled) {
+            [void]$hdr.Children.Add((New-Badge (T 'ws.badge.on') '#2A10B981' '#6EE7B7' '#5534D399'))
+        } elseif ($st.Installed) {
+            [void]$hdr.Children.Add((New-Badge (T 'ws.badge.off') '#2A94A3B8' '#CBD5E1' '#4494A3B8'))
+        } else {
+            [void]$hdr.Children.Add((New-Badge (T 'ws.badge.missing') '#221E293B' '#94A3B8'))
+        }
+        if ($st.Installed -and $hasUpdate) {
+            [void]$hdr.Children.Add((New-Badge (T 'ws.badge.update_avail' $latestVer) '#48F43F7A' '#FFD1DC' '#88FF6B95'))
+        } elseif ($st.Installed -and $st.Version) {
+            [void]$hdr.Children.Add((New-Badge (T 'ws.badge.uptodate' $st.Version) '#2610B981' '#A7F3D0' '#4434D399'))
+        } elseif ($latestVer) {
+            [void]$hdr.Children.Add((New-Badge $latestVer '#221E293B' '#CBD5E1'))
+        }
+        [void]$left.Children.Add($hdr)
+
+        $sumTb = New-Text $sum 11.5 '#D5DFEE' -Wrap
+        $sumTb.Margin = '0,4,12,0'
+        [void]$left.Children.Add($sumTb)
+
+        if ($m.deps -and $m.deps.Count -gt 0) {
+            $depTb = New-Text (T 'ws.deps' (($m.deps) -join ', ')) 10.2 '#94A3B8' -Wrap
+            $depTb.Margin = '0,3,0,0'
+            [void]$left.Children.Add($depTb)
+        }
+        [void]$grid.Children.Add($left)
+
+        $right = New-Object Windows.Controls.StackPanel
+        $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
+        [Windows.Controls.Grid]::SetColumn($right, 1)
+
+        if ($st.Installed -and $m.toggleable) {
+            $cb = New-Object Windows.Controls.CheckBox
+            $cb.Style = $win.FindResource('Switch'); $cb.IsChecked = [bool]$st.Enabled; $cb.Margin = '0,0,10,0'
+            $cb.Tag = $m
+            $cb.Add_Click({ param($s, $e) Invoke-Safe {
+                $mod = $s.Tag; $want = [bool]$s.IsChecked
+                if ($script:Running) {
+                    $s.IsChecked = -not $want
+                    [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
+                    return
+                }
+                [void](Set-WorkshopModEnabled $mod (Join-Path $vhome 'mods') $repo $vhome $want)
+                $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+                $shortName = ([string]$mod.name -replace '\s*\(.*$', '')
+                Show-ActionToast (T $(if ($want) { 'ws.toast_on' } else { 'ws.toast_off' }) $shortName)
+                Update-All
+            } })
+            [void]$right.Children.Add($cb)
+        }
+
+        $btn = New-Object Windows.Controls.Button
+        $btn.Style = $win.FindResource($(if (-not $st.Installed -or $hasUpdate) { 'Primary' } else { 'Ghost' }))
+        $btn.Content = if ($busy) { T 'install.working' } elseif ($st.Installed) { T 'ws.btn.update' } else { T 'ws.btn.install' ([int]$m.sizeMB) }
+        $btn.IsEnabled = -not $busy
+        $btn.Margin = '0,0,6,0'; $btn.Tag = $m
+        $btn.Add_Click({ param($s, $e) Invoke-Safe { [void](Start-WorkshopInstall 'mod' $s.Tag) } })
+        [void]$right.Children.Add($btn)
+
+        if ($st.Installed -and $m.installType -eq 'external-tool' -and (Test-Path -LiteralPath $st.Dir)) {
+            $dirBtn = New-Object Windows.Controls.Button
+            $dirBtn.Style = $win.FindResource('Ghost'); $dirBtn.Content = T 'ws.btn.open_dir'; $dirBtn.Margin = '0,0,6,0'; $dirBtn.Tag = $st.Dir
+            $dirBtn.Add_Click({ param($s, $e) Start-Process explorer.exe ([string]$s.Tag) })
+            [void]$right.Children.Add($dirBtn)
+        }
+
+        if ($m.url) {
+            $urlBtn = New-Object Windows.Controls.Button
+            $urlBtn.Style = $win.FindResource('Ghost'); $urlBtn.Content = T 'ws.btn.open_page'; $urlBtn.Tag = [string]$m.url
+            $urlBtn.Add_Click({ param($s, $e) Start-Process ([string]$s.Tag) })
+            [void]$right.Children.Add($urlBtn)
+        }
+
+        [void]$grid.Children.Add($right)
+        $card.Child = $grid
+        [void]$ui.WsList.Children.Add($card)
+    }
+    if ($shown -eq 0) {
+        $empty = New-Text (T 'ws.empty') 12 '#94A3B8'
+        $empty.Margin = '4,12,0,0'
+        [void]$ui.WsList.Children.Add($empty)
+    }
+}
+
+function Start-ExternalEngine($eng, $st) {
+    if (-not $eng) { return }
+    if ($eng.launchMode -eq 'liquid-native') {
+        Show-Page 'home'
+        Start-Game
+        return
+    }
+    if (-not $st -or -not $st.Installed -or -not (Test-Path -LiteralPath $st.Exe -PathType Leaf)) {
+        [void](Start-WorkshopInstall 'engine' $eng)
+        return
+    }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $st.Exe
+        $psi.WorkingDirectory = $st.Dir
+        $psi.UseShellExecute = $true
+        if ($eng.launchMode -eq 'darner-cli' -and $script:GameExe) {
+            $psi.Arguments = "run `"$($script:GameExe)`" --execute --console series-x"
+        }
+        [void][System.Diagnostics.Process]::Start($psi)
+    } catch {
+        Show-Message (T 'eng.launch_err' $_.Exception.Message) 'Warning'
+    }
+}
+
+function Update-Engines {
+    if (-not $ui.EngList) { return }
+    $isFr = ([string]$script:LangTag -like 'fr*')
+    $engines = @(Get-WorkshopCatalog 'engine' $vhome $repo)
+    $instMap = Get-WorkshopInstalledMap $vhome
+    $recId = Get-RecommendedEngineId $script:Pc
+    $recEng = $engines | Where-Object { $_.id -eq $recId } | Select-Object -First 1
+
+    # Hardware recommendation banner
+    $gpuName = if ($script:Pc -and $script:Pc.Gpu -and $script:Pc.Gpu.Name) { [string]$script:Pc.Gpu.Name } else { 'GPU' }
+    $vramGB = if ($script:Pc -and $script:Pc.Gpu -and $script:Pc.Gpu.VramMB) { [math]::Round($script:Pc.Gpu.VramMB / 1024.0, 1) } else { 0 }
+    $ramGB = if ($script:Pc -and $script:Pc.RamGB) { [int]$script:Pc.RamGB } else { 0 }
+    $recName = if ($recEng) { [string]$recEng.name } else { $recId }
+    $ui.EngRecText.Text = T 'eng.rec_line' $recName $gpuName $vramGB $ramGB
+    $ui.EngRecBtn.Tag = $recEng
+
+    # 12-RPF + 5-DLL game folder check
+    if (-not $script:GameExe) {
+        $ui.EngGameStatus.Text = T 'eng.game_missing'
+        $ui.EngGameStatus.Foreground = Get-Brush '#FBBF24'
+    } else {
+        $chk = Test-GameRpfPack $script:GameExe
+        if ($chk.Ok) {
+            $ui.EngGameStatus.Text = T 'eng.game_ok' $chk.FoundRpf
+            $ui.EngGameStatus.Foreground = Get-Brush '#6EE7B7'
+        } else {
+            $missCnt = $chk.MissingRpf.Count + $chk.MissingCore.Count
+            $ui.EngGameStatus.Text = T 'eng.game_warn' $chk.FoundRpf $missCnt
+            $ui.EngGameStatus.Foreground = Get-Brush '#FBBF24'
+        }
+    }
+
+    $ui.EngList.Children.Clear()
+    $newsCache = Read-NewsCache
+    foreach ($eng in $engines) {
+        $st = Get-EngineInstallState $eng $vhome $repo $instMap
+        $isRec = ([string]$eng.id -eq $recId)
+        $qid = "ws:engine:$($eng.id)"
+        $busy = ($script:Install -and $script:Install.Id -eq $qid) -or $script:InstallQueue.Contains($qid)
+        $latestVer = Get-LatestFeedVersion ([string]$eng.id) $newsCache
+        $hasUpdate = ($st.Installed -and $st.Version -and $latestVer -and ((Normalize-VersionTag $st.Version) -ne (Normalize-VersionTag $latestVer)))
+
+        $card = New-Object Windows.Controls.Border
+        $card.Style = $win.FindResource('WsCard')
+        $card.Padding = '15,12'; $card.Margin = '0,0,0,10'
+        if ($isRec) { $card.BorderBrush = Get-Brush '#77FF6B95' }
+
+        $grid = New-Object Windows.Controls.Grid
+        $grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $cRight = New-Object Windows.Controls.ColumnDefinition; $cRight.Width = 'Auto'; $grid.ColumnDefinitions.Add($cRight)
+
+        $left = New-Object Windows.Controls.StackPanel
+        $hdr = New-Object Windows.Controls.WrapPanel
+        [void]$hdr.Children.Add((New-Text ([string]$eng.name) 13.5 '#FFFFFF' -Bold))
+        if ($isRec) { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.rec') '#44F43F7A' '#FFD1DC' '#88FF6B95')) }
+        if ($eng.category -eq 'tool') { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.tool') '#3038BDF8' '#BAE6FD' '#5538BDF8')) }
+        if ($st.Installed) {
+            $bLbl = if ($eng.installType -eq 'darner-root') { T 'eng.badge.active' } elseif ($st.Version) { T 'ws.badge.uptodate' $st.Version } else { T 'eng.badge.installed' }
+            [void]$hdr.Children.Add((New-Badge $bLbl '#2A10B981' '#6EE7B7' '#5534D399'))
+            if ($hasUpdate) { [void]$hdr.Children.Add((New-Badge (T 'ws.badge.update_avail' $latestVer) '#48F43F7A' '#FFD1DC' '#88FF6B95')) }
+        } elseif ($latestVer) {
+            [void]$hdr.Children.Add((New-Badge $latestVer '#242B3A55' '#CBD5E1'))
+        }
+        [void]$left.Children.Add($hdr)
+
+        $sum = if ($isFr -and $eng.summaryFr) { [string]$eng.summaryFr } else { [string]$eng.summaryEn }
+        $sumTb = New-Text $sum 11.5 '#D5DFEE' -Wrap
+        $sumTb.Margin = '0,5,12,0'
+        [void]$left.Children.Add($sumTb)
+
+        $who = if ($isFr -and $eng.recommendedFor) { [string]$eng.recommendedFor } else { [string]$eng.recommendedForEn }
+        if ($who) {
+            $whoTb = New-Text (T 'eng.for_who' $who) 10.5 '#94A3B8' -Wrap
+            $whoTb.Margin = '0,3,12,0'
+            [void]$left.Children.Add($whoTb)
+        }
+        [void]$grid.Children.Add($left)
+
+        $right = New-Object Windows.Controls.StackPanel
+        $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
+        [Windows.Controls.Grid]::SetColumn($right, 1)
+
+        if ($st.Installed) {
+            $launchBtn = New-Object Windows.Controls.Button
+            $launchBtn.Style = $win.FindResource('Primary'); $launchBtn.Content = T 'eng.btn.launch'; $launchBtn.Margin = '0,0,6,0'
+            $launchBtn.Tag = @{ Eng = $eng; St = $st }
+            $launchBtn.Add_Click({ param($s, $e) Invoke-Safe { Start-ExternalEngine $s.Tag.Eng $s.Tag.St } })
+            [void]$right.Children.Add($launchBtn)
+        }
+
+        $instBtn = New-Object Windows.Controls.Button
+        $instBtn.Style = $win.FindResource($(if ($st.Installed) { 'Ghost' } else { 'Primary' }))
+        $instBtn.Content = if ($busy) { T 'install.working' } elseif ($st.Installed) { T 'eng.btn.update' } else { T 'eng.btn.install' ([int]$eng.sizeMB) }
+        $instBtn.IsEnabled = -not $busy; $instBtn.Margin = '0,0,6,0'; $instBtn.Tag = $eng
+        $instBtn.Add_Click({ param($s, $e) Invoke-Safe { [void](Start-WorkshopInstall 'engine' $s.Tag) } })
+        [void]$right.Children.Add($instBtn)
+
+        if ($st.Installed -and (Test-Path -LiteralPath $st.Dir)) {
+            $dirBtn = New-Object Windows.Controls.Button
+            $dirBtn.Style = $win.FindResource('Ghost'); $dirBtn.Content = T 'eng.btn.open_dir'; $dirBtn.Margin = '0,0,6,0'; $dirBtn.Tag = $st.Dir
+            $dirBtn.Add_Click({ param($s, $e) Start-Process explorer.exe ([string]$s.Tag) })
+            [void]$right.Children.Add($dirBtn)
+        }
+
+        if ($eng.url) {
+            $urlBtn = New-Object Windows.Controls.Button
+            $urlBtn.Style = $win.FindResource('Ghost'); $urlBtn.Content = T 'eng.btn.open_page'; $urlBtn.Tag = [string]$eng.url
+            $urlBtn.Add_Click({ param($s, $e) Start-Process ([string]$s.Tag) })
+            [void]$right.Children.Add($urlBtn)
+        }
+
+        [void]$grid.Children.Add($right)
+        $card.Child = $grid
+        [void]$ui.EngList.Children.Add($card)
+    }
+}
+
+function Read-NewsCache {
+    $p = Join-Path $vhome 'news-cache.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+    try { (Get-Content -LiteralPath $p -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $null }
+}
+
+function Update-NewsBadge {
+    if (-not $ui.NavNews) { return }
+    $baseLabel = T 'nav.news'
+    $cache = Read-NewsCache
+    if (-not $cache -or -not $cache.items) { $ui.NavNews.Content = $baseLabel; return }
+    $seen = [string]$script:State.newsSeenAt
+    if (-not $seen) { $ui.NavNews.Content = $baseLabel; return }
+    $newCount = 0
+    try {
+        $seenDt = [DateTimeOffset]::Parse($seen)
+        foreach ($it in $cache.items) {
+            if ($it.published) {
+                try { if ([DateTimeOffset]::Parse([string]$it.published) -gt $seenDt) { $newCount++ } } catch { }
+            }
+        }
+    } catch { }
+    $ui.NavNews.Content = if ($newCount -gt 0) { "$baseLabel ($newCount)" } else { $baseLabel }
+}
+
+function Start-NewsCheck([switch]$Force) {
+    if ($script:NewsJob) { return }
+    if ($Force -and (([DateTime]::UtcNow - $script:NewsLastRefresh).TotalSeconds -lt 15)) { return }
+    $scriptPath = Join-Path $PSScriptRoot 'get-news.ps1'
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
+    Initialize-Home
+    $cachePath = Join-Path $vhome 'news-cache.json'
+    $catDir = Join-Path $repo 'catalogs'
+    $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptPath`"", '-CachePath', "`"$cachePath`"", '-CatalogDir', "`"$catDir`"")
+    if ($Force) { $args += '-Force'; $script:NewsLastRefresh = [DateTime]::UtcNow }
+    try {
+        $proc = Start-Process -FilePath $psExe -ArgumentList $args -WindowStyle Hidden -PassThru
+        $script:NewsJob = $proc
+        if ($Force -and $ui.NewsMeta) { $ui.NewsMeta.Text = T 'news.refreshing' }
+        if ($Force -and $ui.NewsRefreshBtn) { $ui.NewsRefreshBtn.IsEnabled = $false }
+    } catch { $script:NewsJob = $null }
+}
+
+function Watch-NewsCheck {
+    if (-not $script:NewsJob) { return }
+    if (-not $script:NewsJob.HasExited) { return }
+    $script:NewsJob = $null
+    if ($ui.NewsRefreshBtn) { $ui.NewsRefreshBtn.IsEnabled = $true }
+    Update-NewsBadge
+    if ($script:Page -eq 'news') { Update-News }
+}
+
+function Update-News {
+    if (-not $ui.NewsList) { return }
+    $ui.NewsFilterRow.Children.Clear()
+    foreach ($f in @('all', 'engine', 'mod')) {
+        $p = New-Pill (T "news.cat.$f") ($script:NewsFilter -eq $f)
+        $p.Tag = $f
+        $p.Add_Click({ param($s, $e) Invoke-Safe { $script:NewsFilter = [string]$s.Tag; Update-News } })
+        [void]$ui.NewsFilterRow.Children.Add($p)
+    }
+
+    $cache = Read-NewsCache
+    if ($cache -and $cache.fetchedAt) {
+        $when = [string]$cache.fetchedAt
+        try { $when = ([DateTimeOffset]::Parse($when)).ToLocalTime().ToString('dd/MM/yyyy HH:mm') } catch { }
+        $ui.NewsMeta.Text = T 'news.updated' $when ([int]$cache.sourcesOk) (@($cache.items).Count)
+    } else {
+        $ui.NewsMeta.Text = T 'news.never'
+    }
+
+    $ui.NewsList.Children.Clear()
+    $items = if ($cache -and $cache.items) { @($cache.items) } else { @() }
+    $shown = 0
+    foreach ($it in $items) {
+        if ($script:NewsFilter -ne 'all' -and [string]$it.kind -ne $script:NewsFilter) { continue }
+        $shown++
+        $isEng = ([string]$it.kind -eq 'engine')
+        $card = New-Object Windows.Controls.Border
+        $card.Style = $win.FindResource('WsCard')
+        if ($isEng) { $card.BorderBrush = Get-Brush '#44FF6B95' }
+
+        $grid = New-Object Windows.Controls.Grid
+        $grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $cRight = New-Object Windows.Controls.ColumnDefinition; $cRight.Width = 'Auto'; $grid.ColumnDefinitions.Add($cRight)
+
+        $left = New-Object Windows.Controls.StackPanel
+        $hdr = New-Object Windows.Controls.WrapPanel
+        $kindBg = if ($isEng) { '#40F43F7A' } else { '#300EA5E9' }
+        $kindFg = if ($isEng) { '#FFD1DC' } else { '#BAE6FD' }
+        $b = New-Badge (T "news.kind.$($it.kind)") $kindBg $kindFg
+        $b.Margin = '0,0,8,0'
+        [void]$hdr.Children.Add($b)
+        [void]$hdr.Children.Add((New-Text ([string]$it.sourceName) 12.5 '#FFFFFF' -Bold))
+        if ($it.version) {
+            [void]$hdr.Children.Add((New-Badge ([string]$it.version) '#2A10B981' '#A7F3D0' '#4434D399'))
+        }
+        $dtStr = ''
+        if ($it.published) { try { $dtStr = ([DateTimeOffset]::Parse([string]$it.published)).ToLocalTime().ToString('dd/MM/yyyy') } catch { $dtStr = [string]$it.published } }
+        if ($dtStr) {
+            $dtTb = New-Text ("  |  " + $dtStr) 11 '#94A3B8'
+            $dtTb.VerticalAlignment = 'Center'
+            [void]$hdr.Children.Add($dtTb)
+        }
+        [void]$left.Children.Add($hdr)
+
+        $tTb = New-Text ([string]$it.title) 12 '#F8FAFC' -Bold -Wrap
+        $tTb.Margin = '0,4,12,0'
+        [void]$left.Children.Add($tTb)
+
+        if ($it.summary) {
+            $sTb = New-Text ([string]$it.summary) 11 '#B6C3D8' -Wrap
+            $sTb.Margin = '0,3,12,0'
+            [void]$left.Children.Add($sTb)
+        }
+        [void]$grid.Children.Add($left)
+
+        if ($it.url) {
+            $btn = New-Object Windows.Controls.Button
+            $btn.Style = $win.FindResource('Ghost'); $btn.Content = T 'news.open'; $btn.VerticalAlignment = 'Center'; $btn.Tag = [string]$it.url
+            $btn.Add_Click({ param($s, $e) Start-Process ([string]$s.Tag) })
+            [Windows.Controls.Grid]::SetColumn($btn, 1)
+            [void]$grid.Children.Add($btn)
+        }
+        $card.Child = $grid
+        [void]$ui.NewsList.Children.Add($card)
+    }
+    if ($shown -eq 0) {
+        $empty = New-Text (T 'news.empty') 12 '#94A3B8'
+        $empty.Margin = '4,12,0,0'
+        [void]$ui.NewsList.Children.Add($empty)
+    }
+    Update-NewsBadge
+}
+
 function Set-Language([string]$tag) {
     $script:State.language = $tag
     Save-State
@@ -5559,6 +6411,10 @@ function Update-All {
     $script:Building = $true
     try { Update-System } finally { $script:Building = $false }
     if ($script:Page -eq 'stats') { Update-Stats }
+    if ($script:Page -eq 'workshop') { Update-Workshop }
+    if ($script:Page -eq 'engines') { Update-Engines }
+    if ($script:Page -eq 'news') { Update-News }
+    Update-NewsBadge
     Update-InstallUi
     if ($ui.TopCinema) { $ui.TopCinema.ToolTip = T 'home.cinema_tip' }
     if ($ui.TopPreview) { $ui.TopPreview.ToolTip = T 'home.preview_tip' }
@@ -5997,6 +6853,33 @@ $ui.InstallMissing.Add_Click({ Invoke-Safe { [void](Start-Install @(Get-MissingC
 $ui.AutoUpdate.Add_Click({ $script:State.autoUpdate = [bool]$ui.AutoUpdate.IsChecked; Save-State })
 $ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update } })
 $ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
+if ($ui.WsSearch) { $ui.WsSearch.Add_TextChanged({ Invoke-Safe { Update-Workshop } }) }
+if ($ui.WsOpenModsDir) { $ui.WsOpenModsDir.Add_Click({ Invoke-Safe { $d = Join-Path $vhome 'mods'; New-Item -ItemType Directory -Force $d | Out-Null; Start-Process explorer.exe $d } }) }
+if ($ui.EngRecBtn) {
+    $ui.EngRecBtn.Add_Click({ param($s, $e) Invoke-Safe {
+        $eng = $s.Tag
+        if (-not $eng) { return }
+        $st = Get-EngineInstallState $eng $vhome $repo (Get-WorkshopInstalledMap $vhome)
+        if ($st.Installed) { Start-ExternalEngine $eng $st } else { [void](Start-WorkshopInstall 'engine' $eng) }
+    } })
+}
+if ($ui.EngPickGame) {
+    $ui.EngPickGame.Add_Click({ Invoke-Safe {
+        $picked = Pick-File (T 'pick.game') 'game_scarlett_master.exe|game_scarlett_master.exe|*.exe|*.exe' $(if ($script:GameExe) { Split-Path $script:GameExe -Parent } else { $null })
+        if ($picked) {
+            $script:GameExe = $picked; $script:State.exe = $picked; Save-State
+            Update-Pc; Update-All; Update-Engines
+        }
+    } })
+}
+if ($ui.NewsRefreshBtn) { $ui.NewsRefreshBtn.Add_Click({ Invoke-Safe { Start-NewsCheck -Force } }) }
+if ($ui.OnboardStep1) {
+    $ui.OnboardStep1.Add_Click({ Invoke-Safe {
+        $picked = Pick-File (T 'pick.game') 'game_scarlett_master.exe|game_scarlett_master.exe|*.exe|*.exe' $(if ($script:GameExe) { Split-Path $script:GameExe -Parent } else { $null })
+        if ($picked) { $script:GameExe = $picked; $script:State.exe = $picked; Save-State; Update-Pc; Update-All }
+    } })
+}
+if ($ui.OnboardStep2) { $ui.OnboardStep2.Add_Click({ Invoke-Safe { Show-Page 'engines' } }) }
 
 $installTimer = New-Object Windows.Threading.DispatcherTimer
 $installTimer.Interval = [TimeSpan]::FromMilliseconds(700)
@@ -6008,6 +6891,7 @@ $timer.Add_Tick({
     try {
         Watch-Game
         Watch-UpdateCheck
+        Watch-NewsCheck
         $j = $script:SizeJob
         if ($j -and $j.Handle.IsCompleted) {
             $script:SizeJob = $null
@@ -6021,7 +6905,8 @@ $timer.Add_Tick({
 # ---------------------------------------------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------------------------------------------
-$ico = Join-Path $repo 'apps\darner\darner.ico'
+$ico = Join-Path $repo 'apps\darner\launcher-gtavi.ico'
+if (-not (Test-Path -LiteralPath $ico -PathType Leaf)) { $ico = Join-Path $repo 'apps\darner\darner.ico' }
 if (Test-Path -LiteralPath $ico) { try { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $ico)) } catch { } }
 $logoPath = Join-Path $repo 'docs\darner-logo.png'
 if (Test-Path -LiteralPath $logoPath) { $ui.Logo.Source = New-Object Windows.Media.Imaging.BitmapImage (New-Object Uri $logoPath) }
@@ -6062,7 +6947,17 @@ $win.Add_ContentRendered({
         if ($script:ConfigNote) { $note = (@($script:ConfigNote, $note) | Where-Object { $_ }) -join ' ' }
         if ($note) { $ui.HomeStatus.Text = $note; $script:StatusHeld = $true }
         if ($updNote) { Show-UpdateToast 'done' $updNote }
-        Start-UpdateCheck
+        $needsStandaloneFinish = (-not (Test-Path -LiteralPath (Join-Path $repo 'Cargo.toml') -PathType Leaf)) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'update.ps1') -PathType Leaf) -and (
+            (-not (Test-Path -LiteralPath (Join-Path $repo 'Launcher-GTA-VI.exe') -PathType Leaf)) -or
+            (-not (Test-Path -LiteralPath (Join-Path $repo 'catalogs\workshop.json') -PathType Leaf)) -or
+            (-not (Test-Path -LiteralPath (Join-Path $repo 'catalogs\engines.json') -PathType Leaf))
+        )
+        if ($needsStandaloneFinish -and -not $script:Running) {
+            Start-Update
+        } else {
+            Start-UpdateCheck
+        }
+        Start-NewsCheck
     } catch {
         Set-Busy ''
         if ($Snapshot) {

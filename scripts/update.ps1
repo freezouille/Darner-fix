@@ -39,7 +39,7 @@ function Resolve-Branch([string]$asked, $old) {
 # What darner.exe is built from: a change there needs a rebuild (locales\launcher\ is the launcher's only).
 $BuildInputs = '^(apps|crates|\.cargo)\\|^locales\\[^\\]+\.json$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'
 # Files synced into a standalone Discord launcher folder (no Cargo.toml): never dumps Rust sources, never touches theme\.
-$StandaloneAllow = '^(Launcher-GTA-VI\.cmd|Darner-Launcher\.cmd|Creer-Raccourci-Bureau\.cmd|\.darner-root|apps\\darner\\darner\.ico|locales\\launcher\\[^\\]+\.json|scripts\\(launcher|update|get-[a-z0-9-]+)\.ps1)$'
+$StandaloneAllow = '^(Launcher-GTA-VI\.cmd|Darner-Launcher\.cmd|Creer-Raccourci-Bureau\.cmd|\.darner-root|apps\\darner\\(darner|launcher-gtavi)\.ico|catalogs\\[a-z0-9-]+\.json|locales\\launcher\\[^\\]+\.json|scripts\\(launcher|update|get-[a-z0-9-]+)\.ps1|scripts\\LauncherStub\.cs)$'
 
 function Get-Sha256([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 
@@ -52,7 +52,7 @@ function Read-Manifest([string]$path) {
     $exe = if ($o.exe -and ([string]$o.exe.sha256 -or [string]$o.exe.tag)) {
         @{ tag = [string]$o.exe.tag; sha = [string]$o.exe.sha; sha256 = [string]$o.exe.sha256; source = [string]$o.exe.source }
     } else { $null }
-    @{ sha = [string]$o.sha; branch = [string]$o.branch; uiBranch = [string]$o.uiBranch; built = [bool]$o.built; files = $files; exe = $exe }
+    @{ sha = [string]$o.sha; branch = [string]$o.branch; uiBranch = [string]$o.uiBranch; built = [bool]$o.built; shortcutReady = [bool]$o.shortcutReady; files = $files; exe = $exe }
 }
 
 # Copies the tree $from over $to. When $filter is set (standalone launcher folder), only matching relative paths are
@@ -265,6 +265,97 @@ function Test-ValidPe([string]$path) {
     } catch { return $false }
 }
 
+# Compiles Launcher-GTA-VI.exe locally (zero black CMD window, embedded GTA VI icon, zero Mark-of-the-Web)
+# using Windows' built-in .NET 4 csc.exe from scripts\LauncherStub.cs + apps\darner\launcher-gtavi.ico.
+function Build-LauncherExe([string]$to) {
+    $cs = Join-Path $to 'scripts\LauncherStub.cs'
+    if (-not (Test-Path -LiteralPath $cs -PathType Leaf)) { return $false }
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+        $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    }
+    if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { return $false }
+    $ico = Join-Path $to 'apps\darner\launcher-gtavi.ico'
+    if (-not (Test-Path -LiteralPath $ico -PathType Leaf)) { $ico = Join-Path $to 'apps\darner\darner.ico' }
+    $exe = Join-Path $to 'Launcher-GTA-VI.exe'
+    $tmpExe = Join-Path $to 'Launcher-GTA-VI.exe.new'
+    $cscArgs = @('/nologo', '/target:winexe', '/optimize+', "/out:$tmpExe")
+    if (Test-Path -LiteralPath $ico -PathType Leaf) { $cscArgs += "/win32icon:$ico" }
+    $cscArgs += $cs
+    try {
+        & $csc @cscArgs 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe -PathType Leaf) -and (Test-ValidPe $tmpExe)) {
+            Move-Item -LiteralPath $tmpExe -Destination $exe -Force
+            return $true
+        }
+    } catch { }
+    Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+    $false
+}
+
+# Upgrades any Desktop shortcut pointing to this folder's .cmd launcher to Launcher-GTA-VI.exe (GTA VI logo, no CMD),
+# and creates "Launcher GTA VI.lnk" once when -CreateIfMissing is set and no Desktop shortcut points here yet.
+function Sync-DesktopShortcut([string]$to, [string]$desktopDir = '', [switch]$CreateIfMissing) {
+    $res = @{ Upgraded = 0; Created = $false; HasShortcut = $false }
+    $exe = Join-Path $to 'Launcher-GTA-VI.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $res }
+    if (-not $desktopDir) { $desktopDir = [Environment]::GetFolderPath('Desktop') }
+    if (-not $desktopDir -or -not (Test-Path -LiteralPath $desktopDir -PathType Container)) { return $res }
+    $cmdMain = Join-Path $to 'Launcher-GTA-VI.cmd'
+    $cmdAlt  = Join-Path $to 'Darner-Launcher.cmd'
+    $oldIco  = Join-Path $to 'apps\darner\darner.ico'
+    $sh = $null
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        foreach ($f in @(Get-ChildItem -LiteralPath $desktopDir -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+            try {
+                $sc = $sh.CreateShortcut($f.FullName)
+                $t = [string]$sc.TargetPath
+                if (-not $t) { continue }
+                if ($t -ieq $cmdMain -or $t -ieq $cmdAlt) {
+                    $sc.TargetPath = $exe
+                    $sc.WorkingDirectory = $to
+                    $sc.IconLocation = "$exe,0"
+                    $sc.Description = 'Launcher GTA VI (Edition Liquid Glass HD)'
+                    $sc.Save()
+                    $res.Upgraded++
+                    $res.HasShortcut = $true
+                } elseif ($t -ieq $exe) {
+                    $res.HasShortcut = $true
+                    $il = ([string]$sc.IconLocation -replace ',\s*0$', '')
+                    if (-not $il -or $il -ieq $oldIco) {
+                        $sc.IconLocation = "$exe,0"
+                        $sc.Save()
+                        $res.Upgraded++
+                    }
+                }
+            } catch { }
+        }
+        if (-not $res.HasShortcut -and $CreateIfMissing) {
+            $lnk = Join-Path $desktopDir 'Launcher GTA VI.lnk'
+            if (-not (Test-Path -LiteralPath $lnk -PathType Leaf)) {
+                $sc = $sh.CreateShortcut($lnk)
+                $sc.TargetPath = $exe
+                $sc.WorkingDirectory = $to
+                $sc.IconLocation = "$exe,0"
+                $sc.Description = 'Launcher GTA VI (Edition Liquid Glass HD)'
+                $sc.Save()
+                $res.Created = $true
+                $res.HasShortcut = $true
+            }
+        }
+    } catch { }
+    if ($res.Upgraded -gt 0 -or $res.Created) {
+        try {
+            if (-not ('DarnerShellNotify' -as [type])) {
+                Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class DarnerShellNotify { [DllImport("shell32.dll")] public static extern void SHChangeNotify(uint e, uint f, IntPtr a, IntPtr b); }'
+            }
+            [DarnerShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+        } catch { }
+    }
+    $res
+}
+
 function Invoke-Update {
     if (-not $To) { $To = Split-Path $PSScriptRoot -Parent }
     $To = (Resolve-Path -LiteralPath $To).Path
@@ -282,7 +373,7 @@ function Invoke-Update {
         $latest = Get-Latest $tmp $UiBranch
         $prof = Get-BuildProfile $To
         $short = $latest.sha.Substring(0, 7)
-        $missingStandalone = $standalone -and (@('scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-dws.ps1', 'scripts\get-jfcontrols.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0
+        $missingStandalone = $standalone -and ((@('scripts\LauncherStub.cs', 'apps\darner\launcher-gtavi.ico', 'catalogs\engines.json', 'catalogs\workshop.json', 'scripts\get-workshop.ps1', 'scripts\get-news.ps1', 'scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-dws.ps1', 'scripts\get-jfcontrols.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf))
         $newFiles = -not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch -or $missingStandalone
         $owed = [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
         $exePath = Join-Path $To 'darner.exe'
@@ -358,7 +449,27 @@ function Invoke-Update {
                 Write-Host "darner.exe: $rbLabel"
             } catch { $failed = 'darner.exe is in use (is the game running?): it is replaced at the next update' }
         }
-        $m = [ordered]@{ repo = $Repo; branch = $script:Branch; uiBranch = $UiBranch; sha = $latest.sha; date = $latest.date; message = $latest.message; built = $built
+        $shortcutReady = [bool]($old -and $old.shortcutReady)
+        $launcherExeBuilt = $false
+        if ($standalone -and (Test-Path -LiteralPath (Join-Path $To 'scripts\LauncherStub.cs') -PathType Leaf)) {
+            $needStub = (-not (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf)) -or
+                        ($r.Changed -contains 'scripts\LauncherStub.cs') -or
+                        ($r.Changed -contains 'apps\darner\launcher-gtavi.ico')
+            if ($needStub) {
+                if (Build-LauncherExe $To) {
+                    $launcherExeBuilt = $true
+                    Write-Host 'Built Launcher-GTA-VI.exe (GTA VI logo, no CMD window)'
+                }
+            }
+        }
+        if ($standalone -and (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf)) {
+            $createSc = (-not $shortcutReady) -or $launcherExeBuilt
+            $scRes = Sync-DesktopShortcut $To '' -CreateIfMissing:$createSc
+            if ($scRes.Upgraded -gt 0) { Write-Host ("Desktop shortcut upgraded to Launcher-GTA-VI.exe ({0})" -f $scRes.Upgraded) }
+            if ($scRes.Created) { Write-Host 'Desktop shortcut created: Launcher GTA VI.lnk' }
+            $shortcutReady = $true
+        }
+        $m = [ordered]@{ repo = $Repo; branch = $script:Branch; uiBranch = $UiBranch; sha = $latest.sha; date = $latest.date; message = $latest.message; built = $built; shortcutReady = $shortcutReady
             kept = $r.Kept.Count; backup = $(if ($r.Kept.Count) { $backup } else { '' }); exe = $exeInfo; files = $r.Files }
         $m | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifest -Encoding UTF8
         if ($failed) { throw $failed }

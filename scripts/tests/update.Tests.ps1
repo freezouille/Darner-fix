@@ -9,7 +9,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script = Join-Path (Split-Path -Parent $here) 'update.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed') -or
+foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed', 'Test-ValidPe', 'Build-LauncherExe', 'Sync-DesktopShortcut') -or
             ($n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$BuildInputs') }, $false)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
@@ -120,6 +120,65 @@ Describe 'darner.exe from GitHub''s build' {
             $rbLiq50 = @{ source = 'github-liquid'; tag = 'v2026.12.19-nolan-opti'; sha = ('2' * 40); sha256 = ('E' * 64); size = 50MB; built = $now }
             Test-ExeOwed $rbLiq50 '' ('1' * 64) $runExe @{ source = 'gtahub'; tag = 'v2026.12.18.02'; sha256 = ('1' * 64) } | Should Be $true
             Test-ExeOwed $rbLiq50 '' ('E' * 64) $runExe @{ source = 'github-liquid'; tag = 'v2026.12.19-nolan-opti'; sha256 = ('E' * 64) } | Should Be $false
+        } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Describe 'Sync-DesktopShortcut migration for existing and new standalone installs' {
+    It 'upgrades existing .cmd shortcut to Launcher-GTA-VI.exe with embedded icon and creates one once when missing' {
+        $d = Join-Path $root 'sc-test'
+        $app = Join-Path $d 'app'
+        $desk = Join-Path $d 'desk'
+        New-Item -ItemType Directory -Force $app, $desk | Out-Null
+        try {
+            $exe = Join-Path $app 'Launcher-GTA-VI.exe'
+            $cmd = Join-Path $app 'Launcher-GTA-VI.cmd'
+            [IO.File]::WriteAllText($exe, 'MZ')
+            [IO.File]::WriteAllText($cmd, '@echo off')
+            $sh = New-Object -ComObject WScript.Shell
+
+            # Case 1: existing shortcut pointing to .cmd gets upgraded to .exe + embedded icon
+            $oldLnk = Join-Path $desk 'Launcher GTA VI.lnk'
+            $sc = $sh.CreateShortcut($oldLnk)
+            $sc.TargetPath = $cmd
+            $sc.WorkingDirectory = $app
+            $sc.IconLocation = (Join-Path $app 'apps\darner\darner.ico')
+            $sc.Save()
+
+            $r1 = Sync-DesktopShortcut $app $desk -CreateIfMissing
+            $r1.Upgraded | Should Be 1
+            $r1.Created | Should Be $false
+            $scAfter = $sh.CreateShortcut($oldLnk)
+            $scAfter.TargetPath | Should Be $exe
+            $scAfter.IconLocation | Should Be "$exe,0"
+
+            # Case 2: running again leaves it alone with no duplicate
+            $r2 = Sync-DesktopShortcut $app $desk -CreateIfMissing
+            $r2.Upgraded | Should Be 0
+            $r2.Created | Should Be $false
+            @(Get-ChildItem -LiteralPath $desk -Filter '*.lnk').Count | Should Be 1
+
+            # Case 3: fresh desktop without shortcut creates "Launcher GTA VI.lnk" when -CreateIfMissing
+            Remove-Item -LiteralPath $oldLnk -Force
+            $r3 = Sync-DesktopShortcut $app $desk -CreateIfMissing
+            $r3.Created | Should Be $true
+            (Test-Path -LiteralPath $oldLnk -PathType Leaf) | Should Be $true
+            ($sh.CreateShortcut($oldLnk)).TargetPath | Should Be $exe
+        } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'builds Launcher-GTA-VI.exe locally from scripts\LauncherStub.cs and apps\darner\launcher-gtavi.ico' {
+        $d = Join-Path $root 'stub-build'
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        New-Item -ItemType Directory -Force (Join-Path $d 'scripts'), (Join-Path $d 'apps\darner') | Out-Null
+        try {
+            Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\LauncherStub.cs') -Destination (Join-Path $d 'scripts\LauncherStub.cs') -Force
+            Copy-Item -LiteralPath (Join-Path $repoRoot 'apps\darner\launcher-gtavi.ico') -Destination (Join-Path $d 'apps\darner\launcher-gtavi.ico') -Force
+            (Build-LauncherExe $d) | Should Be $true
+            $built = Join-Path $d 'Launcher-GTA-VI.exe'
+            (Test-Path -LiteralPath $built -PathType Leaf) | Should Be $true
+            (Test-ValidPe $built) | Should Be $true
+            ((Get-Item -LiteralPath $built).Length -gt 100KB) | Should Be $true
         } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

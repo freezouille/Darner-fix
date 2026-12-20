@@ -753,6 +753,9 @@ function Set-WorkshopModEnabled($mod, [string]$modsDir, [string]$runnerDir, [str
     if ($rel.Contains('..') -or $rel.Contains(':')) { return $false }
     if ($mod.installType -in @('dll-mods', 'asi-mods', 'asi-single', 'dll-single', 'vice-living')) {
         $ok = Set-ModEnabled $modsDir $rel $enable
+        if ($ok -and $mod.companionFiles) {
+            foreach ($cp in @($mod.companionFiles)) { [void](Set-ModEnabled $modsDir ([string]$cp) $enable) }
+        }
         if ($enable -and $mod.conflictsWith) {
             foreach ($cf in @($mod.conflictsWith)) { [void](Set-ModEnabled $modsDir ([string]$cf) $false) }
         }

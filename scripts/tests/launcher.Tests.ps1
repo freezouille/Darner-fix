@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1114,6 +1114,19 @@ Describe 'F1 restarts through the launcher' {
         [IO.File]::SetLastWriteTimeUtc((Join-Path $catA 'catalogs\engines.json'), [DateTime]'2026-12-19T10:00:00Z')
         [IO.File]::SetLastWriteTimeUtc((Join-Path $catB 'catalogs\engines.json'), [DateTime]'2026-12-20T10:00:00Z')
         (@(Get-WorkshopCatalog 'engine' $catA $catB).Count) | Should Be 2
+
+        # Companion files (FasterMP/SixM: sixm.dll + sixm_host.dll) toggle together cleanly
+        $compDir = Join-Path $dir 'comp-mods'
+        New-Item -ItemType Directory -Force $compDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $compDir 'sixm.dll'), 'MZ')
+        [IO.File]::WriteAllText((Join-Path $compDir 'sixm_host.dll'), 'MZ')
+        $fakeSixm = [pscustomobject]@{ id = 'fastermp'; installType = 'dll-mods'; primaryFile = 'sixm.dll'; companionFiles = @('sixm_host.dll'); toggleable = $true }
+        (Set-WorkshopModEnabled $fakeSixm $compDir $dir $dir $false) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $compDir 'sixm.dll.disabled')) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $compDir 'sixm_host.dll.disabled')) | Should Be $true
+        (Set-WorkshopModEnabled $fakeSixm $compDir $dir $dir $true) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $compDir 'sixm.dll')) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $compDir 'sixm_host.dll')) | Should Be $true
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

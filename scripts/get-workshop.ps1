@@ -481,6 +481,12 @@ try {
             }
             $dis = Join-Path $modsDir ($item.primaryFile + '.disabled')
             if (Test-Path -LiteralPath $dis) { Remove-Item -LiteralPath $dis -Force -ErrorAction SilentlyContinue }
+            if ($item.companionFiles) {
+                foreach ($cp in @($item.companionFiles)) {
+                    $cdis = Join-Path $modsDir ([string]$cp + '.disabled')
+                    if (Test-Path -LiteralPath $cdis) { Remove-Item -LiteralPath $cdis -Force -ErrorAction SilentlyContinue }
+                }
+            }
             Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path (Join-Path $modsDir $item.primaryFile)
         }
         { $_ -in @('asi-single', 'dll-single') } {

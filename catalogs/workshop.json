@@ -143,6 +143,24 @@
       "feedUrl": "https://github.com/skicarver522/VI-Emotes/releases.atom"
     },
     {
+      "id": "spiderman-webshooters",
+      "name": "Spider-Man Web Shooters (Toiles & Balancement — Installeur)",
+      "category": "gameplay",
+      "summaryFr": "Lance-toiles Spider-Man (L1 + Flèche Droite / F8, maintenir R2 / clic gauche pour se balancer entre les gratte-ciels). Pré-installe VISE 0.9+ puis ouvre le dossier pour lancer INSTALL.cmd (fermer GTA VI, 5 Go libres requis, backup auto + UNINSTALL.cmd).",
+      "summaryEn": "Spider-Man web shooters (LB + D-Pad Right / F8, hold RT / left click to swing across skyscrapers). Pre-installs VISE 0.9+, then open the folder to run INSTALL.cmd (close GTA VI, 5 GB free required, auto backup + UNINSTALL.cmd).",
+      "provider": "github",
+      "repo": "dreddsy/GTA-6-Webshooters",
+      "assetPattern": "^WebShooters-GTA6\\.zip$",
+      "installType": "external-tool",
+      "primaryFile": "scripts/web_swing.luau",
+      "requiresViseOverlay": true,
+      "toggleable": false,
+      "deps": ["vise"],
+      "sizeMB": 57,
+      "url": "https://github.com/dreddsy/GTA-6-Webshooters/releases",
+      "feedUrl": "https://github.com/dreddsy/GTA-6-Webshooters/releases.atom"
+    },
+    {
       "id": "brians-boatworks",
       "name": "Brian's Boatworks & Marina (Bateaux Perso & Atelier Naval)",
       "category": "world",

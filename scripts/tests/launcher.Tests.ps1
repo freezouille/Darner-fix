@@ -1273,6 +1273,14 @@ Describe 'F1 restarts through the launcher' {
         ($viIni -match 'enable_overlay = true') | Should Be $true
         ($viIni -match 'frame_gen_compat = off') | Should Be $true
         ($viIni -match 'tick_hz = 30') | Should Be $true
+
+        # Spider-Man Web Shooters external-tool entry pre-installs VISE + auto-configures VISE overlay
+        $spMod = $wsCatalog | Where-Object { $_.id -eq 'spiderman-webshooters' } | Select-Object -First 1
+        $spMod | Should Not BeNullOrEmpty
+        $spMod.installType | Should Be 'external-tool'
+        ('WebShooters-GTA6.zip' -match $spMod.assetPattern) | Should Be $true
+        ($spMod.deps -contains 'vise') | Should Be $true
+        $spMod.requiresViseOverlay | Should Be $true
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

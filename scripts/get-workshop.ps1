@@ -657,6 +657,9 @@ try {
             $toolDir = Join-Path (Join-Path $To 'workshop-packages') $Id
             New-Item -ItemType Directory -Force -Path $toolDir | Out-Null
             Expand-ZipSafe -ZipPath $dlPath -DestDir $toolDir
+            if ($item.requiresViseOverlay) {
+                Enable-ViseOverlayForHud -TargetRunnerDir $RunnerDir
+            }
             Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path $toolDir
             Write-Output "Extracted $($item.name) ($tag) into $toolDir (open folder to run its setup)"
         }

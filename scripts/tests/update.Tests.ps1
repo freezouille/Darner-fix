@@ -9,7 +9,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script = Join-Path (Split-Path -Parent $here) 'update.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed', 'Test-ValidPe', 'Build-LauncherExe', 'Sync-DesktopShortcut') -or
+foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed', 'Test-ValidPe', 'Build-LauncherExe', 'Sync-DesktopShortcut', 'Format-UpdateCheckLine') -or
             ($n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$BuildInputs') }, $false)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
@@ -180,5 +180,12 @@ Describe 'Sync-DesktopShortcut migration for existing and new standalone install
             (Test-ValidPe $built) | Should Be $true
             ((Get-Item -LiteralPath $built).Length -gt 100KB) | Should Be $true
         } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'formats separate launcher fix vs optional engine check lines cleanly' {
+        (Format-UpdateCheckLine $true $false $false 'abc1234' 'fix UI' 'v1.0') | Should Be 'New: abc1234 (fix UI)'
+        (Format-UpdateCheckLine $true $false $true  'abc1234' 'fix UI' 'v2026.12.20-nolan-opti') | Should Be 'New: abc1234 (fix UI) | Engine: v2026.12.20-nolan-opti'
+        (Format-UpdateCheckLine $false $false $true 'abc1234' 'fix UI' 'v2026.12.20-nolan-opti') | Should Be 'Engine: v2026.12.20-nolan-opti'
+        (Format-UpdateCheckLine $false $false $false 'abc1234' 'fix UI' '') | Should Be ''
     }
 }

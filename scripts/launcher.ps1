@@ -3302,11 +3302,11 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         </WrapPanel>
                         <TextBlock Uid="sys.updates" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,8,0,4"/>
                         <TextBlock x:Name="VersionText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
-                        <Grid Margin="0,6,0,0">
-                          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                          <CheckBox x:Name="AutoUpdate" Style="{StaticResource Check}" Uid="sys.auto_update" VerticalAlignment="Center"/>
-                          <Button x:Name="UpdateNow" Grid.Column="1" Style="{StaticResource Ghost}" Uid="sys.update_now" Margin="8,0,0,0"/>
-                        </Grid>
+                        <CheckBox x:Name="AutoUpdate" Style="{StaticResource Check}" Uid="sys.auto_update" Margin="0,6,0,0"/>
+                        <WrapPanel Margin="0,8,0,0">
+                          <Button x:Name="UpdateNow" Style="{StaticResource Ghost}" Uid="sys.update_now" Margin="0,0,8,6"/>
+                          <Button x:Name="UpdateEngineNow" Style="{StaticResource Ghost}" Uid="sys.update_engine" Margin="0,0,8,6"/>
+                        </WrapPanel>
                         <CheckBox x:Name="BetaChannel" Style="{StaticResource Check}" Uid="sys.beta" Margin="0,8,0,0"/>
                         <TextBlock Uid="sys.beta_note" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
                         <TextBlock Uid="sys.language" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
@@ -3454,8 +3454,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
             <TextBlock x:Name="UpdateToastPct" Grid.Column="1" FontSize="11" FontWeight="SemiBold" Foreground="#EFF3FA" Margin="10,0,0,0" VerticalAlignment="Center"/>
           </Grid>
           <StackPanel x:Name="UpdateToastActions" Visibility="Collapsed" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,11,0,0">
-            <Button x:Name="UpdateToastLater" Style="{StaticResource Ghost}" Uid="update.toast_later" Padding="12,5" FontSize="11.5" Margin="0,0,8,0"/>
-            <Button x:Name="UpdateToastInstall" Style="{StaticResource Primary}" Uid="update.toast_install" Padding="15,5" FontSize="11.5"/>
+            <Button x:Name="UpdateToastLater" Style="{StaticResource Ghost}" Uid="update.toast_later" Padding="11,5" FontSize="11.5" Margin="0,0,6,0"/>
+            <Button x:Name="UpdateToastEngine" Style="{StaticResource Ghost}" Uid="update.toast_with_eng" Padding="11,5" FontSize="11.5" Margin="0,0,6,0" Visibility="Collapsed"/>
+            <Button x:Name="UpdateToastInstall" Style="{StaticResource Primary}" Uid="update.toast_install" Padding="14,5" FontSize="11.5"/>
           </StackPanel>
         </StackPanel>
       </Border>
@@ -3912,15 +3913,39 @@ $script:Version = $null
 $script:UpdateCheck = $null
 $script:UpdateCheckLog = ''
 $script:UpdateAvailable = ''
+$script:UpdateInfo = $null
+$script:UpdateMode = 'launcher'
 $script:UpdateToastTimer = $null
 $script:Updated = $false
 $launcherPath = $PSCommandPath
 
+function Parse-UpdateCheckLine([string]$raw) {
+    $res = @{ HasLauncher = $false; Launcher = ''; HasEngine = $false; Engine = '' }
+    $s = ([string]$raw).Trim()
+    if (-not $s) { return $res }
+    if ($s -match '^New:\s*(.+?)\s*\|\s*Engine:\s*(.+)$') {
+        $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
+        $res.HasEngine = $true; $res.Engine = $Matches[2].Trim()
+    } elseif ($s -match '^Engine:\s*(.+)$') {
+        $res.HasEngine = $true; $res.Engine = $Matches[1].Trim()
+    } elseif ($s -match '^New:\s*(.+?),\s*darner\.exe\s+(.+)$') {
+        $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
+        $res.HasEngine = $true; $res.Engine = $Matches[2].Trim()
+    } elseif ($s -match '^New:\s*(.+)$') {
+        $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
+    } else {
+        $res.HasLauncher = $true; $res.Launcher = $s
+    }
+    $res
+}
+
 function Read-Version { $v = Read-JsonFile $updateFile; if ($v -and $v.sha) { $v } else { $null } }
 
 function Get-UpdateJob {
-    [pscustomobject]@{ Id = 'update'; Name = (T 'update.name'); Script = 'update.ps1'; Verb = $null; To = $repo; Declined = $null
-        Extra = @('-Branch', (Get-Channel)) }
+    $extra = @('-Branch', (Get-Channel))
+    if ($script:UpdateMode -eq 'launcher') { $extra += '-LauncherOnly' }
+    elseif ($script:UpdateMode -eq 'engine') { $extra += '-EngineOnly' }
+    [pscustomobject]@{ Id = 'update'; Name = (T 'update.name'); Script = 'update.ps1'; Verb = $null; To = $repo; Declined = $null; Extra = $extra }
 }
 
 # Before the first move to beta, a copy of the saves (the folder Get-DataDir names) in save-backup\<time>\, so a
@@ -3944,7 +3969,7 @@ function Set-Channel([bool]$beta) {
     if ($beta -and -not $script:State.savesBackedUp) { if (Backup-Saves) { $script:State.savesBackedUp = $true } }
     $script:State.channel = $new
     Save-State
-    if (-not $script:Running) { Start-Update } else { Update-All }
+    if (-not $script:Running) { Start-Update 'all' } else { Update-All }
 }
 
 function Hide-UpdateToast {
@@ -3962,9 +3987,23 @@ function Show-UpdateToast([string]$kind, [string]$sub = '', $pct = $null) {
     $ui.UpdateToastSub.Text = $sub
     switch ($kind) {
         'available' {
+            $info = $script:UpdateInfo
             $ui.UpdateToastDot.Fill = Get-Brush '#FF6B95'
-            $ui.UpdateToastTitle.Text = T 'update.toast_avail'
-            $ui.UpdateToastInstall.Content = T 'update.toast_install'
+            if ($info -and (-not $info.HasLauncher) -and $info.HasEngine) {
+                $ui.UpdateToastTitle.Text = T 'update.toast_eng_title' $info.Engine
+                $ui.UpdateToastSub.Text = T 'update.toast_eng_sub'
+                $ui.UpdateToastInstall.Content = T 'update.toast_install_eng'
+                if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Collapsed' }
+            } else {
+                $ui.UpdateToastTitle.Text = T 'update.toast_avail'
+                $ui.UpdateToastInstall.Content = T 'update.toast_install'
+                if ($info -and $info.HasEngine -and $info.Engine) {
+                    $ui.UpdateToastSub.Text = "$sub`n" + (T 'update.toast_eng_also' $info.Engine)
+                    if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Visible' }
+                } else {
+                    if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Collapsed' }
+                }
+            }
             $ui.UpdateToastProgRow.Visibility = 'Collapsed'
             $ui.UpdateToastActions.Visibility = 'Visible'
             $ui.UpdateToastClose.Visibility = 'Visible'
@@ -3999,6 +4038,7 @@ function Show-UpdateToast([string]$kind, [string]$sub = '', $pct = $null) {
             $ui.UpdateToastDot.Fill = Get-Brush '#F87171'
             $ui.UpdateToastTitle.Text = T 'update.toast_err'
             $ui.UpdateToastInstall.Content = T 'update.toast_retry'
+            if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Collapsed' }
             $ui.UpdateToastProgRow.Visibility = 'Collapsed'
             $ui.UpdateToastActions.Visibility = 'Visible'
             $ui.UpdateToastClose.Visibility = 'Visible'
@@ -4032,23 +4072,27 @@ function Watch-UpdateCheck {
     $p = $script:UpdateCheck
     if (-not $p -or -not $p.HasExited) { return }
     $script:UpdateCheck = $null
-    # 2: something new. Show a clear Liquid Glass notification so the player can install and track progress.
+    # 2: something new. Prioritize launcher software fixes first; engine darner.exe stays optional.
     if ($p.ExitCode -eq 2 -and -not $script:Running) {
-        $line = ''
+        $rawLine = ''
         if ($script:UpdateCheckLog -and (Test-Path -LiteralPath $script:UpdateCheckLog -PathType Leaf)) {
-            $line = ([string](Get-Content -LiteralPath $script:UpdateCheckLog -Raw -ErrorAction SilentlyContinue)).Trim()
-            if ($line -match '^New:\s*(.+)$') { $line = $Matches[1].Trim() }
+            $rawLine = ([string](Get-Content -LiteralPath $script:UpdateCheckLog -Raw -ErrorAction SilentlyContinue)).Trim()
         }
-        if (-not $line) { $line = T 'update.toast_avail_sub' }
-        $script:UpdateAvailable = $line
+        $info = Parse-UpdateCheckLine $rawLine
+        $script:UpdateInfo = $info
+        $summary = if ($info.HasLauncher) { $info.Launcher } elseif ($info.HasEngine) { "darner.exe $($info.Engine)" } else { T 'update.toast_avail_sub' }
+        $script:UpdateAvailable = $summary
         Update-Side
-        Show-UpdateToast 'available' $line
+        Sync-EcosystemNotifications
+        Show-UpdateToast 'available' $summary
     }
 }
 
-function Start-Update {
+function Start-Update([string]$mode = 'launcher') {
     if (($script:Install -and $script:Install.Id -eq 'update') -or $script:InstallQueue.Contains('update')) { return }
+    $script:UpdateMode = $mode
     $script:UpdateAvailable = ''
+    $script:UpdateInfo = $null
     $script:InstallQueue.Insert(0, 'update')
     if (-not $script:Install) { Start-NextInstall }
     Show-UpdateToast 'downloading' (T 'update.toast_starting') $null
@@ -6895,7 +6939,17 @@ if ($ui.ActionToast) {
         }
     })
 }
-if ($ui.UpdateToastInstall) { $ui.UpdateToastInstall.Add_Click({ Invoke-Safe { Start-Update } }) }
+if ($ui.UpdateToastInstall) {
+    $ui.UpdateToastInstall.Add_Click({
+        Invoke-Safe {
+            $m = if ($script:UpdateInfo) {
+                if ((-not $script:UpdateInfo.HasLauncher) -and $script:UpdateInfo.HasEngine) { 'engine' } else { 'launcher' }
+            } else { $script:UpdateMode }
+            Start-Update $m
+        }
+    })
+}
+if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Add_Click({ Invoke-Safe { Start-Update 'all' } }) }
 if ($ui.UpdateToastLater) { $ui.UpdateToastLater.Add_Click({ Hide-UpdateToast }) }
 if ($ui.UpdateToastClose) { $ui.UpdateToastClose.Add_Click({ Hide-UpdateToast }) }
 $ui.TopMin.Add_Click({ $win.WindowState = 'Minimized' })
@@ -7037,11 +7091,12 @@ $ui.DriverLink.Add_Click({ if ($ui.DriverLink.Tag) { Start-Process ([string]$ui.
 # darner.exe comes from this repository's own build (the update installs GitHub's darner.exe of the channel; README:
 # only these sources, clones with an installer are lures). Without update.ps1: that release's page.
 $ui.GetDarner.Add_Click({ Invoke-Safe {
-    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'update.ps1') -PathType Leaf) { Start-Update }
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'update.ps1') -PathType Leaf) { Start-Update 'engine' }
     else { Start-Process "https://github.com/freezouille/Darner-fix/releases/tag/latest-$(Get-Channel)" } } })
 $ui.InstallMissing.Add_Click({ Invoke-Safe { [void](Start-Install @(Get-MissingComponents $script:Pc -all | ForEach-Object Id) -Confirm) } })
 $ui.AutoUpdate.Add_Click({ $script:State.autoUpdate = [bool]$ui.AutoUpdate.IsChecked; Save-State })
-$ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update } })
+$ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update 'launcher' } })
+if ($ui.UpdateEngineNow) { $ui.UpdateEngineNow.Add_Click({ Invoke-Safe { Start-Update 'engine' } }) }
 $ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
 if ($ui.WsSearch) { $ui.WsSearch.Add_TextChanged({ Invoke-Safe { Update-Workshop } }) }
 if ($ui.WsOpenModsDir) { $ui.WsOpenModsDir.Add_Click({ Invoke-Safe { $d = Join-Path $vhome 'mods'; New-Item -ItemType Directory -Force $d | Out-Null; Start-Process explorer.exe $d } }) }
@@ -7149,7 +7204,7 @@ $win.Add_ContentRendered({
             (-not (Test-Path -LiteralPath (Join-Path $repo 'catalogs\engines.json') -PathType Leaf))
         )
         if ($needsStandaloneFinish -and -not $script:Running) {
-            Start-Update
+            Start-Update 'launcher'
         } else {
             Start-UpdateCheck
         }

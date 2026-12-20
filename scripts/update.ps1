@@ -17,7 +17,9 @@ param(
     [string]$To = '',
     [switch]$Check,
     [switch]$NoBuild,
-    [string]$Branch = ''
+    [string]$Branch = '',
+    [switch]$LauncherOnly,
+    [switch]$EngineOnly
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -394,6 +396,14 @@ function Sync-DesktopShortcut([string]$to, [string]$desktopDir = '', [switch]$Cr
     $res
 }
 
+function Format-UpdateCheckLine([bool]$newFiles, [bool]$owed, [bool]$exeNew, [string]$short, [string]$msg, [string]$rbLabel) {
+    $hasLauncher = ($newFiles -or $owed)
+    if ($hasLauncher -and $exeNew -and $rbLabel) { return "New: $short ($msg) | Engine: $rbLabel" }
+    if ($hasLauncher) { return "New: $short ($msg)" }
+    if ($exeNew) { return "Engine: $rbLabel" }
+    ''
+}
+
 function Invoke-Update {
     if (-not $To) { $To = Split-Path $PSScriptRoot -Parent }
     $To = (Resolve-Path -LiteralPath $To).Path
@@ -412,16 +422,16 @@ function Invoke-Update {
         $prof = Get-BuildProfile $To
         $short = $latest.sha.Substring(0, 7)
         $missingStandalone = $standalone -and ((@('scripts\LauncherStub.cs', 'apps\darner\launcher-gtavi.ico', 'catalogs\engines.json', 'catalogs\workshop.json', 'scripts\get-workshop.ps1', 'scripts\get-news.ps1', 'scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-dws.ps1', 'scripts\get-jfcontrols.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf))
-        $newFiles = -not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch -or $missingStandalone
-        $owed = [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
+        $newFiles = (-not $EngineOnly) -and (-not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch -or $missingStandalone)
+        $owed = (-not $LauncherOnly) -and (-not $EngineOnly) -and [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
         $exePath = Join-Path $To 'darner.exe'
         $have = if (Test-Path -LiteralPath $exePath -PathType Leaf) { Get-Sha256 $exePath } else { '' }
         $oldExe = if ($old) { $old.exe } else { $null }
-        $rb = if (-not $prof -and -not $NoBuild) { Get-ReleaseBuild $tmp $script:Branch } else { $null }
-        $exeNew = Test-ExeOwed $rb $prof $have $exePath $oldExe
+        $rb = if (-not $LauncherOnly -and -not $prof -and -not $NoBuild) { Get-ReleaseBuild $tmp $script:Branch } else { $null }
+        $exeNew = (-not $LauncherOnly) -and (Test-ExeOwed $rb $prof $have $exePath $oldExe)
         $rbLabel = Get-ReleaseLabel $rb
         if (-not $newFiles -and -not $owed -and -not $exeNew) { Write-Host "Up to date: $short ($($latest.message))"; return 0 }
-        if ($Check) { Write-Host "New: $short ($($latest.message))$(if ($exeNew) { ', darner.exe ' + $rbLabel })"; return 2 }
+        if ($Check) { Write-Host (Format-UpdateCheckLine $newFiles $owed $exeNew $short $latest.message $rbLabel); return 2 }
 
         $r = @{ Files = $(if ($old) { $old.files } else { @{} }); Changed = @(); Kept = @() }
         $backup = Join-Path $vhome ('update-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -507,7 +517,10 @@ function Invoke-Update {
             if ($scRes.Created) { Write-Host 'Desktop shortcut created: Launcher GTA VI.lnk' }
             $shortcutReady = $true
         }
-        $m = [ordered]@{ repo = $Repo; branch = $script:Branch; uiBranch = $UiBranch; sha = $latest.sha; date = $latest.date; message = $latest.message; built = $built; shortcutReady = $shortcutReady
+        $savedSha  = if ($EngineOnly -and $old -and $old.sha) { $old.sha } else { $latest.sha }
+        $savedDate = if ($EngineOnly -and $old -and $old.date) { $old.date } else { $latest.date }
+        $savedMsg  = if ($EngineOnly -and $old -and $old.message) { $old.message } else { $latest.message }
+        $m = [ordered]@{ repo = $Repo; branch = $script:Branch; uiBranch = $UiBranch; sha = $savedSha; date = $savedDate; message = $savedMsg; built = $built; shortcutReady = $shortcutReady
             kept = $r.Kept.Count; backup = $(if ($r.Kept.Count) { $backup } else { '' }); exe = $exeInfo; files = $r.Files }
         $m | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifest -Encoding UTF8
         if ($failed) { throw $failed }

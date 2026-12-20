@@ -717,7 +717,7 @@ function Get-WorkshopInstalledMap([string]$baseDir) {
 
 function Resolve-WorkshopModPaths($mod, [string]$modsDir, [string]$runnerDir, [string]$baseDir) {
     $rel = ([string]$mod.primaryFile) -replace '/', '\'
-    if ($mod.installType -in @('vise-core', 'phone-kit', 'app-dock', 'vise-luau', 'vise-pack', 'discord-rpc')) {
+    if ($mod.installType -in @('vise-core', 'phone-kit', 'app-dock', 'vise-luau', 'vise-pack', 'vise-plugin', 'discord-rpc')) {
         $active = Join-Path $runnerDir $rel
         return @{ Active = $active; Disabled = "$active.disabled"; Dir = (Split-Path $active -Parent) }
     }

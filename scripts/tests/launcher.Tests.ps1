@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Resolve-WorkshopModPaths', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1127,6 +1127,16 @@ Describe 'F1 restarts through the launcher' {
         (Set-WorkshopModEnabled $fakeSixm $compDir $dir $dir $true) | Should Be $true
         (Test-Path -LiteralPath (Join-Path $compDir 'sixm.dll')) | Should Be $true
         (Test-Path -LiteralPath (Join-Path $compDir 'sixm_host.dll')) | Should Be $true
+
+        # VISE plugin (NativeFirstPerson) resolves inside runnerDir\plugins and toggles safely
+        $plugDir = Join-Path $dir 'plugins'
+        New-Item -ItemType Directory -Force $plugDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $plugDir 'NativeFirstPerson.asi'), 'MZ')
+        $fakeNfp = [pscustomobject]@{ id = 'native-first-person'; installType = 'vise-plugin'; primaryFile = 'plugins/NativeFirstPerson.asi'; toggleable = $true }
+        (Set-WorkshopModEnabled $fakeNfp $compDir $dir $dir $false) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $plugDir 'NativeFirstPerson.asi.disabled')) | Should Be $true
+        (Set-WorkshopModEnabled $fakeNfp $compDir $dir $dir $true) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $plugDir 'NativeFirstPerson.asi')) | Should Be $true
 
         # Update check parser separates launcher software fixes from optional darner.exe updates
         $pBoth = Parse-UpdateCheckLine 'New: 4a12dac (fix UI) | Engine: v2026.12.20-nolan-opti'

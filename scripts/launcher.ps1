@@ -3548,7 +3548,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 <TextBlock x:Name="TourStepBadge" FontSize="9.5" FontWeight="Bold" Foreground="#FF6B95"/>
                 <TextBlock x:Name="TourTitle" FontSize="15.5" FontWeight="Bold" Foreground="White" Margin="0,1,0,0" TextTrimming="CharacterEllipsis"/>
               </StackPanel>
-              <Button x:Name="TourSkip" Grid.Column="2" Style="{StaticResource Ghost}" Uid="tour.skip" Padding="11,5" FontSize="11" Margin="0" VerticalAlignment="Top"/>
+              <Button x:Name="TourSkip" Grid.Column="2" Style="{StaticResource Ghost}" FocusVisualStyle="{x:Null}" Uid="tour.skip" Padding="11,5" FontSize="11" Margin="0" VerticalAlignment="Top"/>
             </Grid>
 
             <StackPanel x:Name="TourBodyWrap" Margin="0,14,0,0">
@@ -3566,8 +3566,8 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <StackPanel x:Name="TourDots" Orientation="Horizontal" VerticalAlignment="Center"/>
               <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <Button x:Name="TourPrev" Style="{StaticResource Ghost}" Uid="tour.prev" Padding="13,6" FontSize="11.5" Margin="0,0,8,0"/>
-                <Button x:Name="TourNext" Style="{StaticResource Primary}" Uid="tour.next" Padding="18,6" FontSize="12"/>
+                <Button x:Name="TourPrev" Style="{StaticResource Ghost}" FocusVisualStyle="{x:Null}" Uid="tour.prev" Padding="13,6" FontSize="11.5" Margin="0,0,8,0"/>
+                <Button x:Name="TourNext" Style="{StaticResource Primary}" FocusVisualStyle="{x:Null}" Uid="tour.next" Padding="18,6" FontSize="12"/>
               </StackPanel>
             </Grid>
           </StackPanel>

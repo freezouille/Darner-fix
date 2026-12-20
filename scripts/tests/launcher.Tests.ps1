@@ -1245,6 +1245,7 @@ Describe 'F1 restarts through the launcher' {
         $viMod = $wsCatalog | Where-Object { $_.id -eq 'vi-emotes' } | Select-Object -First 1
         $viMod | Should Not BeNullOrEmpty
         ('VI-Emotes-v1.2.1.zip' -match $viMod.assetPattern) | Should Be $true
+        ('VI-Emotes-v2.0.zip' -match $viMod.assetPattern) | Should Be $true
         ('VI-Emotes-v1.2.1-hotfix.zip' -match $viMod.assetPattern) | Should Be $false
         ('VI-Emotes-v1.2-update.zip' -match $viMod.assetPattern) | Should Be $false
         $viMod.requiresViseOverlay | Should Be $true

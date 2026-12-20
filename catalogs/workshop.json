@@ -124,10 +124,10 @@
     },
     {
       "id": "vi-emotes",
-      "name": "VI Emotes (129 Emotes Fortnite + Party Mode PNJ)",
+      "name": "VI Emotes v2 (157 Emotes Fortnite + Party Mode & Conga Line)",
       "category": "gameplay",
-      "summaryFr": "Roue de 129 emotes Fortnite avec musique synchronisée et Party Mode qui fait danser jusqu'à 500 PNJ autour de toi (maintenir Flèche Gauche / B, Triangle / Y pour les PNJ). Zéro modification des .rpf.",
-      "summaryEn": "129 Fortnite emotes with synced music and Party Mode to make up to 500 nearby NPCs dance with you (hold D-Pad Left / B, Triangle / Y for Party Mode). Zero .rpf edits.",
+      "summaryFr": "Roue de 157 emotes Fortnite avec musique synchronisée, emotes de groupe, Conga Line (R3 + Flèche Haut / C) et Party Mode jusqu'à 500 PNJ (maintenir Flèche Gauche + R3 / B). Zéro modification des .rpf.",
+      "summaryEn": "157 Fortnite emotes with synced music, group emotes, Conga Line (R3 + D-Pad Up / C), and Party Mode for up to 500 NPCs (hold D-Pad Left + R3 / B). Zero .rpf edits.",
       "provider": "github",
       "repo": "skicarver522/VI-Emotes",
       "assetPattern": "^VI-Emotes-v[0-9]+\\.[0-9]+(?:\\.[0-9]+)?\\.zip$",
@@ -137,7 +137,7 @@
       "requiresViseOverlay": true,
       "toggleable": true,
       "deps": ["vise"],
-      "sizeMB": 522,
+      "sizeMB": 567,
       "url": "https://github.com/skicarver522/VI-Emotes/releases",
       "feedUrl": "https://github.com/skicarver522/VI-Emotes/releases.atom"
     },

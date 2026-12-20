@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1093,7 +1093,7 @@ Describe 'F1 restarts through the launcher' {
 
         foreach ($lang in 'fr', 'en') {
             $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
-            foreach ($k in @('tab.workshop', 'tab.engines', 'tab.news', 'home.onboard_title', 'home.step1_ok', 'home.step1_todo', 'home.step2_ok', 'home.step2_todo', 'home.step3', 'ws.cat.installed', 'ws.stats', 'ws.badge.uptodate', 'ws.badge.update_avail', 'ws.toast_on', 'ws.toast_off', 'notif.ws_update_one', 'notif.ws_update_many', 'notif.news_one', 'notif.news_many', 'notif.bell_active', 'sys.update_engine', 'update.toast_with_eng', 'update.toast_eng_also', 'update.toast_eng_title', 'update.toast_eng_sub', 'update.toast_install_eng')) {
+            foreach ($k in @('tab.workshop', 'tab.engines', 'tab.news', 'home.onboard_title', 'home.step1_ok', 'home.step1_todo', 'home.step2_ok', 'home.step2_todo', 'home.step3', 'home.status_crashed', 'ws.cat.installed', 'ws.stats', 'ws.badge.uptodate', 'ws.badge.update_avail', 'ws.toast_on', 'ws.toast_off', 'notif.ws_update_one', 'notif.ws_update_many', 'notif.news_one', 'notif.news_many', 'notif.bell_active', 'sys.update_engine', 'sys.export_support', 'sys.export_support_ok', 'sys.backup_saves', 'sys.backup_saves_ok', 'sys.defender_excl', 'sys.defender_confirm', 'sys.defender_ok', 'update.toast_with_eng', 'update.toast_eng_also', 'update.toast_eng_title', 'update.toast_eng_sub', 'update.toast_install_eng')) {
                 $msgs.$k | Should Not BeNullOrEmpty
             }
         }
@@ -1143,6 +1143,27 @@ Describe 'F1 restarts through the launcher' {
         $pEng.HasLauncher | Should Be $false
         $pEng.HasEngine | Should Be $true
         $pEng.Engine | Should Be 'v2026.12.20-nolan-opti'
+
+        # Support ZIP bundles summary + latest play log + ViceHook crash log without touching saves
+        $supLogs = Join-Path $dir 'sup-logs'; $supMods = Join-Path $dir 'sup-mods'; $supRun = Join-Path $dir 'sup-run'
+        New-Item -ItemType Directory -Force $supLogs, $supMods, $supRun | Out-Null
+        [IO.File]::WriteAllText((Join-Path $supLogs 'darner-play-20261220-010000-1.log'), 'play log 1')
+        [IO.File]::WriteAllText((Join-Path $supMods 'ViceHook-crash.txt'), '0xC0000005')
+        [IO.File]::WriteAllText((Join-Path $supMods 'homestead-owned.tsv'), 'private save')
+        [IO.File]::WriteAllText((Join-Path $supRun 'vise.log'), 'vise ok')
+        $supZip = Join-Path $dir 'support-out.zip'
+        $cnt = Export-SupportZip $supZip $supLogs $supMods $supRun 'GPU: RTX 4080'
+        $cnt | Should Be 4
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zr = [IO.Compression.ZipFile]::OpenRead($supZip)
+        try {
+            $names = @($zr.Entries | ForEach-Object FullName)
+            ($names -contains 'system-summary.txt') | Should Be $true
+            ($names -contains 'logs/darner-play-20261220-010000-1.log') | Should Be $true
+            ($names -contains 'mods/ViceHook-crash.txt') | Should Be $true
+            ($names -contains 'runner/vise.log') | Should Be $true
+            ($names -contains 'mods/homestead-owned.tsv') | Should Be $false
+        } finally { $zr.Dispose() }
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

@@ -3299,6 +3299,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                           <Button x:Name="OpenHome" Style="{StaticResource Ghost}" Uid="sys.open_home" Margin="0,0,8,8"/>
                           <Button x:Name="OpenSettingsFile" Style="{StaticResource Ghost}" Uid="sys.open_settings" Margin="0,0,8,8"/>
                           <Button x:Name="ClearShaders" Style="{StaticResource Ghost}" Uid="sys.clear_shaders" Margin="0,0,8,8"/>
+                          <Button x:Name="ExportSupportBtn" Style="{StaticResource Ghost}" Uid="sys.export_support" Margin="0,0,8,8"/>
+                          <Button x:Name="BackupSavesBtn" Style="{StaticResource Ghost}" Uid="sys.backup_saves" Margin="0,0,8,8"/>
+                          <Button x:Name="DefenderExclBtn" Style="{StaticResource Ghost}" Uid="sys.defender_excl" Margin="0,0,8,8"/>
                         </WrapPanel>
                         <TextBlock Uid="sys.updates" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,8,0,4"/>
                         <TextBlock x:Name="VersionText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
@@ -3959,6 +3962,58 @@ function Backup-Saves {
     New-Item -ItemType Directory -Force $to | Out-Null
     Copy-Item -LiteralPath $d -Destination $to -Recurse -Force
     $to
+}
+
+# Packages privacy-safe diagnostics + recent game/mod crash logs into a compact ZIP for Discord #bug-report.
+function Export-SupportZip([string]$outZip, [string]$logsDir, [string]$modsDir, [string]$runnerDir, [string]$diagText) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $parent = Split-Path $outZip -Parent
+    if ($parent) { New-Item -ItemType Directory -Force $parent | Out-Null }
+    if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
+    $added = 0
+    $z = [IO.Compression.ZipFile]::Open($outZip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $eSum = $z.CreateEntry('system-summary.txt', [IO.Compression.CompressionLevel]::Optimal)
+        $sw = New-Object IO.StreamWriter($eSum.Open(), (New-Object Text.UTF8Encoding($false)))
+        $sw.Write($diagText)
+        $sw.Dispose()
+        $added = 1
+
+        $queue = New-Object Collections.Generic.List[object]
+        if ($logsDir -and (Test-Path -LiteralPath $logsDir -PathType Container)) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $logsDir -Filter 'darner-play-*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)) {
+                $queue.Add(@($f.FullName, "logs/$($f.Name)"))
+            }
+            foreach ($f in @(Get-ChildItem -LiteralPath $logsDir -Filter 'install-*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)) {
+                $queue.Add(@($f.FullName, "logs/$($f.Name)"))
+            }
+        }
+        foreach ($pair in @(@($modsDir, 'mods'), @($runnerDir, 'runner'))) {
+            $d = $pair[0]; $pfx = $pair[1]
+            if (-not $d -or -not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+            foreach ($pat in @('ViceHook*.log', 'ViceHook-crash.txt', 'homestead.log', 'vise.log', 'yt_music_radio.log', 'Kerosene*.log', 'SameSky*.log')) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 2)) {
+                    $queue.Add(@($f.FullName, "$pfx/$($f.Name)"))
+                }
+            }
+        }
+        $seenEntries = @{ 'system-summary.txt' = $true }
+        foreach ($it in $queue) {
+            $p = [string]$it[0]; $en = [string]$it[1]
+            if ($seenEntries.ContainsKey($en)) { continue }
+            $fi = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+            if (-not $fi -or $fi.Length -eq 0 -or $fi.Length -gt 8MB) { continue }
+            try {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $p, $en, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+                $seenEntries[$en] = $true
+                $added++
+            } catch { }
+        }
+    } finally {
+        $z.Dispose()
+    }
+    $added
 }
 
 # The Beta box: the channel changes, then the folder is brought to that branch (not while the game runs: at the
@@ -5639,7 +5694,8 @@ function Update-Home {
         }
     }
     if (-not $script:Running -and -not $script:StatusHeld) {
-        $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
+        $lastCrashed = [bool]($script:LastAnalysis -and $script:LastAnalysis.Ended -eq 'crashed')
+        $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($lastCrashed) { T 'home.status_crashed' } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
     }
     $ui.FgBig.Text = if ($p.fg -ge 2) { T 'home.fg_on' $p.fg } else { T 'home.fg_off' }
     $on = @($plan.Packs | Where-Object On).Count
@@ -7088,6 +7144,70 @@ $ui.ClearShaders.Add_Click({
         }
     }
 })
+if ($ui.ExportSupportBtn) {
+    $ui.ExportSupportBtn.Add_Click({
+        Invoke-Safe {
+            $desk = [Environment]::GetFolderPath('Desktop')
+            $outZip = Join-Path $desk ('GTA6-Support-' + (Get-Date -Format 'yyyyMMdd-HHmm') + '.zip')
+            $modsDir = Join-Path $vhome 'mods'
+            $lines = @(
+                "GTA VI Liquid Glass Launcher - Support Diagnostic"
+                "Generated : $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
+                "GPU       : $($script:Pc.Gpu.Name) ($($script:Pc.Gpu.VramMB) MB, driver $($script:Pc.Gpu.Driver))"
+                "CPU / RAM : $($script:Pc.Cpu) | $([Math]::Round($script:Pc.RamGB, 1)) GB RAM ($($script:Pc.Threads) threads)"
+                "OS        : Windows build $($script:Pc.Build)"
+                "GameExe   : $($script:GameExe)"
+                "DarnerExe : $($script:DarnerExe)"
+                "Launcher  : $($script:Version.sha) ($($script:Version.uiBranch))"
+                "Profile   : $($script:Plan.Profile.console) | $($script:Plan.Profile.res) | DLSS=$($script:Plan.Profile.dlss) | FG=$($script:Plan.Profile.fg)x $($script:Plan.Profile.fgType) | RT=$($script:Plan.Profile.rt)"
+                ""
+                "Installed Mods:"
+            )
+            foreach ($im in @(Get-InstalledMods $modsDir)) {
+                $lines += ("  [{0}] {1} ({2})" -f $(if ($im.Enabled) { 'ON ' } else { 'OFF' }), $im.FileName, $im.Version)
+            }
+            $n = Export-SupportZip $outZip $logsDir $modsDir $repo ($lines -join "`r`n")
+            Show-ActionToast (T 'sys.export_support_ok' $n) '' 5.5 '#34D399'
+            Start-Process explorer.exe -ArgumentList "/select,`"$outZip`""
+        }
+    })
+}
+if ($ui.BackupSavesBtn) {
+    $ui.BackupSavesBtn.Add_Click({
+        Invoke-Safe {
+            Set-Busy (T 'sys.backup_saves')
+            try { $dst = Backup-Saves } finally { Set-Busy '' }
+            if ($dst) {
+                Show-ActionToast (T 'sys.backup_saves_ok') '' 5.0 '#34D399'
+                Open-Path $dst
+            } else {
+                Show-Message (T 'sys.backup_saves_empty') 'Information'
+            }
+        }
+    })
+}
+if ($ui.DefenderExclBtn) {
+    $ui.DefenderExclBtn.Add_Click({
+        Invoke-Safe {
+            $modsDir = Join-Path $vhome 'mods'
+            New-Item -ItemType Directory -Force $modsDir | Out-Null
+            if ([Windows.MessageBox]::Show($win, (T 'sys.defender_confirm' $repo $modsDir), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return }
+            $p1 = $repo.Replace("'", "''")
+            $p2 = $modsDir.Replace("'", "''")
+            $cmd = "Add-MpPreference -ExclusionPath @('$p1','$p2')"
+            try {
+                $pr = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+                if ($pr -and $pr.ExitCode -eq 0) {
+                    Show-ActionToast (T 'sys.defender_ok') '' 5.0 '#34D399'
+                } else {
+                    Show-Message (T 'sys.defender_err') 'Warning'
+                }
+            } catch {
+                Show-Message (T 'sys.defender_err') 'Information'
+            }
+        }
+    })
+}
 
 $ui.DriverLink.Add_Click({ if ($ui.DriverLink.Tag) { Start-Process ([string]$ui.DriverLink.Tag) } })
 # darner.exe comes from this repository's own build (the update installs GitHub's darner.exe of the channel; README:

@@ -553,10 +553,10 @@ function Find-Sdl3([string]$darnerDir, [string]$gameDir) {
 function Get-FeaturedMods([string]$modsDir) {
     $hasVh = [bool]($modsDir -and (Test-Path -LiteralPath (Join-Path $modsDir 'ViceHook.dll') -PathType Leaf))
     $defs = @(
-        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead v0.2.0-rc.20 — Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
-        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky v0.3.1 — Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n"; ConflictsWith = @('DynamicWeatherSeasons.asi') }
-        @{ Id = 'dws'; FileName = 'DynamicWeatherSeasons.asi'; Name = 'Dynamic Weather & Seasons v0.7.0 — Snow & Seasons (kGierek)'; Script = 'get-dws.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @('SameSky.asi') }
-        @{ Id = 'jfcontrols'; FileName = 'native_input.dll'; Name = 'JF PC Native Controls v1.3.0 — Keyboard & Mouse (jfmmm)'; Script = 'get-jfcontrols.ps1'; MB = 2; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
+        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead — Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
+        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky — Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n"; ConflictsWith = @('DynamicWeatherSeasons.asi') }
+        @{ Id = 'dws'; FileName = 'DynamicWeatherSeasons.asi'; Name = 'Dynamic Weather & Seasons — Snow & Seasons (kGierek)'; Script = 'get-dws.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @('SameSky.asi') }
+        @{ Id = 'jfcontrols'; FileName = 'native_input.dll'; Name = 'JF PC Native Controls — Keyboard & Mouse (jfmmm)'; Script = 'get-jfcontrols.ps1'; MB = 2; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
     )
     $out = @()
     foreach ($d in $defs) {
@@ -1558,6 +1558,11 @@ function Get-Packs($pc, $profile) {
             Why = T 'pack.sharpener.why'; Recommended = $false
             Set = [ordered]@{ DARNER_SHARPENER = 'cas' } })
 
+        # Forced 16x anisotropic filtering on dynamic console samplers (PR #945): opt-in, crisp roads/ground.
+        $packs.Add([pscustomobject]@{ Id = 'aniso_16x'; Title = T 'pack.aniso_16x.title'; Sub = T 'pack.aniso_16x.sub'
+            Why = T 'pack.aniso_16x.why'; Recommended = $false
+            Set = [ordered]@{ DARNER_ANISO = '16' } })
+
         # Non-blocking pipeline wait cap (8 ms) + smart PSO preload tier (auto: drawn + shadows, avoids 89k stall).
         $packs.Add([pscustomobject]@{ Id = 'pipeline_cap'; Title = T 'pack.pipeline_cap.title'; Sub = T 'pack.pipeline_cap.sub'
             Why = T 'pack.pipeline_cap.why'; Recommended = $true
@@ -2124,7 +2129,11 @@ function Format-Analysis($a) {
 # play-nvidia.ps1, darner-<name>-* from others), the names from before the rename, and benches'.
 function Get-RunLogs {
     @(Get-ChildItem -LiteralPath $logsDir -Filter '*.log' -File -ErrorAction SilentlyContinue |
-        Where-Object { ($_.Name -like 'darner-*' -or $_.Name -like 'victory-*' -or $_.Name -like 'bench-*') -and $_.Name -notlike 'darner-preload-*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 300)
+        Where-Object {
+            ($_.Name -like 'darner-*' -or $_.Name -like 'victory-*' -or $_.Name -like 'bench-*') -and
+            $_.Name -notlike '*.err.log' -and
+            $_.Name -notmatch '^darner-(preload|diag|homestead|sdl3|test)-'
+        } | Sort-Object LastWriteTime -Descending | Select-Object -First 300)
 }
 
 # After a run: what to change for the next one, from what its log says. Notes for the player, in order.
@@ -3332,10 +3341,11 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                     <TextBlock Uid="ws.sub" FontSize="12" Foreground="#DCE3F0" TextWrapping="Wrap" Margin="0,0,0,6"/>
                     <TextBlock x:Name="WsStatsText" FontSize="11" FontWeight="SemiBold" Foreground="#86EFAC" Margin="0,0,0,8"/>
                     <Grid Margin="0,0,0,8">
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                       <TextBox x:Name="WsSearch" Padding="10,7" FontSize="12"/>
                       <TextBlock x:Name="WsSearchHint" Uid="ws.search_hint" FontSize="11.5" Foreground="#7A87A0" IsHitTestVisible="False" VerticalAlignment="Center" Margin="12,0,0,0"/>
-                      <Button x:Name="WsOpenModsDir" Grid.Column="1" Style="{StaticResource Ghost}" Uid="ws.btn.open_dir" Margin="8,0,0,0"/>
+                      <Button x:Name="WsUpdateAll" Grid.Column="1" Style="{StaticResource Primary}" Margin="8,0,0,0" Visibility="Collapsed"/>
+                      <Button x:Name="WsOpenModsDir" Grid.Column="2" Style="{StaticResource Ghost}" Uid="ws.btn.open_dir" Margin="8,0,0,0"/>
                     </Grid>
                     <WrapPanel x:Name="WsFilterRow" Margin="0,2,0,0"/>
                     <Border x:Name="WsProgressPanel" Visibility="Collapsed" Background="#28162138" BorderBrush="#44FF6B95" BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,8,0,0">
@@ -3534,8 +3544,8 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
       </Grid>
 
       <!-- Layer 3.5: First-Launch Interactive Guided Tour (navigates live pages behind frosted card) -->
-      <Grid x:Name="TourOverlay" Visibility="Collapsed" Opacity="0" Background="#5A05070E">
-        <Border x:Name="TourCard" Width="548" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="244,0,0,28" CornerRadius="20" Padding="22,18" Background="#F20F1526" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+      <Grid x:Name="TourOverlay" Visibility="Collapsed" Opacity="0" Background="#8C060914">
+        <Border x:Name="TourCard" Width="548" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="244,0,0,28" CornerRadius="20" Padding="22,18" Background="#FA0E1426" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
           <Border.RenderTransform><TranslateTransform x:Name="TourCardY" Y="0"/></Border.RenderTransform>
           <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="34" ShadowDepth="8" Opacity="0.65"/></Border.Effect>
           <StackPanel>
@@ -5987,6 +5997,7 @@ function Update-Settings {
         $modsDir = Join-Path $vhome 'mods'
         $featured = @(Get-FeaturedMods $modsDir)
         $featuredFiles = @($featured | ForEach-Object { $_.FileName.ToLowerInvariant() })
+        $wsInstMap = Get-WorkshopInstalledMap $vhome
         foreach ($fm in $featured) {
             $fCard = New-Object Windows.Controls.Border
             $fCard.CornerRadius = '12'; $fCard.Padding = '12,9'; $fCard.Margin = '0,0,0,8'; $fCard.BorderThickness = '1'
@@ -5998,7 +6009,12 @@ function Update-Settings {
             $fCb = New-Object Windows.Controls.CheckBox
             $fCb.Style = $win.FindResource('Check'); $fCb.Tag = $fm; $fCb.IsChecked = [bool]$fm.Enabled; $fCb.Margin = '0'
             $fSp = New-Object Windows.Controls.StackPanel
-            [void]$fSp.Children.Add((New-Text (T "mod.$($fm.Id).title") 12.5 '#FFFFFF' -Bold -Wrap))
+            $fTitle = T "mod.$($fm.Id).title"
+            if ($fm.Installed -and $wsInstMap -and $wsInstMap.mods -and $wsInstMap.mods.ContainsKey($fm.Id) -and $wsInstMap.mods[$fm.Id].version) {
+                $fVer = [string]$wsInstMap.mods[$fm.Id].version
+                if ($fTitle -match '^([^—–-]+?)\s*([—–-].*)$') { $fTitle = "$($Matches[1].Trim()) ($fVer) $($Matches[2].Trim())" } else { $fTitle = "$fTitle ($fVer)" }
+            }
+            [void]$fSp.Children.Add((New-Text $fTitle 12.5 '#FFFFFF' -Bold -Wrap))
             $fSub = if ($fm.Enabled) { T "mod.$($fm.Id).sub_on" } elseif ($fm.Installed) { T "mod.$($fm.Id).sub_off" } else { T "mod.$($fm.Id).sub_missing" }
             $fSubTb = New-Text $fSub 10.8 $(if ($fm.Enabled) { '#86EFAC' } else { '#BAC6DC' }) -Wrap
             $fSubTb.Margin = '0,2,0,0'
@@ -6286,13 +6302,32 @@ function Update-Workshop {
 
     $totalOn = 0; $totalInst = 0
     $states = @{}
+    $outdatedMods = @()
     foreach ($m in $mods) {
         $s0 = Get-WorkshopModState $m $modsDir $repo $vhome $instMap
         $states[$m.id] = $s0
-        if ($s0.Installed) { $totalInst++ }
+        if ($s0.Installed) {
+            $totalInst++
+            $pTag0 = if ($m.releaseTag -and [string]$m.releaseTag -ne 'latest') { [string]$m.releaseTag } else { '' }
+            $fe0 = if ($pTag0) { [pscustomobject]@{ sourceId = [string]$m.id; version = $pTag0; published = '' } } else { Get-LatestFeedEntry ([string]$m.id) $newsCache }
+            $df0 = if ($s0.Enabled) { $s0.Active } else { $s0.Disabled }
+            if (Test-WorkshopItemHasUpdate $true ([string]$s0.Version) ([string]$df0) $fe0) {
+                $outdatedMods += $m
+            }
+        }
         if ($s0.Enabled) { $totalOn++ }
     }
     if ($ui.WsStatsText) { $ui.WsStatsText.Text = T 'ws.stats' $totalOn $totalInst $mods.Count }
+    if ($ui.WsUpdateAll) {
+        if ($outdatedMods.Count -gt 0) {
+            $ui.WsUpdateAll.Content = T 'ws.btn.update_all' $outdatedMods.Count
+            $ui.WsUpdateAll.Tag = $outdatedMods
+            $ui.WsUpdateAll.Visibility = 'Visible'
+        } else {
+            $ui.WsUpdateAll.Tag = $null
+            $ui.WsUpdateAll.Visibility = 'Collapsed'
+        }
+    }
 
     $shown = 0
     foreach ($m in $mods) {
@@ -6447,8 +6482,15 @@ function Update-Engines {
     $vramGB = if ($script:Pc -and $script:Pc.Gpu -and $script:Pc.Gpu.VramMB) { [math]::Round($script:Pc.Gpu.VramMB / 1024.0, 1) } else { 0 }
     $ramGB = if ($script:Pc -and $script:Pc.RamGB) { [int]$script:Pc.RamGB } else { 0 }
     $recName = if ($recEng) { [string]$recEng.name } else { $recId }
+    $recShort = ($recName -replace '\s*\(.*$', '').Trim()
     $ui.EngRecText.Text = T 'eng.rec_line' $recName $gpuName $vramGB $ramGB
     $ui.EngRecBtn.Tag = $recEng
+    if ($recEng) {
+        $recSt = Get-EngineInstallState $recEng $vhome $repo $instMap
+        $ui.EngRecBtn.Content = if ($recSt.Installed) { T 'eng.rec_cta_launch' $recShort } else { T 'eng.rec_cta_install' $recShort }
+    } else {
+        $ui.EngRecBtn.Content = T 'eng.rec_cta'
+    }
 
     # 12-RPF + 5-DLL game folder check
     if (-not $script:GameExe) {
@@ -6809,13 +6851,33 @@ function Update-News {
         }
         [void]$grid.Children.Add($left)
 
+        $actions = New-Object Windows.Controls.StackPanel
+        $actions.Orientation = 'Horizontal'; $actions.VerticalAlignment = 'Center'
+        [Windows.Controls.Grid]::SetColumn($actions, 1)
+        if ($it.sourceId) {
+            $jumpBtn = New-Object Windows.Controls.Button
+            $jumpBtn.Style = $win.FindResource('Ghost')
+            $jumpBtn.Content = if ($isEng) { T 'news.open_engines' } else { T 'news.open_workshop' }
+            $jumpBtn.Margin = '0,0,6,0'
+            $jumpBtn.Tag = @{ Kind = [string]$it.kind; Name = (([string]$it.sourceName -replace '\s*\(.*$', '').Trim()) }
+            $jumpBtn.Add_Click({ param($s, $e) Invoke-Safe {
+                $t = $s.Tag
+                if ($t.Kind -eq 'engine') { Show-Page 'engines' }
+                else {
+                    $script:WsCategory = 'all'
+                    if ($ui.WsSearch) { $ui.WsSearch.Text = [string]$t.Name }
+                    Show-Page 'workshop'
+                }
+            } })
+            [void]$actions.Children.Add($jumpBtn)
+        }
         if ($it.url) {
             $btn = New-Object Windows.Controls.Button
-            $btn.Style = $win.FindResource('Ghost'); $btn.Content = T 'news.open'; $btn.VerticalAlignment = 'Center'; $btn.Tag = [string]$it.url
+            $btn.Style = $win.FindResource('Ghost'); $btn.Content = T 'news.open'; $btn.Tag = [string]$it.url
             $btn.Add_Click({ param($s, $e) Start-Process ([string]$s.Tag) })
-            [Windows.Controls.Grid]::SetColumn($btn, 1)
-            [void]$grid.Children.Add($btn)
+            [void]$actions.Children.Add($btn)
         }
+        [void]$grid.Children.Add($actions)
         $card.Child = $grid
         [void]$ui.NewsList.Children.Add($card)
     }
@@ -7397,6 +7459,21 @@ $ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update 'launcher' } })
 if ($ui.UpdateEngineNow) { $ui.UpdateEngineNow.Add_Click({ Invoke-Safe { Start-Update 'engine' } }) }
 $ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
 if ($ui.WsSearch) { $ui.WsSearch.Add_TextChanged({ Invoke-Safe { Update-Workshop } }) }
+if ($ui.WsUpdateAll) {
+    $ui.WsUpdateAll.Add_Click({ param($s, $e) Invoke-Safe {
+        $list = @($s.Tag)
+        if (-not $list.Count) { return }
+        if ($script:Running) {
+            [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $queued = 0
+        foreach ($m in $list) {
+            if (Start-WorkshopInstall 'mod' $m) { $queued++ }
+        }
+        if ($queued -gt 0) { Show-ActionToast (T 'ws.toast_update_all' $queued) 'workshop' 4.2 '#FF6B95' }
+    } })
+}
 if ($ui.WsOpenModsDir) { $ui.WsOpenModsDir.Add_Click({ Invoke-Safe { $d = Join-Path $vhome 'mods'; New-Item -ItemType Directory -Force $d | Out-Null; Start-Process explorer.exe $d } }) }
 if ($ui.EngRecBtn) {
     $ui.EngRecBtn.Add_Click({ param($s, $e) Invoke-Safe {

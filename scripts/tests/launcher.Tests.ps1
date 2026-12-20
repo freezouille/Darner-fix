@@ -1181,7 +1181,7 @@ Describe 'F1 restarts through the launcher' {
         (($tourSteps | ForEach-Object Page) -join ',') | Should Be 'home,engines,workshop,settings,news,system'
         foreach ($lang in 'fr', 'en') {
             $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
-            foreach ($tk in @('sys.replay_tour', 'tour.badge', 'tour.skip', 'tour.prev', 'tour.next', 'tour.done')) {
+            foreach ($tk in @('sys.replay_tour', 'tour.badge', 'tour.skip', 'tour.prev', 'tour.next', 'tour.done', 'ws.btn.update_all', 'ws.toast_update_all', 'eng.rec_cta_launch', 'eng.rec_cta_install', 'news.open_workshop', 'news.open_engines', 'pack.aniso_16x.title', 'pack.aniso_16x.sub', 'pack.aniso_16x.why')) {
                 $msgs.$tk | Should Not BeNullOrEmpty
             }
             foreach ($ts in $tourSteps) {
@@ -1190,6 +1190,45 @@ Describe 'F1 restarts through the launcher' {
                 $msgs.($ts.TipKey)   | Should Not BeNullOrEmpty
             }
         }
+
+        # Get-RunLogs excludes .err.log and diagnostic logs while keeping real play logs
+        $oldLogs2 = $logsDir
+        $fltLogs = Join-Path $dir 'flt-logs'
+        New-Item -ItemType Directory -Force $fltLogs | Out-Null
+        foreach ($fn in @('darner-play-20261220-033211-17068.log', 'darner-preload-20261220-024625-1.log', 'darner-diag-20261219.log', 'darner-homestead-test-20261219.log', 'darner-sdl3-check-20261219.err.log', 'darner-play-20261220-033211-17068.err.log')) {
+            [IO.File]::WriteAllText((Join-Path $fltLogs $fn), 'x')
+        }
+        $logsDir = $fltLogs
+        $keptRuns = @(Get-RunLogs)
+        $keptRuns.Count | Should Be 1
+        $keptRuns[0].Name | Should Be 'darner-play-20261220-033211-17068.log'
+        $logsDir = $oldLogs2
+
+        # get-news.ps1 strips control/replacement chars and resolves real version from latest-liquid rolling tags
+        $nsAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\get-news.ps1'), [ref]$tokens, [ref]$errors)
+        foreach ($nfn in $nsAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Convert-HtmlToPlain', 'Extract-VersionTag') }, $false)) {
+            . ([scriptblock]::Create($nfn.Extent.Text))
+        }
+        (Convert-HtmlToPlain ("Build (" + [char]0x0B + "2026.12.20-opti2" + [char]0xFFFD + ")")) | Should Be 'Build ( 2026.12.20-opti2 )'
+        (Extract-VersionTag 'Darner Liquid Optimized (v2026.12.20-opti2)' 'https://github.com/freezouille/Darner-fix/releases/tag/latest-liquid') | Should Be 'v2026.12.20-opti2'
+        (Extract-VersionTag 'ViceHook 0.27.1' 'https://github.com/0x000NULL/vicehook/releases/tag/v0.27.1') | Should Be 'v0.27.1'
+
+        # Pack aniso_16x (PR #945) is exposed opt-in when darner.exe supports DARNER_ANISO
+        $fakeAniso = Join-Path $dir 'fake-darner-aniso.exe'
+        [IO.File]::WriteAllText($fakeAniso, 'DARNER_UPSCALER DARNER_FRAME_GENERATION DARNER_ANISO')
+        $script:DarnerExe = $fakeAniso
+        $script:State = @{ packs = @{}; auto = $true }
+        $anPc = [pscustomobject]@{
+            Vendor = 'nvidia'; Rtx = 40; HwRt = $true; DlssFiles = $true; DlssFg = $true; DlssRr = $true; FsrFiles = $true; Fsr4 = $false
+            Gpu = [pscustomobject]@{ Vendor = 'nvidia'; Name = 'RTX 4080'; BudgetMB = 15280 }; RamFreeGB = 20; CommitFreeGB = 50; Threads = 24
+        }
+        $anProf = [pscustomobject]@{ console = 'series-x'; res = '1440'; dlss = 'quality'; fg = 2; fgType = 'dlss'; fps = 30; rt = 'hardware' }
+        $anPack = @(Get-Packs $anPc $anProf | Where-Object Id -eq 'aniso_16x')
+        $anPack.Count | Should Be 1
+        $anPack[0].Usable | Should Be $true
+        $anPack[0].Recommended | Should Be $false
+        $anPack[0].Set['DARNER_ANISO'] | Should Be '16'
+        $script:DarnerExe = 'C:\nowhere\darner.exe'
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

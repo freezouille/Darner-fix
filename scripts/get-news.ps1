@@ -20,7 +20,7 @@ function Convert-HtmlToPlain {
     $s = $s -replace '(?i)</?(p|div|li|br|h[1-6]|tr)[^>]*>', ' '
     $s = $s -replace '<[^>]+>', ' '
     $s = $s -replace 'https?://\S+', ''
-    $s = $s -replace '[\r\n\t]+', ' '
+    $s = $s -replace '[\x00-\x1F\x7F\uFFFD]+', ' '
     $s = $s -replace '\s{2,}', ' '
     $s = $s.Trim()
     if ($s.Length -gt 210) {
@@ -34,13 +34,17 @@ function Convert-HtmlToPlain {
 
 function Extract-VersionTag {
     param([string]$Title, [string]$Url)
+    $urlTag = ''
     if ($Url -and $Url -match '/releases/tag/([^/?#]+)') {
-        return [Uri]::UnescapeDataString($Matches[1])
+        $urlTag = [Uri]::UnescapeDataString($Matches[1])
     }
-    if ($Title -and $Title -match '\b(v?\d+\.\d+(?:\.\d+)*(?:-[a-zA-Z0-9.]+)?)\b') {
+    if ($urlTag -and $urlTag -notmatch '^latest(?:-|$)') {
+        return $urlTag
+    }
+    if ($Title -and $Title -match '\b(v?\d+\.\d+(?:\.\d+)*(?:-[a-zA-Z0-9.-]+)?)\b') {
         return $Matches[1]
     }
-    return ''
+    return $urlTag
 }
 
 function Parse-FeedXml {

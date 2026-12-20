@@ -1,11 +1,11 @@
 # Zero-quota daily GTA VI project & mod news fetcher (ASCII only, PS 5.1 safe).
 # Uses GitHub releases.atom and gtahub.st releases.rss (0 GitHub REST API quota consumed).
-# Caches parsed entries in %LOCALAPPDATA%\darner\news-cache.json with a 24h TTL.
+# Caches parsed entries in %LOCALAPPDATA%\darner\news-cache.json with a 2h TTL.
 
 param(
     [string]$CachePath = (Join-Path (Join-Path $env:LOCALAPPDATA 'darner') 'news-cache.json'),
     [string]$CatalogDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'catalogs'),
-    [int]$MaxAgeHours = 24,
+    [int]$MaxAgeHours = 2,
     [switch]$Force,
     [switch]$OfflineParseTest
 )
@@ -156,9 +156,8 @@ function Get-FeedSources {
     if (Test-Path -LiteralPath $modPath) {
         try {
             $mData = (Get-Content -LiteralPath $modPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-            $featured = @('vise', 'homestead', 'vice-living', 'app-dock', 'kerosene', 'ofhorse', 'vicehook', 'dws', 'real-car-logos', 'dualsense-ps5', 'loronso-vise-mods')
             foreach ($m in $mData.mods) {
-                if ($m.feedUrl -and ($featured -contains $m.id)) {
+                if ($m.feedUrl) {
                     $sources += [pscustomobject]@{ id = $m.id; name = $m.name; kind = 'mod'; feedUrl = $m.feedUrl; url = $m.url }
                 }
             }
@@ -227,15 +226,33 @@ foreach ($cf in @('engines.json', 'workshop.json')) {
     }
 }
 
-$sources = Get-FeedSources $CatalogDir
+$activeCatDir = $CatalogDir
+if ((Test-Path -LiteralPath (Join-Path $localCatCache 'workshop.json')) -and (Test-Path -LiteralPath (Join-Path $localCatCache 'engines.json'))) {
+    $cTime = (Get-Item -LiteralPath (Join-Path $localCatCache 'workshop.json')).LastWriteTimeUtc
+    $bFile = Join-Path $CatalogDir 'workshop.json'
+    $bTime = if (Test-Path -LiteralPath $bFile) { (Get-Item -LiteralPath $bFile).LastWriteTimeUtc } else { [DateTime]::MinValue }
+    if ($cTime -ge $bTime) { $activeCatDir = $localCatCache }
+}
+$sources = Get-FeedSources $activeCatDir
 $all = @()
 $okCount = 0
 foreach ($src in $sources) {
     $xml = Fetch-UrlText $src.feedUrl
     if ($xml) {
-        $parsed = @(Parse-FeedXml -XmlText $xml -SourceId $src.id -SourceName $src.name -Kind $src.kind -FallbackUrl $src.url -Take 1)
-        if ($parsed.Count -gt 0) {
-            $all += $parsed
+        $candidates = @(Parse-FeedXml -XmlText $xml -SourceId $src.id -SourceName $src.name -Kind $src.kind -FallbackUrl $src.url -Take 3)
+        $picked = $null
+        foreach ($cand in $candidates) {
+            # Guard against bare annotated git tags on GitHub whose CI release assets have not been uploaded yet.
+            if ($cand.url -match '^https://github\.com/([^/]+/[^/]+)/releases/tag/([^/?#]+)' -and ([string]$cand.summary).Length -lt 60) {
+                $eaHtml = Fetch-UrlText ("https://github.com/$($Matches[1])/releases/expanded_assets/$($Matches[2])")
+                if (-not ($eaHtml -match '/releases/download/')) { continue }
+            }
+            $picked = $cand
+            break
+        }
+        if (-not $picked -and $candidates.Count -gt 0) { $picked = $candidates[0] }
+        if ($picked) {
+            $all += $picked
             $okCount++
         }
     }

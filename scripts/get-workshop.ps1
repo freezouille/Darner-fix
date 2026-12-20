@@ -69,27 +69,108 @@ function Invoke-CurlDownload {
     }
 }
 
-function Get-ReleaseInfo {
+# Parses GitHub's zero-quota expanded_assets HTML fragment into asset objects (name, browser_download_url, digest).
+function Parse-ExpandedAssetsHtml {
+    param([string]$Html)
+    $list = @()
+    if ([string]::IsNullOrWhiteSpace($Html)) { return $list }
+    $seen = @{}
+    foreach ($li in [regex]::Matches($Html, '(?is)<li\b[^>]*>.*?</li>')) {
+        $block = $li.Value
+        if ($block -match 'href="(/[^"]+/releases/download/[^"]+)"') {
+            $relHref = $Matches[1]
+            if ($seen.ContainsKey($relHref)) { continue }
+            $seen[$relHref] = $true
+            $fullUrl = 'https://github.com' + $relHref
+            $leaf = [Uri]::UnescapeDataString((Split-Path ($relHref -replace '/','\') -Leaf))
+            $dig = ''
+            if ($block -match '(sha256:[0-9a-fA-F]{64})') { $dig = $Matches[1].ToLowerInvariant() }
+            $list += [pscustomobject]@{
+                name                 = $leaf
+                browser_download_url = $fullUrl
+                digest               = $dig
+            }
+        }
+    }
+    if ($list.Count -eq 0) {
+        foreach ($m in [regex]::Matches($Html, 'href="(/[^"]+/releases/download/[^"]+)"')) {
+            $relHref = $m.Groups[1].Value
+            if ($seen.ContainsKey($relHref)) { continue }
+            $seen[$relHref] = $true
+            $list += [pscustomobject]@{
+                name                 = [Uri]::UnescapeDataString((Split-Path ($relHref -replace '/','\') -Leaf))
+                browser_download_url = 'https://github.com' + $relHref
+                digest               = ''
+            }
+        }
+    }
+    return $list
+}
+
+# Resolves the latest release that actually contains an asset matching $Item.assetPattern.
+# Uses zero-quota GitHub releases.atom + expanded_assets HTML first (immune to 60/hr API rate limits,
+# supports prerelease-only repos like SameSky, and skips fresh tags whose CI assets are not uploaded yet).
+function Resolve-ReleaseAndAsset {
     param($Item)
     $tmp = [IO.Path]::GetTempFileName()
     try {
         if ($Item.provider -eq 'gtahub') {
-            $apiUrl = "https://git.gtahub.st/api/v1/repos/$($Item.repo)/releases?limit=5"
+            $apiUrl = "https://git.gtahub.st/api/v1/repos/$($Item.repo)/releases?limit=6"
             Invoke-CurlDownload -Url $apiUrl -DestPath $tmp -Silent
             $rels = (Get-Content -LiteralPath $tmp -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-            if ($rels -is [array] -and $rels.Count -gt 0) {
-                $rel = $rels | Where-Object { -not $_.draft -and -not $_.prerelease } | Select-Object -First 1
-                if (-not $rel) { $rel = $rels[0] }
-                return $rel
+            foreach ($r in @($rels)) {
+                if (-not $r -or $r.draft) { continue }
+                $a = @($r.assets | Where-Object { $_.name -match $Item.assetPattern }) | Select-Object -First 1
+                if ($a) { return @{ Release = $r; Asset = $a; Tag = ([string]$r.tag_name) } }
             }
-            throw "No releases found on gtahub for $($Item.repo)"
-        } else {
-            $tag = if ($Item.releaseTag -and $Item.releaseTag -ne 'latest') { "tags/$($Item.releaseTag)" } else { 'latest' }
-            $apiUrl = "https://api.github.com/repos/$($Item.repo)/releases/$tag"
-            Invoke-CurlDownload -Url $apiUrl -DestPath $tmp -Silent
-            $rel = (Get-Content -LiteralPath $tmp -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-            return $rel
+            throw "No matching asset ($($Item.assetPattern)) on gtahub for $($Item.repo)"
         }
+
+        $tags = @()
+        if ($Item.releaseTag -and $Item.releaseTag -ne 'latest') {
+            $tags += [string]$Item.releaseTag
+        } else {
+            $atomUrl = "https://github.com/$($Item.repo)/releases.atom"
+            try {
+                Invoke-CurlDownload -Url $atomUrl -DestPath $tmp -Silent
+                $atomTxt = (Get-Content -LiteralPath $tmp -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+                foreach ($tm in [regex]::Matches($atomTxt, '/releases/tag/([^"&<>]+)')) {
+                    $tg = [Uri]::UnescapeDataString($tm.Groups[1].Value)
+                    if ($tg -and ($tags -notcontains $tg)) { $tags += $tg }
+                    if ($tags.Count -ge 4) { break }
+                }
+            } catch { }
+        }
+
+        foreach ($tg in $tags) {
+            try {
+                $eaUrl = "https://github.com/$($Item.repo)/releases/expanded_assets/$([Uri]::EscapeDataString($tg))"
+                Invoke-CurlDownload -Url $eaUrl -DestPath $tmp -Silent
+                $eaHtml = [IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8)
+                $assets = @(Parse-ExpandedAssetsHtml $eaHtml)
+                $a = @($assets | Where-Object { $_.name -match $Item.assetPattern }) | Select-Object -First 1
+                if ($a) {
+                    $fakeRel = [pscustomobject]@{ tag_name = $tg; assets = $assets }
+                    return @{ Release = $fakeRel; Asset = $a; Tag = $tg }
+                }
+            } catch { }
+        }
+
+        # Fallback to GitHub REST API (/releases?per_page=5 covers prereleases too)
+        $apiUrl = if ($Item.releaseTag -and $Item.releaseTag -ne 'latest') {
+            "https://api.github.com/repos/$($Item.repo)/releases/tags/$($Item.releaseTag)"
+        } else {
+            "https://api.github.com/repos/$($Item.repo)/releases?per_page=5"
+        }
+        Invoke-CurlDownload -Url $apiUrl -DestPath $tmp -Silent
+        $parsed = (Get-Content -LiteralPath $tmp -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        $candidates = if ($parsed -is [array]) { $parsed } else { @($parsed) }
+        foreach ($r in $candidates) {
+            if (-not $r -or $r.draft) { continue }
+            $a = @($r.assets | Where-Object { $_.name -match $Item.assetPattern }) | Select-Object -First 1
+            if ($a) { return @{ Release = $r; Asset = $a; Tag = ([string]$r.tag_name) } }
+        }
+        throw "No matching asset ($($Item.assetPattern)) found for $($Item.repo)"
     } finally {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     }
@@ -198,11 +279,18 @@ if ($OfflineHelperCheck) {
 
 if (-not $Id) { throw 'Missing -Id parameter' }
 
-# Load catalog (prefer cached remote catalog if valid, else bundled catalogs/)
+# Load catalog (prefer whichever of cached remote catalog or bundled catalog is newer)
 $catFile = if ($Kind -eq 'engine') { 'engines.json' } else { 'workshop.json' }
 $cachedCat = Join-Path (Join-Path $To 'catalogs') $catFile
 $bundledCat = Join-Path $CatalogDir $catFile
-$srcCat = if (Test-Path -LiteralPath $cachedCat) { $cachedCat } else { $bundledCat }
+$srcCat = $bundledCat
+if ((Test-Path -LiteralPath $cachedCat) -and (Test-Path -LiteralPath $bundledCat)) {
+    if ((Get-Item -LiteralPath $cachedCat).LastWriteTimeUtc -gt (Get-Item -LiteralPath $bundledCat).LastWriteTimeUtc) {
+        $srcCat = $cachedCat
+    }
+} elseif (Test-Path -LiteralPath $cachedCat) {
+    $srcCat = $cachedCat
+}
 if (-not (Test-Path -LiteralPath $srcCat)) { throw "Catalog not found: $srcCat" }
 
 $cat = (Get-Content -LiteralPath $srcCat -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
@@ -211,12 +299,10 @@ $item = $list | Where-Object { $_.id -eq $Id } | Select-Object -First 1
 if (-not $item) { throw "Unknown $Kind id: $Id" }
 
 Write-Output "Resolving latest release for $($item.name)..."
-$rel = Get-ReleaseInfo $item
-$tag = if ($rel.tag_name) { [string]$rel.tag_name } else { 'latest' }
-$asset = $rel.assets | Where-Object { $_.name -match $item.assetPattern } | Select-Object -First 1
-if (-not $asset) {
-    throw "No matching asset ($($item.assetPattern)) in release $tag of $($item.repo)"
-}
+$resolved = Resolve-ReleaseAndAsset $item
+$rel = $resolved.Release
+$asset = $resolved.Asset
+$tag = if ($resolved.Tag) { [string]$resolved.Tag } else { 'latest' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("lg-ws-" + $Id + "-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $work | Out-Null

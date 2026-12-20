@@ -680,17 +680,21 @@ function Get-RecommendedEngineId($pc) {
 
 function Get-WorkshopCatalog([string]$kind, [string]$baseDir, [string]$repoDir) {
     $file = if ($kind -eq 'engine') { 'engines.json' } else { 'workshop.json' }
-    $paths = @()
-    if ($baseDir) { $paths += (Join-Path (Join-Path $baseDir 'catalogs') $file) }
-    if ($repoDir) { $paths += (Join-Path (Join-Path $repoDir 'catalogs') $file) }
-    foreach ($p in $paths) {
-        if (Test-Path -LiteralPath $p -PathType Leaf) {
-            try {
-                $obj = (Get-Content -LiteralPath $p -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-                if ($kind -eq 'engine' -and $obj.engines) { return @($obj.engines) }
-                if ($kind -eq 'mod' -and $obj.mods) { return @($obj.mods) }
-            } catch { }
-        }
+    $candidates = @()
+    if ($baseDir) {
+        $p1 = Join-Path (Join-Path $baseDir 'catalogs') $file
+        if (Test-Path -LiteralPath $p1 -PathType Leaf) { $candidates += (Get-Item -LiteralPath $p1) }
+    }
+    if ($repoDir) {
+        $p2 = Join-Path (Join-Path $repoDir 'catalogs') $file
+        if (Test-Path -LiteralPath $p2 -PathType Leaf) { $candidates += (Get-Item -LiteralPath $p2) }
+    }
+    foreach ($fi in ($candidates | Sort-Object LastWriteTimeUtc -Descending)) {
+        try {
+            $obj = (Get-Content -LiteralPath $fi.FullName -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            if ($kind -eq 'engine' -and $obj.engines) { return @($obj.engines) }
+            if ($kind -eq 'mod' -and $obj.mods) { return @($obj.mods) }
+        } catch { }
     }
     @()
 }
@@ -788,14 +792,37 @@ function Normalize-VersionTag([string]$v) {
     return ($v.Trim() -replace '^[vV]', '').ToLowerInvariant()
 }
 
-function Get-LatestFeedVersion([string]$sourceId, $newsCache) {
-    if (-not $sourceId -or -not $newsCache -or -not $newsCache.items) { return '' }
+function Get-LatestFeedEntry([string]$sourceId, $newsCache) {
+    if (-not $sourceId -or -not $newsCache -or -not $newsCache.items) { return $null }
     foreach ($it in $newsCache.items) {
-        if ([string]$it.sourceId -eq $sourceId -and $it.version) {
-            return [string]$it.version
-        }
+        if ([string]$it.sourceId -eq $sourceId) { return $it }
     }
+    $null
+}
+
+function Get-LatestFeedVersion([string]$sourceId, $newsCache) {
+    $e = Get-LatestFeedEntry $sourceId $newsCache
+    if ($e -and $e.version) { return [string]$e.version }
     ''
+}
+
+function Test-WorkshopItemHasUpdate([bool]$installed, [string]$installedVer, [string]$filePath, $feedEntry) {
+    if (-not $installed -or -not $feedEntry -or -not $feedEntry.version) { return $false }
+    $latestNorm = Normalize-VersionTag ([string]$feedEntry.version)
+    if (-not $latestNorm) { return $false }
+    $curVer = $installedVer
+    if (-not $curVer -and $filePath -and (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+        try {
+            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($filePath)
+            $pv = if ($vi.ProductVersion) { [string]$vi.ProductVersion } elseif ($vi.FileVersion) { [string]$vi.FileVersion } else { '' }
+            $pv = ($pv -replace '\+.*$', '').Trim()
+            if ($pv -and $pv -ne '0.0.0.0') { $curVer = $pv }
+        } catch { }
+    }
+    if ($curVer) {
+        return ((Normalize-VersionTag $curVer) -ne $latestNorm)
+    }
+    $false
 }
 
 function Get-Pc([string]$game, [string]$darner) {
@@ -3375,10 +3402,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               </StackPanel>
             </ScrollViewer>
 
-            <!-- Subtle Action Toast (bottom-right, non-blocking) -->
-            <Border x:Name="ActionToast" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,18" CornerRadius="12" Padding="14,9" Background="#E610182B" BorderBrush="#6634D399" BorderThickness="1" IsHitTestVisible="False">
+            <!-- Subtle Action / Notification Toast (bottom-right, clickable when linked to a page) -->
+            <Border x:Name="ActionToast" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,18" CornerRadius="12" Padding="14,9" Background="#EE10182B" BorderBrush="#6634D399" BorderThickness="1" IsHitTestVisible="False">
               <StackPanel Orientation="Horizontal">
-                <Ellipse Width="7" Height="7" Fill="#34D399" Margin="0,0,9,0" VerticalAlignment="Center"/>
+                <Ellipse x:Name="ActionToastDot" Width="8" Height="8" Fill="#34D399" Margin="0,0,9,0" VerticalAlignment="Center"/>
                 <TextBlock x:Name="ActionToastText" FontSize="11.5" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center"/>
               </StackPanel>
             </Border>
@@ -5507,6 +5534,7 @@ function Show-Page([string]$page) {
             $script:State.newsSeenAt = [DateTimeOffset]::UtcNow.ToString('o')
             Save-State
             Update-News
+            Sync-EcosystemNotifications
         }
     } finally { $script:Switching = $false }
 }
@@ -5957,19 +5985,26 @@ function New-Badge([string]$text, [string]$bgHex, [string]$fgHex, [string]$borde
 }
 
 $script:ActionToastTimer = $null
-function Show-ActionToast([string]$msg) {
-    if (-not $ui.ActionToast -or -not $msg) { return }
+$script:ActionToastTarget = ''
+function Show-ActionToast([string]$msg, [string]$targetPage = '', [double]$seconds = 3.2, [string]$dotHex = '#34D399') {
+    if (-not $ui.ActionToast -or -not $msg -or $Snapshot) { return }
+    $script:ActionToastTarget = $targetPage
     $ui.ActionToastText.Text = $msg
+    if ($ui.ActionToastDot) { $ui.ActionToastDot.Fill = Get-Brush $dotHex }
+    $ui.ActionToast.BorderBrush = Get-Brush $(if ($dotHex -eq '#FF6B95') { '#88FF6B95' } elseif ($dotHex -eq '#38BDF8') { '#7738BDF8' } else { '#6634D399' })
+    $ui.ActionToast.IsHitTestVisible = [bool]$targetPage
+    $ui.ActionToast.Cursor = if ($targetPage) { [Windows.Input.Cursors]::Hand } else { [Windows.Input.Cursors]::Arrow }
     $ui.ActionToast.Visibility = 'Visible'
     if (-not $script:ActionToastTimer) {
         $script:ActionToastTimer = New-Object Windows.Threading.DispatcherTimer
-        $script:ActionToastTimer.Interval = [TimeSpan]::FromSeconds(3.2)
         $script:ActionToastTimer.Add_Tick({
             $script:ActionToastTimer.Stop()
-            if ($ui.ActionToast) { $ui.ActionToast.Visibility = 'Collapsed' }
+            $script:ActionToastTarget = ''
+            if ($ui.ActionToast) { $ui.ActionToast.Visibility = 'Collapsed'; $ui.ActionToast.IsHitTestVisible = $false }
         })
     }
     $script:ActionToastTimer.Stop()
+    $script:ActionToastTimer.Interval = [TimeSpan]::FromSeconds($seconds)
     $script:ActionToastTimer.Start()
 }
 
@@ -6017,11 +6052,10 @@ function Update-Workshop {
         $shown++
         $qid = "ws:mod:$($m.id)"
         $busy = ($script:Install -and $script:Install.Id -eq $qid) -or $script:InstallQueue.Contains($qid)
-        $latestVer = Get-LatestFeedVersion ([string]$m.id) $newsCache
-        $hasUpdate = $false
-        if ($st.Installed -and $st.Version -and $latestVer) {
-            $hasUpdate = (Normalize-VersionTag $st.Version) -ne (Normalize-VersionTag $latestVer)
-        }
+        $feedEntry = Get-LatestFeedEntry ([string]$m.id) $newsCache
+        $latestVer = if ($feedEntry -and $feedEntry.version) { [string]$feedEntry.version } else { '' }
+        $modDiskFile = if ($st.Enabled) { $st.Active } else { $st.Disabled }
+        $hasUpdate = Test-WorkshopItemHasUpdate ([bool]$st.Installed) ([string]$st.Version) ([string]$modDiskFile) $feedEntry
 
         $card = New-Object Windows.Controls.Border
         $card.Style = $win.FindResource('WsCard')
@@ -6183,8 +6217,9 @@ function Update-Engines {
         $isRec = ([string]$eng.id -eq $recId)
         $qid = "ws:engine:$($eng.id)"
         $busy = ($script:Install -and $script:Install.Id -eq $qid) -or $script:InstallQueue.Contains($qid)
-        $latestVer = Get-LatestFeedVersion ([string]$eng.id) $newsCache
-        $hasUpdate = ($st.Installed -and $st.Version -and $latestVer -and ((Normalize-VersionTag $st.Version) -ne (Normalize-VersionTag $latestVer)))
+        $feedEntry = Get-LatestFeedEntry ([string]$eng.id) $newsCache
+        $latestVer = if ($feedEntry -and $feedEntry.version) { [string]$feedEntry.version } else { '' }
+        $hasUpdate = ([string]$eng.id -ne 'darner-liquid') -and (Test-WorkshopItemHasUpdate ([bool]$st.Installed) ([string]$st.Version) ([string]$st.Exe) $feedEntry)
 
         $card = New-Object Windows.Controls.Border
         $card.Style = $win.FindResource('WsCard')
@@ -6267,24 +6302,161 @@ function Read-NewsCache {
     try { (Get-Content -LiteralPath $p -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $null }
 }
 
-function Update-NewsBadge {
-    if (-not $ui.NavNews) { return }
-    $baseLabel = T 'nav.news'
+$script:EcoModUpdates = 0
+$script:EcoEngUpdates = 0
+$script:EcoUnreadNews = 0
+
+function Sync-EcosystemNotifications([switch]$AllowToast) {
     $cache = Read-NewsCache
-    if (-not $cache -or -not $cache.items) { $ui.NavNews.Content = $baseLabel; return }
-    $seen = [string]$script:State.newsSeenAt
-    if (-not $seen) { $ui.NavNews.Content = $baseLabel; return }
-    $newCount = 0
-    try {
-        $seenDt = [DateTimeOffset]::Parse($seen)
-        foreach ($it in $cache.items) {
-            if ($it.published) {
-                try { if ([DateTimeOffset]::Parse([string]$it.published) -gt $seenDt) { $newCount++ } } catch { }
-            }
+    $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
+    $engs = @(Get-WorkshopCatalog 'engine' $vhome $repo)
+    $instMap = Get-WorkshopInstalledMap $vhome
+    $modsDir = Join-Path $vhome 'mods'
+
+    $modUpdList = @()
+    foreach ($m in $mods) {
+        $st = Get-WorkshopModState $m $modsDir $repo $vhome $instMap
+        if (-not $st.Installed) { continue }
+        $fe = Get-LatestFeedEntry ([string]$m.id) $cache
+        $df = if ($st.Enabled) { $st.Active } else { $st.Disabled }
+        if (Test-WorkshopItemHasUpdate $true ([string]$st.Version) ([string]$df) $fe) {
+            $modUpdList += [pscustomobject]@{ Id = [string]$m.id; Name = [string]$m.name; Version = [string]$fe.version; TargetPage = 'workshop' }
         }
-    } catch { }
-    $ui.NavNews.Content = if ($newCount -gt 0) { "$baseLabel ($newCount)" } else { $baseLabel }
+    }
+
+    $engUpdList = @()
+    foreach ($e in $engs) {
+        if ([string]$e.id -eq 'darner-liquid') { continue }
+        $st = Get-EngineInstallState $e $vhome $repo $instMap
+        if (-not $st.Installed) { continue }
+        $fe = Get-LatestFeedEntry ([string]$e.id) $cache
+        if (Test-WorkshopItemHasUpdate $true ([string]$st.Version) ([string]$st.Exe) $fe) {
+            $engUpdList += [pscustomobject]@{ Id = [string]$e.id; Name = [string]$e.name; Version = [string]$fe.version; TargetPage = 'engines' }
+        }
+    }
+
+    $unreadNews = 0
+    $seenAt = [string]$script:State.newsSeenAt
+    if ($cache -and $cache.items -and $seenAt) {
+        try {
+            $seenDt = [DateTimeOffset]::Parse($seenAt)
+            foreach ($it in $cache.items) {
+                if ($it.published) {
+                    try { if ([DateTimeOffset]::Parse([string]$it.published) -gt $seenDt) { $unreadNews++ } } catch { }
+                }
+            }
+        } catch { }
+    }
+
+    $script:EcoModUpdates = $modUpdList.Count
+    $script:EcoEngUpdates = $engUpdList.Count
+    $script:EcoUnreadNews = $unreadNews
+
+    if ($ui.NavWorkshop) {
+        $bw = T 'nav.workshop'
+        $ui.NavWorkshop.Content = if ($modUpdList.Count -gt 0) { "$bw ($($modUpdList.Count))" } else { $bw }
+    }
+    if ($ui.NavEngines) {
+        $be = T 'nav.engines'
+        $ui.NavEngines.Content = if ($engUpdList.Count -gt 0) { "$be ($($engUpdList.Count))" } else { $be }
+    }
+    if ($ui.NavNews) {
+        $bn = T 'nav.news'
+        $ui.NavNews.Content = if ($unreadNews -gt 0) { "$bn ($unreadNews)" } else { $bn }
+    }
+
+    $totalUpd = $modUpdList.Count + $engUpdList.Count
+    if ($ui.TopBell) {
+        if ($script:UpdateAvailable) {
+            $ui.TopBell.Foreground = Get-Brush '#FF6B95'
+            $ui.TopBell.ToolTip = $script:UpdateAvailable
+        } elseif (($totalUpd + $unreadNews) -gt 0) {
+            $ui.TopBell.Foreground = Get-Brush '#FF6B95'
+            $ui.TopBell.ToolTip = T 'notif.bell_active' $totalUpd $unreadNews
+        } else {
+            $ui.TopBell.Foreground = Get-Brush '#F4F7FC'
+            $ui.TopBell.ToolTip = T 'home.bell_tip'
+        }
+    }
+
+    if (-not $AllowToast -or $Snapshot -or $script:Running -or -not $cache -or -not $cache.items) { return }
+
+    $seenFeeds = @{}
+    if ($script:State.seenFeedVersions) {
+        if ($script:State.seenFeedVersions -is [hashtable]) {
+            foreach ($k in $script:State.seenFeedVersions.Keys) { $seenFeeds[[string]$k] = [string]$script:State.seenFeedVersions[$k] }
+        } else {
+            foreach ($p in $script:State.seenFeedVersions.PSObject.Properties) { $seenFeeds[$p.Name] = [string]$p.Value }
+        }
+    }
+    $notifiedUpd = @{}
+    if ($script:State.notifiedItemUpdates) {
+        if ($script:State.notifiedItemUpdates -is [hashtable]) {
+            foreach ($k in $script:State.notifiedItemUpdates.Keys) { $notifiedUpd[[string]$k] = [string]$script:State.notifiedItemUpdates[$k] }
+        } else {
+            foreach ($p in $script:State.notifiedItemUpdates.PSObject.Properties) { $notifiedUpd[$p.Name] = [string]$p.Value }
+        }
+    }
+
+    $isFirstSeed = ($seenFeeds.Count -eq 0)
+    $stateDirty = $false
+    $freshReleases = @()
+    foreach ($it in $cache.items) {
+        $sid = [string]$it.sourceId
+        $ver = [string]$it.version
+        if (-not $sid -or -not $ver) { continue }
+        $prev = if ($seenFeeds.ContainsKey($sid)) { [string]$seenFeeds[$sid] } else { '' }
+        if ((Normalize-VersionTag $prev) -ne (Normalize-VersionTag $ver)) {
+            $freshReleases += $it
+            $seenFeeds[$sid] = $ver
+            $stateDirty = $true
+        }
+    }
+
+    $allUpd = @($modUpdList + $engUpdList)
+    $unseenInstalledUpd = @()
+    foreach ($u in $allUpd) {
+        $prevU = if ($notifiedUpd.ContainsKey($u.Id)) { [string]$notifiedUpd[$u.Id] } else { '' }
+        if ((Normalize-VersionTag $prevU) -ne (Normalize-VersionTag $u.Version)) {
+            $unseenInstalledUpd += $u
+            $notifiedUpd[$u.Id] = $u.Version
+            $stateDirty = $true
+        }
+    }
+
+    if ($isFirstSeed -and -not $script:State.newsSeenAt) {
+        $script:State.newsSeenAt = [DateTimeOffset]::UtcNow.ToString('o')
+        $stateDirty = $true
+    }
+
+    if ($stateDirty) {
+        $script:State.seenFeedVersions = $seenFeeds
+        $script:State.notifiedItemUpdates = $notifiedUpd
+        Save-State
+    }
+
+    if ($unseenInstalledUpd.Count -gt 0) {
+        $first = $unseenInstalledUpd[0]
+        $short = ($first.Name -replace '\s*\(.*$', '').Trim()
+        $msg = if ($unseenInstalledUpd.Count -eq 1) {
+            T 'notif.ws_update_one' $short $first.Version
+        } else {
+            T 'notif.ws_update_many' $short $first.Version ($unseenInstalledUpd.Count - 1)
+        }
+        Show-ActionToast $msg $first.TargetPage 6.8 '#FF6B95'
+    } elseif ((-not $isFirstSeed) -and $freshReleases.Count -gt 0) {
+        $first = $freshReleases[0]
+        $short = ([string]$first.sourceName -replace '\s*\(.*$', '').Trim()
+        $msg = if ($freshReleases.Count -eq 1) {
+            T 'notif.news_one' $short ([string]$first.version)
+        } else {
+            T 'notif.news_many' $short ([string]$first.version) ($freshReleases.Count - 1)
+        }
+        Show-ActionToast $msg 'news' 6.2 '#38BDF8'
+    }
 }
+
+function Update-NewsBadge { Sync-EcosystemNotifications }
 
 function Start-NewsCheck([switch]$Force) {
     if ($script:NewsJob) { return }
@@ -6309,8 +6481,10 @@ function Watch-NewsCheck {
     if (-not $script:NewsJob.HasExited) { return }
     $script:NewsJob = $null
     if ($ui.NewsRefreshBtn) { $ui.NewsRefreshBtn.IsEnabled = $true }
-    Update-NewsBadge
+    Sync-EcosystemNotifications -AllowToast
     if ($script:Page -eq 'news') { Update-News }
+    elseif ($script:Page -eq 'workshop') { Update-Workshop }
+    elseif ($script:Page -eq 'engines') { Update-Engines }
 }
 
 function Update-News {
@@ -6414,14 +6588,13 @@ function Update-All {
     if ($script:Page -eq 'workshop') { Update-Workshop }
     if ($script:Page -eq 'engines') { Update-Engines }
     if ($script:Page -eq 'news') { Update-News }
-    Update-NewsBadge
     Update-InstallUi
     if ($ui.TopCinema) { $ui.TopCinema.ToolTip = T 'home.cinema_tip' }
     if ($ui.TopPreview) { $ui.TopPreview.ToolTip = T 'home.preview_tip' }
     if ($ui.TopTheme) { $ui.TopTheme.ToolTip = T 'home.theme_tip' }
     if ($ui.TopFolder) { $ui.TopFolder.ToolTip = T 'home.folder_tip' }
-    if ($ui.TopBell) { $ui.TopBell.ToolTip = T 'home.bell_tip' }
     if ($ui.HeroProfilePill) { $ui.HeroProfilePill.ToolTip = T 'home.profile_tip' }
+    Sync-EcosystemNotifications
     Update-SceneTooltip
     Update-AudioButton
 }
@@ -6703,8 +6876,22 @@ $ui.TopTheme.Add_Click({
 $ui.TopFolder.Add_Click({ Open-Path $vhome })
 $ui.TopBell.Add_Click({
     if ($script:UpdateAvailable) { Show-UpdateToast 'available' $script:UpdateAvailable }
-    else { Show-Page 'auto' }
+    elseif ($script:EcoModUpdates -gt 0) { Show-Page 'workshop' }
+    elseif ($script:EcoEngUpdates -gt 0) { Show-Page 'engines' }
+    else { Show-Page 'news' }
 })
+if ($ui.ActionToast) {
+    $ui.ActionToast.Add_MouseLeftButtonUp({
+        Invoke-Safe {
+            $dst = [string]$script:ActionToastTarget
+            $script:ActionToastTarget = ''
+            if ($script:ActionToastTimer) { $script:ActionToastTimer.Stop() }
+            $ui.ActionToast.Visibility = 'Collapsed'
+            $ui.ActionToast.IsHitTestVisible = $false
+            if ($dst) { Show-Page $dst }
+        }
+    })
+}
 if ($ui.UpdateToastInstall) { $ui.UpdateToastInstall.Add_Click({ Invoke-Safe { Start-Update } }) }
 if ($ui.UpdateToastLater) { $ui.UpdateToastLater.Add_Click({ Hide-UpdateToast }) }
 if ($ui.UpdateToastClose) { $ui.UpdateToastClose.Add_Click({ Hide-UpdateToast }) }
@@ -6885,6 +7072,7 @@ $installTimer = New-Object Windows.Threading.DispatcherTimer
 $installTimer.Interval = [TimeSpan]::FromMilliseconds(700)
 $installTimer.Add_Tick({ try { Watch-Install } catch { $installTimer.Stop(); $script:Install = $null; Show-Message (T 'common.error' $_.Exception.Message) 'Warning' } })
 
+$script:LastAutoPollUtc = [DateTime]::UtcNow
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(2)
 $timer.Add_Tick({
@@ -6892,6 +7080,11 @@ $timer.Add_Tick({
         Watch-Game
         Watch-UpdateCheck
         Watch-NewsCheck
+        if ((-not $script:Running) -and (([DateTime]::UtcNow - $script:LastAutoPollUtc).TotalMinutes -ge 45)) {
+            $script:LastAutoPollUtc = [DateTime]::UtcNow
+            Start-NewsCheck
+            Start-UpdateCheck
+        }
         $j = $script:SizeJob
         if ($j -and $j.Handle.IsCompleted) {
             $script:SizeJob = $null
@@ -6957,6 +7150,7 @@ $win.Add_ContentRendered({
         } else {
             Start-UpdateCheck
         }
+        Sync-EcosystemNotifications
         Start-NewsCheck
     } catch {
         Set-Busy ''

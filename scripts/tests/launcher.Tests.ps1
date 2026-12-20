@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedVersion', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1020,7 +1020,7 @@ Describe 'F1 restarts through the launcher' {
         $nt = $null; $ne = $null
         $nAst = [Management.Automation.Language.Parser]::ParseFile($newsScript, [ref]$nt, [ref]$ne)
         $ne.Count | Should Be 0
-        foreach ($fn in $nAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Convert-HtmlToPlain', 'Extract-VersionTag', 'Parse-FeedXml') }, $false)) {
+        foreach ($fn in $nAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Convert-HtmlToPlain', 'Extract-VersionTag', 'Parse-FeedXml', 'Get-FeedSources') }, $false)) {
             . ([scriptblock]::Create($fn.Extent.Text))
         }
         $atomXml = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Tequila v0.4.3</title><updated>2026-12-19T03:27:29Z</updated><link href="https://github.com/recompdev/tequila/releases/tag/v0.4.3"/><content type="html">&lt;p&gt;Fixed &lt;b&gt;T-pose&lt;/b&gt; bug https://github.com/recompdev/tequila/compare/v0.4.2...v0.4.3&lt;/p&gt;</content></entry></feed>'
@@ -1037,14 +1037,24 @@ Describe 'F1 restarts through the launcher' {
         $rRes[0].title | Should Be 'Homestead rc.21'
         $rRes[0].version | Should Be 'v0.2.0-rc.21'
 
+        $allSrc = @(Get-FeedSources (Join-Path $repoRoot 'catalogs'))
+        ($allSrc.Count -ge 22) | Should Be $true
+        (@($allSrc | Where-Object id -eq 'samesky').Count) | Should Be 1
+
         $wsScript = Join-Path $repoRoot 'scripts\get-workshop.ps1'
         $wt = $null; $we = $null
         $wAst = [Management.Automation.Language.Parser]::ParseFile($wsScript, [ref]$wt, [ref]$we)
         $we.Count | Should Be 0
         $script:AllowedHosts = @('github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'raw.githubusercontent.com', 'git.gtahub.st')
-        foreach ($fn in $wAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-AllowedUrl', 'Test-SafeRelativePath') }, $false)) {
+        foreach ($fn in $wAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-AllowedUrl', 'Test-SafeRelativePath', 'Parse-ExpandedAssetsHtml') }, $false)) {
             . ([scriptblock]::Create($fn.Extent.Text))
         }
+        $eaSample = '<ul><li class="Box-row"><a href="/recompdev/tequila/releases/download/v0.4.3/tequila-win64.zip">tequila-win64.zip</a><span>sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</span></li></ul>'
+        $eaAssets = @(Parse-ExpandedAssetsHtml $eaSample)
+        $eaAssets.Count | Should Be 1
+        $eaAssets[0].name | Should Be 'tequila-win64.zip'
+        $eaAssets[0].browser_download_url | Should Be 'https://github.com/recompdev/tequila/releases/download/v0.4.3/tequila-win64.zip'
+        $eaAssets[0].digest | Should Be 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
         (Test-AllowedUrl 'https://github.com/recompdev/tequila/releases/download/v0.4.3/tequila-win64.zip') | Should Be $true
         (Test-AllowedUrl 'https://git.gtahub.st/TrustNo1/Darner/releases/download/v1/darner.exe') | Should Be $true
         (Test-AllowedUrl 'http://github.com/evil/file.zip') | Should Be $false
@@ -1083,10 +1093,27 @@ Describe 'F1 restarts through the launcher' {
 
         foreach ($lang in 'fr', 'en') {
             $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
-            foreach ($k in @('tab.workshop', 'tab.engines', 'tab.news', 'home.onboard_title', 'home.step1_ok', 'home.step1_todo', 'home.step2_ok', 'home.step2_todo', 'home.step3', 'ws.cat.installed', 'ws.stats', 'ws.badge.uptodate', 'ws.badge.update_avail', 'ws.toast_on', 'ws.toast_off')) {
+            foreach ($k in @('tab.workshop', 'tab.engines', 'tab.news', 'home.onboard_title', 'home.step1_ok', 'home.step1_todo', 'home.step2_ok', 'home.step2_todo', 'home.step3', 'ws.cat.installed', 'ws.stats', 'ws.badge.uptodate', 'ws.badge.update_avail', 'ws.toast_on', 'ws.toast_off', 'notif.ws_update_one', 'notif.ws_update_many', 'notif.news_one', 'notif.news_many', 'notif.bell_active')) {
                 $msgs.$k | Should Not BeNullOrEmpty
             }
         }
+
+        # Exact version update detection (never triggers false positives on untracked ZIP timestamps)
+        $feNew = [pscustomobject]@{ sourceId = 'homestead'; version = 'v0.2.0-rc.21'; published = '2026-12-20T01:00:00Z' }
+        (Test-WorkshopItemHasUpdate $true 'v0.2.0-rc.20' '' $feNew) | Should Be $true
+        (Test-WorkshopItemHasUpdate $true 'v0.2.0-rc.21' '' $feNew) | Should Be $false
+        $preMod = Join-Path $dir 'pre-workshop-homestead.dll'
+        [IO.File]::WriteAllText($preMod, 'MZ')
+        (Test-WorkshopItemHasUpdate $true '' $preMod $feNew) | Should Be $false
+
+        # Get-WorkshopCatalog prefers whichever catalog file is newer
+        $catA = Join-Path $dir 'catA'; $catB = Join-Path $dir 'catB'
+        New-Item -ItemType Directory -Force (Join-Path $catA 'catalogs'), (Join-Path $catB 'catalogs') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $catA 'catalogs\engines.json'), '{"engines":[{"id":"old"}]}')
+        [IO.File]::WriteAllText((Join-Path $catB 'catalogs\engines.json'), '{"engines":[{"id":"new1"},{"id":"new2"}]}')
+        [IO.File]::SetLastWriteTimeUtc((Join-Path $catA 'catalogs\engines.json'), [DateTime]'2026-12-19T10:00:00Z')
+        [IO.File]::SetLastWriteTimeUtc((Join-Path $catB 'catalogs\engines.json'), [DateTime]'2026-12-20T10:00:00Z')
+        (@(Get-WorkshopCatalog 'engine' $catA $catB).Count) | Should Be 2
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

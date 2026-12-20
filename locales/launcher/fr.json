@@ -572,6 +572,11 @@
     "news.kind.engine": "MOTEUR",
     "news.kind.mod": "MOD",
     "news.open": "Voir la release",
-    "news.empty": "Aucune actualité trouvée pour ce filtre. Clique sur Actualiser."
+    "news.empty": "Aucune actualité trouvée pour ce filtre. Clique sur Actualiser.",
+    "notif.ws_update_one": "MàJ dispo : {0} {1} — Cliquer pour ouvrir",
+    "notif.ws_update_many": "MàJ dispo : {0} {1} (+{2} autre(s)) — Cliquer pour ouvrir",
+    "notif.news_one": "Nouvelle sortie : {0} {1} — Cliquer pour voir les Actus",
+    "notif.news_many": "Nouvelles sorties : {0} {1} (+{2} autre(s)) — Voir les Actus",
+    "notif.bell_active": "{0} MàJ installée(s) dispo · {1} nouvelle(s) actu(s)"
   }
 }

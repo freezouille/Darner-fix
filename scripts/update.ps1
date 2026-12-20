@@ -128,7 +128,29 @@ function Save-Url([string]$url, [string]$file, [switch]$Quiet) {
 }
 
 # The newest commit of a branch: sha, date, the message's first line.
+# Uses GitHub's zero-quota commits Atom feed first (immune to 60/hr unauthenticated API limits on shared IPs),
+# falling back to api.github.com if needed.
 function Get-Latest([string]$tmp, [string]$br) {
+    $atomFile = Join-Path $tmp "branch-$br.atom"
+    & curl.exe --location --fail --silent --connect-timeout 10 --max-time 20 -H 'User-Agent: darner-update' --output $atomFile "https://github.com/$Repo/commits/$br.atom" 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $atomFile -PathType Leaf)) {
+        try {
+            $rawAtom = (Get-Content -LiteralPath $atomFile -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+            [xml]$doc = $rawAtom
+            $entry = $doc.SelectSingleNode('//*[local-name()="entry"]')
+            if ($entry) {
+                $idNode = $entry.SelectSingleNode('*[local-name()="id"]')
+                $tNode  = $entry.SelectSingleNode('*[local-name()="title"]')
+                $uNode  = $entry.SelectSingleNode('*[local-name()="updated"]')
+                if ($idNode -and $idNode.InnerText -match 'Commit/([0-9a-f]{40})') {
+                    $sha = $Matches[1]
+                    $dt  = if ($uNode) { $uNode.InnerText.Trim() } else { '' }
+                    $msg = if ($tNode) { ($tNode.InnerText.Trim() -split "`r?`n")[0] } else { '' }
+                    return @{ sha = $sha; date = $dt; message = $msg }
+                }
+            }
+        } catch { }
+    }
     $f = Join-Path $tmp "branch-$br.json"
     Save-Url "https://api.github.com/repos/$Repo/branches/$br" $f -Quiet
     $c = (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json).commit
@@ -159,7 +181,24 @@ function Get-OfficialDarnerRelease([string]$tmp, [string]$ch) {
 }
 
 # Fallback or newer curated Liquid build: darner.exe published on freezouille/Darner-fix (release latest-<channel>).
+# Queries direct release CDN build.json first (zero API quota), falling back to api.github.com only if size is omitted.
 function Get-GitHubReleaseBuild([string]$tmp, [string]$ch) {
+    $directInfo = "https://github.com/$Repo/releases/download/latest-$ch/build.json"
+    $directExe  = "https://github.com/$Repo/releases/download/latest-$ch/darner.exe"
+    $g = Join-Path $tmp "build-$ch.json"
+    & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' --output $g $directInfo 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $g -PathType Leaf)) {
+        try {
+            $b = Get-Content -LiteralPath $g -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]$b.sha256 -match '^[0-9a-fA-F]{64}$' -and [string]$b.sha -match '^[0-9a-f]{40}$' -and [int64]$b.size -gt 0) {
+                $built = $null
+                if ($b.built) { try { $built = [datetimeoffset]::Parse([string]$b.built) } catch { $built = $null } }
+                $tag = if ($b.tag) { [string]$b.tag } else { "latest-$ch" }
+                $src = if ($ch -eq 'liquid') { 'github-liquid' } else { 'github' }
+                return @{ source = $src; tag = $tag; sha = [string]$b.sha; sha256 = ([string]$b.sha256).ToUpperInvariant(); url = $directExe; built = $built; size = [int64]$b.size }
+            }
+        } catch { }
+    }
     $f = Join-Path $tmp "release-$ch.json"
     & curl.exe --location --fail --silent --max-time 12 -H 'User-Agent: darner-update' -H 'Accept: application/vnd.github+json' --output $f "https://api.github.com/repos/$Repo/releases/tags/latest-$ch" 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
@@ -169,7 +208,6 @@ function Get-GitHubReleaseBuild([string]$tmp, [string]$ch) {
     if (-not $exe -or -not $info) { return $null }
     $from = "https://github.com/$Repo/releases/download/"
     if (-not ([string]$exe.browser_download_url).StartsWith($from) -or -not ([string]$info.browser_download_url).StartsWith($from)) { return $null }
-    $g = Join-Path $tmp "build-$ch.json"
     try { Save-Url ([string]$info.browser_download_url) $g -Quiet } catch { return $null }
     $b = Get-Content -LiteralPath $g -Raw -Encoding UTF8 | ConvertFrom-Json
     if ([string]$b.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or [string]$b.sha -notmatch '^[0-9a-f]{40}$') { return $null }

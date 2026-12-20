@@ -569,6 +569,11 @@
     "news.kind.engine": "ENGINE",
     "news.kind.mod": "MOD",
     "news.open": "View release",
-    "news.empty": "No news items match this filter. Click Refresh."
+    "news.empty": "No news items match this filter. Click Refresh.",
+    "notif.ws_update_one": "Update ready: {0} {1} — Click to open",
+    "notif.ws_update_many": "Updates ready: {0} {1} (+{2} more) — Click to open",
+    "notif.news_one": "New release: {0} {1} — Click to view News",
+    "notif.news_many": "New releases: {0} {1} (+{2} more) — View News",
+    "notif.bell_active": "{0} installed update(s) · {1} unread news"
   }
 }

@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1164,6 +1164,22 @@ Describe 'F1 restarts through the launcher' {
             ($names -contains 'runner/vise.log') | Should Be $true
             ($names -contains 'mods/homestead-owned.tsv') | Should Be $false
         } finally { $zr.Dispose() }
+
+        # Guided tour defines 6 valid pages and complete FR/EN translations
+        $tourSteps = @(Get-GuidedTourSteps)
+        $tourSteps.Count | Should Be 6
+        (($tourSteps | ForEach-Object Page) -join ',') | Should Be 'home,engines,workshop,settings,news,system'
+        foreach ($lang in 'fr', 'en') {
+            $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
+            foreach ($tk in @('sys.replay_tour', 'tour.badge', 'tour.skip', 'tour.prev', 'tour.next', 'tour.done')) {
+                $msgs.$tk | Should Not BeNullOrEmpty
+            }
+            foreach ($ts in $tourSteps) {
+                $msgs.($ts.TitleKey) | Should Not BeNullOrEmpty
+                $msgs.($ts.DescKey)  | Should Not BeNullOrEmpty
+                $msgs.($ts.TipKey)   | Should Not BeNullOrEmpty
+            }
+        }
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

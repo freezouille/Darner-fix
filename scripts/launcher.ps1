@@ -3302,6 +3302,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                           <Button x:Name="ExportSupportBtn" Style="{StaticResource Ghost}" Uid="sys.export_support" Margin="0,0,8,8"/>
                           <Button x:Name="BackupSavesBtn" Style="{StaticResource Ghost}" Uid="sys.backup_saves" Margin="0,0,8,8"/>
                           <Button x:Name="DefenderExclBtn" Style="{StaticResource Ghost}" Uid="sys.defender_excl" Margin="0,0,8,8"/>
+                          <Button x:Name="ReplayTourBtn" Style="{StaticResource Ghost}" Uid="sys.replay_tour" Margin="0,0,8,8"/>
                         </WrapPanel>
                         <TextBlock Uid="sys.updates" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,8,0,4"/>
                         <TextBlock x:Name="VersionText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
@@ -3530,6 +3531,47 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
             <TextBlock x:Name="LaunchStatus" FontSize="11.5" Foreground="#B4C0D6" HorizontalAlignment="Center" Margin="0,10,0,0"/>
           </StackPanel>
         </StackPanel>
+      </Grid>
+
+      <!-- Layer 3.5: First-Launch Interactive Guided Tour (navigates live pages behind frosted card) -->
+      <Grid x:Name="TourOverlay" Visibility="Collapsed" Opacity="0" Background="#5A05070E">
+        <Border x:Name="TourCard" Width="548" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="244,0,0,28" CornerRadius="20" Padding="22,18" Background="#F20F1526" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+          <Border.RenderTransform><TranslateTransform x:Name="TourCardY" Y="0"/></Border.RenderTransform>
+          <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="34" ShadowDepth="8" Opacity="0.65"/></Border.Effect>
+          <StackPanel>
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Border Width="40" Height="40" CornerRadius="12" Background="{StaticResource Accent}" BorderBrush="#88FFFFFF" BorderThickness="1" VerticalAlignment="Center">
+                <TextBlock x:Name="TourIcon" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <StackPanel Grid.Column="1" Margin="13,0,10,0" VerticalAlignment="Center">
+                <TextBlock x:Name="TourStepBadge" FontSize="9.5" FontWeight="Bold" Foreground="#FF6B95"/>
+                <TextBlock x:Name="TourTitle" FontSize="15.5" FontWeight="Bold" Foreground="White" Margin="0,1,0,0" TextTrimming="CharacterEllipsis"/>
+              </StackPanel>
+              <Button x:Name="TourSkip" Grid.Column="2" Style="{StaticResource Ghost}" Uid="tour.skip" Padding="11,5" FontSize="11" Margin="0" VerticalAlignment="Top"/>
+            </Grid>
+
+            <StackPanel x:Name="TourBodyWrap" Margin="0,14,0,0">
+              <StackPanel.RenderTransform><TranslateTransform x:Name="TourBodySlide" X="0"/></StackPanel.RenderTransform>
+              <TextBlock x:Name="TourDesc" FontSize="12.2" Foreground="#E2E9F7" TextWrapping="Wrap" LineHeight="19"/>
+              <Border Margin="0,11,0,0" CornerRadius="10" Padding="11,7" Background="#2410B981" BorderBrush="#4834D399" BorderThickness="1">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse Width="6" Height="6" Fill="#34D399" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="TourTip" FontSize="11" Foreground="#A7F3D0" TextWrapping="Wrap" MaxWidth="460"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+
+            <Grid Margin="0,16,0,0">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel x:Name="TourDots" Orientation="Horizontal" VerticalAlignment="Center"/>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="TourPrev" Style="{StaticResource Ghost}" Uid="tour.prev" Padding="13,6" FontSize="11.5" Margin="0,0,8,0"/>
+                <Button x:Name="TourNext" Style="{StaticResource Primary}" Uid="tour.next" Padding="18,6" FontSize="12"/>
+              </StackPanel>
+            </Grid>
+          </StackPanel>
+        </Border>
       </Grid>
 
       <!-- Layer 4: Ultra-Crisp 1.1s Opening Splash (click to skip, hidden in -Snapshot) -->
@@ -5266,6 +5308,106 @@ function Set-CinemaMode([bool]$on) {
     }
 }
 
+function Get-GuidedTourSteps {
+    @(
+        [pscustomobject]@{ Page = 'home';     Icon = [string][char]0xE80F; TitleKey = 'tour.s1.title'; DescKey = 'tour.s1.desc'; TipKey = 'tour.s1.tip' },
+        [pscustomobject]@{ Page = 'engines';  Icon = [string][char]0xE950; TitleKey = 'tour.s2.title'; DescKey = 'tour.s2.desc'; TipKey = 'tour.s2.tip' },
+        [pscustomobject]@{ Page = 'workshop'; Icon = [string][char]0xE7B8; TitleKey = 'tour.s3.title'; DescKey = 'tour.s3.desc'; TipKey = 'tour.s3.tip' },
+        [pscustomobject]@{ Page = 'settings'; Icon = [string][char]0xE713; TitleKey = 'tour.s4.title'; DescKey = 'tour.s4.desc'; TipKey = 'tour.s4.tip' },
+        [pscustomobject]@{ Page = 'news';     Icon = [string][char]0xE789; TitleKey = 'tour.s5.title'; DescKey = 'tour.s5.desc'; TipKey = 'tour.s5.tip' },
+        [pscustomobject]@{ Page = 'system';   Icon = [string][char]0xE7F8; TitleKey = 'tour.s6.title'; DescKey = 'tour.s6.desc'; TipKey = 'tour.s6.tip' }
+    )
+}
+
+$script:TourActive = $false
+$script:TourIndex = 0
+$script:TourAutoTimer = $null
+
+function Show-TourStep([int]$idx, [int]$dir = 1) {
+    $steps = @(Get-GuidedTourSteps)
+    if ($idx -lt 0) { $idx = 0 }
+    if ($idx -ge $steps.Count) { Close-GuidedTour; return }
+    $script:TourIndex = $idx
+    $st = $steps[$idx]
+    Show-Page $st.Page
+    if ($ui.TourIcon) { $ui.TourIcon.Text = $st.Icon }
+    if ($ui.TourStepBadge) { $ui.TourStepBadge.Text = T 'tour.badge' ($idx + 1) $steps.Count }
+    if ($ui.TourTitle) { $ui.TourTitle.Text = T $st.TitleKey }
+    if ($ui.TourDesc) { $ui.TourDesc.Text = T $st.DescKey }
+    if ($ui.TourTip) { $ui.TourTip.Text = T $st.TipKey }
+    if ($ui.TourPrev) { $ui.TourPrev.Visibility = if ($idx -gt 0) { 'Visible' } else { 'Collapsed' } }
+    if ($ui.TourNext) { $ui.TourNext.Content = if ($idx -eq ($steps.Count - 1)) { T 'tour.done' } else { T 'tour.next' } }
+    if ($ui.TourDots) {
+        $ui.TourDots.Children.Clear()
+        for ($i = 0; $i -lt $steps.Count; $i++) {
+            $dot = New-Object Windows.Controls.Border
+            $dot.Height = 6; $dot.CornerRadius = '3'; $dot.Margin = '0,0,6,0'; $dot.Cursor = [Windows.Input.Cursors]::Hand
+            $dot.Width = if ($i -eq $idx) { 22 } else { 7 }
+            $dot.Background = if ($i -eq $idx) { $win.FindResource('Accent') } elseif ($i -lt $idx) { Get-Brush '#AA34D399' } else { Get-Brush '#38FFFFFF' }
+            $dot.Tag = $i
+            $dot.Add_MouseLeftButtonUp({ param($s, $e) Invoke-Safe {
+                $targetIdx = [int]$s.Tag
+                $d = if ($targetIdx -ge $script:TourIndex) { 1 } else { -1 }
+                Show-TourStep $targetIdx $d
+            } })
+            [void]$ui.TourDots.Children.Add($dot)
+        }
+    }
+    if (-not $Snapshot -and $ui.TourBodyWrap -and $ui.TourBodySlide) {
+        try {
+            $fromX = if ($dir -ge 0) { 26.0 } else { -26.0 }
+            $ui.TourBodyWrap.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 220 (New-CubicEase 'EaseOut') 0.0))
+            $ui.TourBodySlide.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim 0.0 260 (New-QuintEase 'EaseOut') $fromX))
+        } catch {
+            $ui.TourBodyWrap.Opacity = 1.0
+            $ui.TourBodySlide.X = 0.0
+        }
+    }
+}
+
+function Start-GuidedTour([int]$startIndex = 0) {
+    if (-not $ui.TourOverlay) { return }
+    if ($script:CinemaMode) { Set-CinemaMode $false }
+    $script:TourActive = $true
+    $ui.TourOverlay.Visibility = 'Visible'
+    Show-TourStep $startIndex 1
+    if ($Snapshot) {
+        $ui.TourOverlay.Opacity = 1.0
+        if ($ui.TourCardY) { $ui.TourCardY.Y = 0.0 }
+    } else {
+        try {
+            $ui.TourOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 240 (New-CubicEase 'EaseOut') 0.0))
+            if ($ui.TourCardY) { $ui.TourCardY.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim 0.0 300 (New-QuintEase 'EaseOut') 24.0)) }
+        } catch {
+            $ui.TourOverlay.Opacity = 1.0
+            if ($ui.TourCardY) { $ui.TourCardY.Y = 0.0 }
+        }
+    }
+}
+
+function Close-GuidedTour([switch]$ReturnHome) {
+    if (-not $script:TourActive) { return }
+    $script:TourActive = $false
+    if (-not $Snapshot) {
+        $script:State.tourDone = $true
+        Save-State
+    }
+    if ($ui.TourOverlay) {
+        if ($Snapshot) {
+            $ui.TourOverlay.Visibility = 'Collapsed'; $ui.TourOverlay.Opacity = 0.0
+        } else {
+            try {
+                $fade = New-Anim 0.0 200 (New-CubicEase 'EaseOut') 1.0
+                $fade.Add_Completed({ if (-not $script:TourActive -and $ui.TourOverlay) { $ui.TourOverlay.Visibility = 'Collapsed' } })
+                $ui.TourOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $fade)
+            } catch {
+                $ui.TourOverlay.Visibility = 'Collapsed'; $ui.TourOverlay.Opacity = 0.0
+            }
+        }
+    }
+    if ($ReturnHome) { Show-Page 'home' }
+}
+
 function Dismiss-IntroOverlay {
     if ($script:IntroDone) { return }
     $script:IntroDone = $true
@@ -5298,6 +5440,16 @@ function Dismiss-IntroOverlay {
         if ($ui.ScenePill) { $ui.ScenePill.Opacity = 1.0 }
         if ($ui.HeroPlayDock) { $ui.HeroPlayDock.Opacity = 1.0 }
         if ($ui.HeroCardsRow) { $ui.HeroCardsRow.Opacity = 1.0 }
+    }
+    if (-not $Snapshot -and -not $script:State.tourDone -and -not $script:Running -and $ui.TourOverlay) {
+        $tt = New-Object Windows.Threading.DispatcherTimer
+        $tt.Interval = [TimeSpan]::FromMilliseconds(480)
+        $tt.Add_Tick({
+            if ($script:TourAutoTimer) { try { $script:TourAutoTimer.Stop() } catch { }; $script:TourAutoTimer = $null }
+            if (-not $script:State.tourDone -and -not $script:Running -and -not $script:Launching) { Start-GuidedTour 0 }
+        })
+        $script:TourAutoTimer = $tt
+        $tt.Start()
     }
 }
 
@@ -6925,9 +7077,21 @@ $win.Add_PreviewKeyDown({
     Invoke-Safe {
         $inTextBox = ($e.OriginalSource -is [Windows.Controls.TextBox]) -or ([Windows.Input.Keyboard]::FocusedElement -is [Windows.Controls.TextBox])
         if ($e.Key -eq 'Escape') {
+            if ($script:TourActive) { Close-GuidedTour -ReturnHome; $e.Handled = $true; return }
             if ($script:CinemaMode) { Set-CinemaMode $false; $e.Handled = $true; return }
             if (-not $script:IntroDone -and $ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') { Dismiss-IntroOverlay; $e.Handled = $true; return }
             if ($script:Launching -and $script:LaunchIsPreview) { Cancel-LaunchPreview; $e.Handled = $true; return }
+            return
+        }
+        if ($script:TourActive) {
+            if ($e.Key -eq 'Right' -or $e.Key -eq 'Return' -or $e.Key -eq 'Space') {
+                $steps = @(Get-GuidedTourSteps)
+                if ($script:TourIndex -ge ($steps.Count - 1)) { Close-GuidedTour -ReturnHome } else { Show-TourStep ($script:TourIndex + 1) 1 }
+                $e.Handled = $true
+            } elseif ($e.Key -eq 'Left' -and $script:TourIndex -gt 0) {
+                Show-TourStep ($script:TourIndex - 1) -1
+                $e.Handled = $true
+            }
             return
         }
         if (-not $script:IntroDone -and $ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') {
@@ -7208,6 +7372,18 @@ if ($ui.DefenderExclBtn) {
         }
     })
 }
+if ($ui.ReplayTourBtn) { $ui.ReplayTourBtn.Add_Click({ Invoke-Safe { Start-GuidedTour 0 } }) }
+if ($ui.TourSkip) { $ui.TourSkip.Add_Click({ Invoke-Safe { Close-GuidedTour -ReturnHome } }) }
+if ($ui.TourPrev) { $ui.TourPrev.Add_Click({ Invoke-Safe { Show-TourStep ($script:TourIndex - 1) -1 } }) }
+if ($ui.TourNext) {
+    $ui.TourNext.Add_Click({
+        Invoke-Safe {
+            $steps = @(Get-GuidedTourSteps)
+            if ($script:TourIndex -ge ($steps.Count - 1)) { Close-GuidedTour -ReturnHome }
+            else { Show-TourStep ($script:TourIndex + 1) 1 }
+        }
+    })
+}
 
 $ui.DriverLink.Add_Click({ if ($ui.DriverLink.Tag) { Start-Process ([string]$ui.DriverLink.Tag) } })
 # darner.exe comes from this repository's own build (the update installs GitHub's darner.exe of the channel; README:
@@ -7383,6 +7559,16 @@ function Save-Snapshots([string]$dir) {
     $ui.LaunchOverlay.Visibility = 'Collapsed'
     $ui.LaunchOverlay.Opacity = 0.0
     if ($ui.LaunchCrestShimmer) { $ui.LaunchCrestShimmer.Opacity = 0.0; $ui.LaunchCrestShimmerX.X = 0.0 }
+    # Capture step 3 (Workshop Mods) of the interactive Guided Tour for visual verification.
+    Start-GuidedTour 2
+    Update-Screen
+    $bmpT = New-Object Windows.Media.Imaging.RenderTargetBitmap 1180, 720, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+    $bmpT.Render($ui.Root)
+    $encT = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $encT.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmpT))
+    $fsT = [IO.File]::Create((Join-Path $full "launcher-$($script:LangTag)-tour.png"))
+    try { $encT.Save($fsT) } finally { $fsT.Dispose() }
+    Close-GuidedTour
     Show-Page 'home'
 }
 

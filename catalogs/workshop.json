@@ -321,7 +321,7 @@
       "summaryEn": "Buy, furnish, and sell 13 homes and 20 garages in free roam, adopt pets, open via Pause + H or phone.",
       "provider": "gtahub",
       "repo": "seven/homestead",
-      "assetPattern": "^Homestead-.*\\.zip$",
+      "assetPattern": "^Homestead-[0-9].*(?<!-pengvin)\\.zip$",
       "installType": "dll-mods",
       "primaryFile": "homestead.dll",
       "toggleable": true,

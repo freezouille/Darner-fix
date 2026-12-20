@@ -1281,6 +1281,12 @@ Describe 'F1 restarts through the launcher' {
         ('WebShooters-GTA6.zip' -match $spMod.assetPattern) | Should Be $true
         ($spMod.deps -contains 'vise') | Should Be $true
         $spMod.requiresViseOverlay | Should Be $true
+
+        # Homestead excludes Linux -pengvin.zip and matches Windows zip
+        $hsMod = $wsCatalog | Where-Object { $_.id -eq 'homestead' } | Select-Object -First 1
+        $hsMod | Should Not BeNullOrEmpty
+        ('Homestead-0.2.0-rc.24.zip' -match $hsMod.assetPattern) | Should Be $true
+        ('Homestead-0.2.0-rc.24-pengvin.zip' -match $hsMod.assetPattern) | Should Be $false
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

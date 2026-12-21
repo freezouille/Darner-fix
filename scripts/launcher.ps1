@@ -3333,17 +3333,43 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 <Image x:Name="Logo" Height="1" Visibility="Collapsed"/>
                 <TextBlock x:Name="LogoText" Visibility="Collapsed"/>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <Border Width="40" Height="40" CornerRadius="12" Background="{StaticResource Accent}" BorderThickness="1.4">
+                  <Border x:Name="BrandLogoBadge" Width="40" Height="40" CornerRadius="12" Background="{StaticResource Accent}" BorderThickness="1.5" RenderTransformOrigin="0.5,0.5">
+                    <Border.RenderTransform>
+                      <TransformGroup>
+                        <ScaleTransform x:Name="BrandLogoScale" ScaleX="1" ScaleY="1"/>
+                        <RotateTransform x:Name="BrandLogoRot" Angle="0"/>
+                        <TranslateTransform x:Name="BrandLogoFloat" Y="0"/>
+                      </TransformGroup>
+                    </Border.RenderTransform>
                     <Border.BorderBrush>
                       <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                        <GradientStop Color="#FFAE6B" Offset="0"/>
-                        <GradientStop Color="#FF5C93" Offset="0.5"/>
-                        <GradientStop Color="#C084FC" Offset="1"/>
+                        <LinearGradientBrush.RelativeTransform>
+                          <RotateTransform x:Name="BrandRimRot" CenterX="0.5" CenterY="0.5" Angle="0"/>
+                        </LinearGradientBrush.RelativeTransform>
+                        <GradientStop Color="#FFB870" Offset="0"/>
+                        <GradientStop Color="#FF4D8D" Offset="0.48"/>
+                        <GradientStop Color="#C084FC" Offset="0.82"/>
+                        <GradientStop Color="#FFE08A" Offset="1"/>
                       </LinearGradientBrush>
                     </Border.BorderBrush>
-                    <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="16" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
-                    <Grid>
+                    <Border.Effect><DropShadowEffect x:Name="BrandLogoGlow" Color="#F43F7A" BlurRadius="16" ShadowDepth="0" Opacity="0.58"/></Border.Effect>
+                    <Grid ClipToBounds="True">
                       <Border CornerRadius="10.5" Height="19" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.72" IsHitTestVisible="False"/>
+                      <Rectangle x:Name="BrandLogoSheen" Width="18" Height="56" Opacity="0" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="-24,0,0,0" RenderTransformOrigin="0.5,0.5">
+                        <Rectangle.Fill>
+                          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                            <GradientStop Color="#00FFFFFF" Offset="0"/>
+                            <GradientStop Color="#96FFFFFF" Offset="0.5"/>
+                            <GradientStop Color="#00FFFFFF" Offset="1"/>
+                          </LinearGradientBrush>
+                        </Rectangle.Fill>
+                        <Rectangle.RenderTransform>
+                          <TransformGroup>
+                            <RotateTransform Angle="24"/>
+                            <TranslateTransform x:Name="BrandLogoSheenX" X="0"/>
+                          </TransformGroup>
+                        </Rectangle.RenderTransform>
+                      </Rectangle>
                       <Canvas Width="26" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
                         <Path Data="M 3.5,3.2 L 9.5,16.8 L 15.5,3.2" Stroke="White" StrokeThickness="2.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                         <Path Data="M 21,3.2 L 21,16.8" Stroke="White" StrokeThickness="2.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
@@ -3353,6 +3379,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                   </Border>
                   <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
                     <TextBlock x:Name="BrandTitle" Text="VICE HUB" FontSize="23" FontWeight="Bold" LineHeight="22" Margin="0,-1,0,0">
+                      <TextBlock.RenderTransform>
+                        <TranslateTransform x:Name="BrandTitleFloat" Y="0"/>
+                      </TextBlock.RenderTransform>
                       <TextBlock.Foreground>
                         <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.3">
                           <GradientStop Color="#FFFFFF" Offset="0"/>
@@ -3361,10 +3390,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         </LinearGradientBrush>
                       </TextBlock.Foreground>
                       <TextBlock.Effect>
-                        <DropShadowEffect Color="#FF3D8A" BlurRadius="10" ShadowDepth="0" Opacity="0.82"/>
+                        <DropShadowEffect x:Name="BrandTitleGlow" Color="#FF3D8A" BlurRadius="10" ShadowDepth="0" Opacity="0.82"/>
                       </TextBlock.Effect>
                     </TextBlock>
-                    <Border Height="2" Width="62" HorizontalAlignment="Left" CornerRadius="1" Margin="0,1,0,2">
+                    <Border x:Name="BrandAccentBar" Height="2.2" Width="64" HorizontalAlignment="Left" CornerRadius="1.1" Margin="0,1,0,2" ClipToBounds="True">
                       <Border.Background>
                         <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
                           <GradientStop Color="#FF4D8D" Offset="0"/>
@@ -3372,6 +3401,18 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                           <GradientStop Color="#C084FC" Offset="1"/>
                         </LinearGradientBrush>
                       </Border.Background>
+                      <Rectangle x:Name="BrandBarGlint" Width="22" Height="3" HorizontalAlignment="Left" Opacity="0.9" IsHitTestVisible="False">
+                        <Rectangle.Fill>
+                          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                            <GradientStop Color="#00FFFFFF" Offset="0"/>
+                            <GradientStop Color="#E8FFF5D6" Offset="0.5"/>
+                            <GradientStop Color="#00FFFFFF" Offset="1"/>
+                          </LinearGradientBrush>
+                        </Rectangle.Fill>
+                        <Rectangle.RenderTransform>
+                          <TranslateTransform x:Name="BrandBarGlintX" X="-24"/>
+                        </Rectangle.RenderTransform>
+                      </Rectangle>
                     </Border>
                     <TextBlock Text="GTA VI  &#xB7;  v2.6" FontSize="8.8" FontWeight="SemiBold" Foreground="#B4C2DA" Margin="0,0,0,0"/>
                   </StackPanel>
@@ -6391,13 +6432,134 @@ function New-PulseOpacityAnim([double]$peak, [int]$startMs, [int]$fadeInMs, [int
     $kf
 }
 
+function Invoke-BrandSheenSweep {
+    if ($Snapshot -or $script:HeroPaused -or $script:VisualsIdle) { return }
+    try {
+        if ($ui.BrandLogoSheen -and $ui.BrandLogoSheenX) {
+            $ui.BrandLogoSheenX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim 74.0 760 (New-CubicEase 'EaseInOut') 0.0))
+            $ui.BrandLogoSheen.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-PulseOpacityAnim 0.92 0 90 420 760))
+        }
+    } catch { }
+}
+
+function Set-BrandMotionRunning([bool]$on) {
+    if ($Snapshot -or -not $on) {
+        try {
+            if ($ui.BrandLogoFloat)  { $ui.BrandLogoFloat.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $null); $ui.BrandLogoFloat.Y = 0 }
+            if ($ui.BrandLogoRot)    { $ui.BrandLogoRot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $null); $ui.BrandLogoRot.Angle = 0 }
+            if ($ui.BrandRimRot)     { $ui.BrandRimRot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $null); $ui.BrandRimRot.Angle = 0 }
+            if ($ui.BrandLogoGlow)   {
+                $ui.BrandLogoGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::OpacityProperty, $null)
+                $ui.BrandLogoGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::BlurRadiusProperty, $null)
+                $ui.BrandLogoGlow.Opacity = 0.58; $ui.BrandLogoGlow.BlurRadius = 16
+            }
+            if ($ui.BrandTitleFloat) { $ui.BrandTitleFloat.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $null); $ui.BrandTitleFloat.Y = 0 }
+            if ($ui.BrandTitleGlow)  {
+                $ui.BrandTitleGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::OpacityProperty, $null)
+                $ui.BrandTitleGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::BlurRadiusProperty, $null)
+                $ui.BrandTitleGlow.Opacity = 0.82; $ui.BrandTitleGlow.BlurRadius = 10
+            }
+            if ($ui.BrandBarGlintX)  { $ui.BrandBarGlintX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null); $ui.BrandBarGlintX.X = -24 }
+        } catch { }
+        return
+    }
+    try {
+        $sine = New-Object Windows.Media.Animation.SineEase
+        $sine.EasingMode = [Windows.Media.Animation.EasingMode]::EaseInOut
+
+        if ($ui.BrandLogoFloat) {
+            $aFloat = New-Object Windows.Media.Animation.DoubleAnimation
+            $aFloat.From = 0.0; $aFloat.To = -2.0
+            $aFloat.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2600))
+            $aFloat.AutoReverse = $true; $aFloat.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aFloat.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aFloat, 60)
+            $ui.BrandLogoFloat.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $aFloat)
+        }
+        if ($ui.BrandLogoRot) {
+            $aRot = New-Object Windows.Media.Animation.DoubleAnimation
+            $aRot.From = -1.6; $aRot.To = 1.6
+            $aRot.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(3800))
+            $aRot.AutoReverse = $true; $aRot.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aRot.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aRot, 60)
+            $ui.BrandLogoRot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $aRot)
+        }
+        if ($ui.BrandRimRot) {
+            $aRim = New-Object Windows.Media.Animation.DoubleAnimation
+            $aRim.From = 0.0; $aRim.To = 360.0
+            $aRim.Duration = New-Object Windows.Duration ([TimeSpan]::FromSeconds(6.5))
+            $aRim.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aRim, 30)
+            $ui.BrandRimRot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $aRim)
+        }
+        if ($ui.BrandLogoGlow) {
+            $aGo = New-Object Windows.Media.Animation.DoubleAnimation
+            $aGo.From = 0.44; $aGo.To = 0.88
+            $aGo.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2600))
+            $aGo.AutoReverse = $true; $aGo.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aGo.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aGo, 30)
+            $ui.BrandLogoGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::OpacityProperty, $aGo)
+
+            $aGb = New-Object Windows.Media.Animation.DoubleAnimation
+            $aGb.From = 12.0; $aGb.To = 22.0
+            $aGb.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2600))
+            $aGb.AutoReverse = $true; $aGb.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aGb.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aGb, 30)
+            $ui.BrandLogoGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::BlurRadiusProperty, $aGb)
+        }
+        if ($ui.BrandTitleFloat) {
+            $aTf = New-Object Windows.Media.Animation.DoubleAnimation
+            $aTf.From = 0.0; $aTf.To = -1.2
+            $aTf.BeginTime = [TimeSpan]::FromMilliseconds(450)
+            $aTf.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2600))
+            $aTf.AutoReverse = $true; $aTf.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aTf.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aTf, 60)
+            $ui.BrandTitleFloat.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $aTf)
+        }
+        if ($ui.BrandTitleGlow) {
+            $aTo = New-Object Windows.Media.Animation.DoubleAnimation
+            $aTo.From = 0.56; $aTo.To = 0.98
+            $aTo.BeginTime = [TimeSpan]::FromMilliseconds(450)
+            $aTo.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2600))
+            $aTo.AutoReverse = $true; $aTo.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aTo.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aTo, 30)
+            $ui.BrandTitleGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::OpacityProperty, $aTo)
+
+            $aTb = New-Object Windows.Media.Animation.DoubleAnimation
+            $aTb.From = 8.0; $aTb.To = 16.0
+            $aTb.BeginTime = [TimeSpan]::FromMilliseconds(450)
+            $aTb.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2600))
+            $aTb.AutoReverse = $true; $aTb.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aTb.EasingFunction = $sine
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aTb, 30)
+            $ui.BrandTitleGlow.BeginAnimation([Windows.Media.Effects.DropShadowEffect]::BlurRadiusProperty, $aTb)
+        }
+        if ($ui.BrandBarGlintX) {
+            $aBar = New-Object Windows.Media.Animation.DoubleAnimation
+            $aBar.From = -24.0; $aBar.To = 70.0
+            $aBar.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2800))
+            $aBar.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+            $aBar.EasingFunction = (New-CubicEase 'EaseInOut')
+            [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($aBar, 60)
+            $ui.BrandBarGlintX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $aBar)
+        }
+    } catch { }
+}
+
 function Start-PlayShimmerLoop {
     if ($Snapshot -or -not $ui.PlayShimmer) { return }
     if (-not $script:ShimmerTimer) {
         $st = New-Object Windows.Threading.DispatcherTimer
         $st.Interval = [TimeSpan]::FromSeconds(4.6)
         $st.Add_Tick({
-            if ($script:HeroPaused -or $script:Launching -or $script:Page -ne 'home') { return }
+            if ($script:HeroPaused -or $script:Launching) { return }
+            Invoke-BrandSheenSweep
+            if ($script:Page -ne 'home') { return }
             try {
                 $ui.PlayShimmerX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim 430.0 900 (New-CubicEase 'EaseInOut') 0.0))
                 $ui.PlayShimmer.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-PulseOpacityAnim 0.95 0 90 480 900))
@@ -6524,6 +6686,24 @@ function Init-LiquidPhysics {
         }
     })
     Start-PlayShimmerLoop
+    Set-BrandMotionRunning $true
+    if ($ui.DragSide -and $ui.BrandLogoScale) {
+        $ui.DragSide.Add_MouseEnter({
+            if ($Snapshot) { return }
+            try {
+                $ui.BrandLogoScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.07 200 (New-CubicEase 'EaseOut')))
+                $ui.BrandLogoScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.07 200 (New-CubicEase 'EaseOut')))
+                Invoke-BrandSheenSweep
+            } catch { }
+        })
+        $ui.DragSide.Add_MouseLeave({
+            if ($Snapshot) { return }
+            try {
+                $ui.BrandLogoScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 1.0 240 (New-CubicEase 'EaseOut')))
+                $ui.BrandLogoScale.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 1.0 240 (New-CubicEase 'EaseOut')))
+            } catch { }
+        })
+    }
 }
 
 function Set-CinemaMode([bool]$on) {
@@ -7022,6 +7202,7 @@ function Set-VisualsIdle([bool]$idle) {
         if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Stop() } catch { } }
         Stop-HeroKenBurns
         Set-PlayAuraRunning $false
+        Set-BrandMotionRunning $false
     } elseif (-not $script:HeroPaused -and -not $script:Running) {
         if ($script:ThemeScenes.Count) {
             $sc = $script:ThemeScenes[$script:SceneIndex]
@@ -7032,6 +7213,7 @@ function Set-VisualsIdle([bool]$idle) {
         }
         if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Start() } catch { } }
         Set-PlayAuraRunning ([bool]($script:GameExe -and $script:DarnerExe))
+        Set-BrandMotionRunning $true
     }
 }
 
@@ -7048,6 +7230,7 @@ function Set-HeroPaused([bool]$paused) {
         if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Stop() } catch { } }
         Stop-HeroKenBurns
         Set-PlayAuraRunning $false
+        Set-BrandMotionRunning $false
         if ($script:MusicPlayer) { try { $script:MusicPlayer.Pause() } catch { } }
         Set-EqRunning $false
     } else {
@@ -7061,6 +7244,7 @@ function Set-HeroPaused([bool]$paused) {
         }
         if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Start() } catch { } }
         Set-PlayAuraRunning ([bool]($script:GameExe -and $script:DarnerExe -and -not $script:Running))
+        Set-BrandMotionRunning $true
         if ($script:MusicPlayer -and -not [bool]$script:State.audioMuted -and (Get-AudioVolumePct) -gt 0) { try { $script:MusicPlayer.Play() } catch { } }
         Update-AudioButton
     }
@@ -7073,6 +7257,7 @@ function Stop-HeroMedia {
     Stop-HeroKenBurns
     Stop-ReelSyncTimer
     Stop-LaunchTimers
+    Set-BrandMotionRunning $false
     if ($script:IntroTimer) { try { $script:IntroTimer.Stop() } catch { }; $script:IntroTimer = $null }
     if ($script:ParallaxActive -and $script:RenderHandler) {
         $script:ParallaxActive = $false

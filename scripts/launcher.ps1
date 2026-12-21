@@ -8609,10 +8609,12 @@ function New-EngineVisualTile([string]$engId) {
     $spec = switch ($engId) {
         'darner-liquid'    { @{ Bg = '#4CF43F7A'; Rim = '#88FF8A54'; Fg = '#FFE4EE'; Glyph = [char]0xE945 } }
         'darner-official'  { @{ Bg = '#3A6366F1'; Rim = '#66818CF8'; Fg = '#C7D2FE'; Glyph = [char]0xE950 } }
+        'larp-more-better' { @{ Bg = '#3EF59E0B'; Rim = '#77FCD34D'; Fg = '#FEF08A'; Glyph = [char]0xE945 } }
         'tequila'          { @{ Bg = '#3AF59E0B'; Rim = '#66FBBF24'; Fg = '#FDE68A'; Glyph = [char]0xE734 } }
         'vodka'            { @{ Bg = '#3A06B6D4'; Rim = '#6622D3EE'; Fg = '#A5F3FC'; Glyph = [char]0xEC4A } }
         'vodka-rdna'       { @{ Bg = '#3AEF4444'; Rim = '#66F87171'; Fg = '#FECACA'; Glyph = [char]0xE945 } }
         'vodka-legacy'     { @{ Bg = '#3A8B5CF6'; Rim = '#66A78BFA'; Fg = '#DDD6FE'; Glyph = [char]0xEA18 } }
+        'pengvin'          { @{ Bg = '#3414B8A6'; Rim = '#662DD4BF'; Fg = '#99F6E4'; Glyph = [char]0xE756 } }
         default            { @{ Bg = '#3410B981'; Rim = '#5534D399'; Fg = '#A7F3D0'; Glyph = [char]0xE74E } }
     }
     $tile = New-Object Windows.Controls.Border
@@ -8694,11 +8696,13 @@ function Update-Engines {
 
         $left = New-Object Windows.Controls.StackPanel
         [Windows.Controls.Grid]::SetColumn($left, 1)
+        $isLinuxOnly = ([string]$eng.installType -eq 'linux-only')
         $hdr = New-Object Windows.Controls.WrapPanel
         [void]$hdr.Children.Add((New-Text ([string]$eng.name) 13.5 '#FFFFFF' -Bold))
         if ($isRec) { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.rec') '#44F43F7A' '#FFD1DC' '#88FF6B95')) }
+        if ($isLinuxOnly) { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.linux_only') '#40F59E0B' '#FDE68A' '#77FBBF24')) }
         if ($eng.category -eq 'tool') { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.tool') '#3038BDF8' '#BAE6FD' '#5538BDF8')) }
-        if ($st.Installed) {
+        if (-not $isLinuxOnly -and $st.Installed) {
             $bLbl = if ($eng.installType -eq 'darner-root') { T 'eng.badge.active' } elseif ($st.Version) { T 'ws.badge.uptodate' $st.Version } else { T 'eng.badge.installed' }
             [void]$hdr.Children.Add((New-Badge $bLbl '#2A10B981' '#6EE7B7' '#5534D399'))
             if ($hasUpdate) { [void]$hdr.Children.Add((New-Badge (T 'ws.badge.update_avail' $latestVer) '#48F43F7A' '#FFD1DC' '#88FF6B95')) }
@@ -8724,31 +8728,33 @@ function Update-Engines {
         $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
         [Windows.Controls.Grid]::SetColumn($right, 2)
 
-        if ($st.Installed) {
-            $launchBtn = New-Object Windows.Controls.Button
-            $launchBtn.Style = $win.FindResource('Primary'); $launchBtn.Content = T 'eng.btn.launch'; $launchBtn.Margin = '0,0,6,0'
-            $launchBtn.Tag = @{ Eng = $eng; St = $st }
-            $launchBtn.Add_Click({ param($s, $e) Invoke-Safe { Start-ExternalEngine $s.Tag.Eng $s.Tag.St } })
-            [void]$right.Children.Add($launchBtn)
-        }
+        if (-not $isLinuxOnly) {
+            if ($st.Installed) {
+                $launchBtn = New-Object Windows.Controls.Button
+                $launchBtn.Style = $win.FindResource('Primary'); $launchBtn.Content = T 'eng.btn.launch'; $launchBtn.Margin = '0,0,6,0'
+                $launchBtn.Tag = @{ Eng = $eng; St = $st }
+                $launchBtn.Add_Click({ param($s, $e) Invoke-Safe { Start-ExternalEngine $s.Tag.Eng $s.Tag.St } })
+                [void]$right.Children.Add($launchBtn)
+            }
 
-        $instBtn = New-Object Windows.Controls.Button
-        $instBtn.Style = $win.FindResource($(if ($st.Installed) { 'Ghost' } else { 'Primary' }))
-        $instBtn.Content = if ($busy) { T 'install.working' } elseif ($st.Installed) { T 'eng.btn.update' } else { T 'eng.btn.install' ([int]$eng.sizeMB) }
-        $instBtn.IsEnabled = -not $busy; $instBtn.Margin = '0,0,6,0'; $instBtn.Tag = $eng
-        $instBtn.Add_Click({ param($s, $e) Invoke-Safe { [void](Start-WorkshopInstall 'engine' $s.Tag) } })
-        [void]$right.Children.Add($instBtn)
+            $instBtn = New-Object Windows.Controls.Button
+            $instBtn.Style = $win.FindResource($(if ($st.Installed) { 'Ghost' } else { 'Primary' }))
+            $instBtn.Content = if ($busy) { T 'install.working' } elseif ($st.Installed) { T 'eng.btn.update' } else { T 'eng.btn.install' ([int]$eng.sizeMB) }
+            $instBtn.IsEnabled = -not $busy; $instBtn.Margin = '0,0,6,0'; $instBtn.Tag = $eng
+            $instBtn.Add_Click({ param($s, $e) Invoke-Safe { [void](Start-WorkshopInstall 'engine' $s.Tag) } })
+            [void]$right.Children.Add($instBtn)
 
-        if ($st.Installed -and (Test-Path -LiteralPath $st.Dir)) {
-            $dirBtn = New-Object Windows.Controls.Button
-            $dirBtn.Style = $win.FindResource('Ghost'); $dirBtn.Content = T 'eng.btn.open_dir'; $dirBtn.Margin = '0,0,6,0'; $dirBtn.Tag = $st.Dir
-            $dirBtn.Add_Click({ param($s, $e) Start-Process explorer.exe ([string]$s.Tag) })
-            [void]$right.Children.Add($dirBtn)
+            if ($st.Installed -and (Test-Path -LiteralPath $st.Dir)) {
+                $dirBtn = New-Object Windows.Controls.Button
+                $dirBtn.Style = $win.FindResource('Ghost'); $dirBtn.Content = T 'eng.btn.open_dir'; $dirBtn.Margin = '0,0,6,0'; $dirBtn.Tag = $st.Dir
+                $dirBtn.Add_Click({ param($s, $e) Start-Process explorer.exe ([string]$s.Tag) })
+                [void]$right.Children.Add($dirBtn)
+            }
         }
 
         if ($eng.url) {
             $urlBtn = New-Object Windows.Controls.Button
-            $urlBtn.Style = $win.FindResource('Ghost'); $urlBtn.Content = T 'eng.btn.open_page'; $urlBtn.Tag = [string]$eng.url
+            $urlBtn.Style = $win.FindResource('Ghost'); $urlBtn.Content = if ($isLinuxOnly) { T 'eng.btn.linux_page' } else { T 'eng.btn.open_page' }; $urlBtn.Tag = [string]$eng.url
             $urlBtn.Add_Click({ param($s, $e) Start-Process ([string]$s.Tag) })
             [void]$right.Children.Add($urlBtn)
         }

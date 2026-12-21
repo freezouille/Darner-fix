@@ -325,6 +325,9 @@ $cat = (Get-Content -LiteralPath $srcCat -Raw -Encoding UTF8).TrimStart([char]0x
 $list = if ($Kind -eq 'engine') { $cat.engines } else { $cat.mods }
 $item = $list | Where-Object { $_.id -eq $Id } | Select-Object -First 1
 if (-not $item) { throw "Unknown $Kind id: $Id" }
+if ($item.installType -eq 'linux-only') {
+    throw "$($item.name) is Linux-only for now and cannot be installed on Windows"
+}
 
 Write-Output "Resolving latest release for $($item.name)..."
 $resolved = Resolve-ReleaseAndAsset $item
@@ -377,7 +380,7 @@ try {
             Write-Output 'Extracting archive...'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
             $srcRoot = Get-SingleNestedRoot $extDir
-            $preserve = @('settings.ini', 'launcher.json', 'vise.ini')
+            $preserve = @('settings.ini', 'launcher.json', 'vise.ini', 'lmb.toml')
             foreach ($f in Get-ChildItem -LiteralPath $srcRoot -Recurse -File) {
                 $relPath = $f.FullName.Substring($srcRoot.Length).TrimStart('\')
                 $dstFile = Join-Path $engDir $relPath

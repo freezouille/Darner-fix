@@ -562,10 +562,10 @@ function Find-Sdl3([string]$darnerDir, [string]$gameDir) {
 function Get-FeaturedMods([string]$modsDir) {
     $hasVh = [bool]($modsDir -and (Test-Path -LiteralPath (Join-Path $modsDir 'ViceHook.dll') -PathType Leaf))
     $defs = @(
-        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead — Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
-        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky — Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n"; ConflictsWith = @('DynamicWeatherSeasons.asi') }
-        @{ Id = 'dws'; FileName = 'DynamicWeatherSeasons.asi'; Name = 'Dynamic Weather & Seasons — Snow & Seasons (kGierek)'; Script = 'get-dws.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @('SameSky.asi') }
-        @{ Id = 'jfcontrols'; FileName = 'native_input.dll'; Name = 'JF PC Native Controls — Keyboard & Mouse (jfmmm)'; Script = 'get-jfcontrols.ps1'; MB = 2; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
+        @{ Id = 'homestead'; FileName = 'homestead.dll'; Name = 'Homestead - Solo Real Estate (seven/homestead)'; Script = 'get-homestead.ps1'; MB = 75; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
+        @{ Id = 'samesky'; FileName = 'SameSky.asi'; Name = 'SameSky - Real-World Weather (CHampppppppp/SameSky)'; Script = 'get-samesky.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = 'SameSky.ini'; DefaultIniContent = "[SameSky]`r`nCity=auto`r`nEnabled=1`r`nMode=1`r`n"; ConflictsWith = @('DynamicWeatherSeasons.asi') }
+        @{ Id = 'dws'; FileName = 'DynamicWeatherSeasons.asi'; Name = 'Dynamic Weather & Seasons - Snow & Seasons (kGierek)'; Script = 'get-dws.ps1'; MB = $(if ($hasVh) { 1 } else { 13 }); DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @('SameSky.asi') }
+        @{ Id = 'jfcontrols'; FileName = 'native_input.dll'; Name = 'JF PC Native Controls - Keyboard & Mouse (jfmmm)'; Script = 'get-jfcontrols.ps1'; MB = 2; DefaultIni = $null; DefaultIniContent = $null; ConflictsWith = @() }
     )
     $out = @()
     foreach ($d in $defs) {
@@ -2331,7 +2331,7 @@ function Get-Components($pc) {
         [pscustomobject]@{ Id = 'd3d12'; Name = 'D3D12 Agility SDK (Microsoft)'; Present = [bool]$pc.Agility; Partial = $false
             Useful = [bool]$pc.Windows10; Required = [bool]$pc.Windows10; Show = [bool]($pc.Windows10 -or $pc.Agility); Script = 'get-d3d12.ps1'; Verb = 'get-d3d12'; MB = 22
             To = $(if ($dDir) { Join-Path $dDir 'D3D12' } else { $null }); Declined = $null; About = 'comp.d3d12.about' }
-        [pscustomobject]@{ Id = 'sdl3'; Name = 'SDL3 — DualSense / DualShock 4 (libsdl.org)'; Present = [bool]$pc.Sdl3; Partial = $false
+        [pscustomobject]@{ Id = 'sdl3'; Name = 'SDL3 - DualSense / DualShock 4 (libsdl.org)'; Present = [bool]$pc.Sdl3; Partial = $false
             Useful = $false; Required = $false; Show = $true; Script = 'get-sdl3.ps1'; Verb = ''; MB = 3
             To = $(if ($dDir) { $dDir } else { Join-Path $vhome 'sdl3' }); Declined = $null; About = 'comp.sdl3.about' }
     )
@@ -7257,7 +7257,7 @@ function Update-Settings {
             $fTitle = T "mod.$($fm.Id).title"
             if ($fm.Installed -and $wsInstMap -and $wsInstMap.mods -and $wsInstMap.mods.ContainsKey($fm.Id) -and $wsInstMap.mods[$fm.Id].version) {
                 $fVer = [string]$wsInstMap.mods[$fm.Id].version
-                if ($fTitle -match '^([^—–-]+?)\s*([—–-].*)$') { $fTitle = "$($Matches[1].Trim()) ($fVer) $($Matches[2].Trim())" } else { $fTitle = "$fTitle ($fVer)" }
+                if ($fTitle -match '^([^\u2014\u2013-]+?)\s*([\u2014\u2013-].*)$') { $fTitle = "$($Matches[1].Trim()) ($fVer) $($Matches[2].Trim())" } else { $fTitle = "$fTitle ($fVer)" }
             }
             [void]$fSp.Children.Add((New-Text $fTitle 12.5 '#FFFFFF' -Bold -Wrap))
             $fSub = if ($fm.Enabled) { T "mod.$($fm.Id).sub_on" } elseif ($fm.Installed) { T "mod.$($fm.Id).sub_off" } else { T "mod.$($fm.Id).sub_missing" }

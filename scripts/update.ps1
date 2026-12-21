@@ -19,7 +19,8 @@ param(
     [switch]$NoBuild,
     [string]$Branch = '',
     [switch]$LauncherOnly,
-    [switch]$EngineOnly
+    [switch]$EngineOnly,
+    [switch]$MediaOnly
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -396,12 +397,161 @@ function Sync-DesktopShortcut([string]$to, [string]$desktopDir = '', [switch]$Cr
     $res
 }
 
-function Format-UpdateCheckLine([bool]$newFiles, [bool]$owed, [bool]$exeNew, [string]$short, [string]$msg, [string]$rbLabel) {
+function Format-UpdateCheckLine([bool]$newFiles, [bool]$owed, [bool]$exeNew, [string]$short, [string]$msg, [string]$rbLabel, [string]$mediaLabel = '') {
     $hasLauncher = ($newFiles -or $owed)
-    if ($hasLauncher -and $exeNew -and $rbLabel) { return "New: $short ($msg) | Engine: $rbLabel" }
-    if ($hasLauncher) { return "New: $short ($msg)" }
-    if ($exeNew) { return "Engine: $rbLabel" }
-    ''
+    $parts = New-Object Collections.Generic.List[string]
+    if ($hasLauncher) { $parts.Add("New: $short ($msg)") }
+    if ($mediaLabel)  { $parts.Add("Media: $mediaLabel") }
+    if ($exeNew -and $rbLabel) { $parts.Add("Engine: $rbLabel") }
+    ($parts -join ' | ')
+}
+
+function Get-MediaCatalog([string]$to) {
+    $p = Join-Path $to 'catalogs\media.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+    try { $c = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+    $mUrl = [string]$c.manifestUrl
+    $bUrl = ([string]$c.baseUrl).TrimEnd('/')
+    $hostAllow = ([string]$c.allowedHost).Trim().ToLowerInvariant()
+    if (-not $mUrl -or -not $bUrl -or -not $hostAllow) { return $null }
+    if ($mUrl -notmatch '^https://' -or $bUrl -notmatch '^https://') { return $null }
+    try {
+        if (([Uri]$mUrl).Host.ToLowerInvariant() -ne $hostAllow) { return $null }
+        if (([Uri]$bUrl).Host.ToLowerInvariant() -ne $hostAllow) { return $null }
+    } catch { return $null }
+    @{ manifestUrl = $mUrl; baseUrl = $bUrl; allowedHost = $hostAllow }
+}
+
+function Get-MediaPackManifest([string]$tmp, $cat) {
+    if (-not $cat) { return $null }
+    $f = Join-Path $tmp 'media-pack.json'
+    & curl.exe --location --fail --silent --proto '=https' --max-redirs 3 --connect-timeout 6 --max-time 10 -H 'User-Agent: darner-update' --output $f $cat.manifestUrl 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $f -PathType Leaf)) { return $null }
+    try {
+        $mp = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $mp -or -not $mp.files) { return $null }
+        return $mp
+    } catch { return $null }
+}
+
+function Get-MissingMediaFiles([string]$to, $mp) {
+    $missing = New-Object Collections.Generic.List[object]
+    $bytes = [int64]0
+    if (-not $mp -or -not $mp.files) { return @{ Items = @(); Bytes = [int64]0 } }
+    $themeDir = Join-Path $to 'theme'
+    foreach ($entry in @($mp.files)) {
+        $name = [string]$entry.name
+        $sha = ([string]$entry.sha256).ToLowerInvariant()
+        $sz = [int64]$entry.size
+        if ($name -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$' -or $name -match '\.\.') { continue }
+        if ($sha -notmatch '^[0-9a-f]{64}$' -or $sz -le 0) { continue }
+        $ok = $false
+        foreach ($cand in @((Join-Path $themeDir $name), (Join-Path $themeDir "$name.pending"))) {
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                $ci = Get-Item -LiteralPath $cand -ErrorAction SilentlyContinue
+                if ($ci -and $ci.Length -eq $sz -and ((Get-Sha256 $cand).ToLowerInvariant() -eq $sha)) {
+                    $ok = $true; break
+                }
+            }
+        }
+        if (-not $ok) {
+            $missing.Add($entry)
+            $bytes += $sz
+        }
+    }
+    @{ Items = @($missing.ToArray()); Bytes = $bytes }
+}
+
+function Format-MediaLabel($mp, $miss) {
+    if (-not $mp -or -not $miss -or -not $miss.Items.Count) { return '' }
+    $ver = if ($mp.version) { "v$($mp.version)" } else { 'pack' }
+    $mb = [math]::Max(1, [int][math]::Round($miss.Bytes / 1MB))
+    "$ver ($($miss.Items.Count), $mb MB)"
+}
+
+function Save-MediaPart([string]$url, [string]$file, [string]$allowedHost) {
+    if ($url -notmatch '^https://') { throw "refusing non-HTTPS media URL: $url" }
+    if (([Uri]$url).Host.ToLowerInvariant() -ne $allowedHost) { throw "refusing untrusted media host: $url" }
+    $last = 0
+    for ($try = 1; $try -le 3; $try++) {
+        $args = @('--location', '--fail', '--show-error', '--silent', '--proto', '=https', '--max-redirs', '3',
+            '--connect-timeout', '10', '--max-time', '120', '--retry', '1', '--retry-delay', '2',
+            '-H', 'User-Agent: darner-update', '--output', $file, $url)
+        & curl.exe @args
+        $last = $LASTEXITCODE
+        if ($last -eq 0 -and (Test-Path -LiteralPath $file -PathType Leaf)) { return }
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        if ($try -lt 3) { Start-Sleep -Seconds 1 }
+    }
+    throw "could not download media $url (curl exit $last)"
+}
+
+function Sync-MediaPack([string]$to, [string]$tmp, $cat, $mp, $miss) {
+    if (-not $cat -or -not $mp -or -not $miss -or -not $miss.Items.Count) { return @{ Installed = 0; Pending = 0 } }
+    $themeDir = Join-Path $to 'theme'
+    New-Item -ItemType Directory -Force $themeDir | Out-Null
+    $work = Join-Path $tmp 'media'
+    New-Item -ItemType Directory -Force $work | Out-Null
+    $total = $miss.Items.Count
+    $totalBytes = [math]::Max([int64]1, [int64]$miss.Bytes)
+    $doneBytes = [int64]0
+    $installed = 0
+    $pending = 0
+    for ($i = 0; $i -lt $total; $i++) {
+        $entry = $miss.Items[$i]
+        $name = [string]$entry.name
+        $wantSha = ([string]$entry.sha256).ToLowerInvariant()
+        $wantSize = [int64]$entry.size
+        Write-Host ("Media {0}/{1}: {2} ({3:N1} MB)" -f ($i + 1), $total, $name, ($wantSize / 1MB))
+        $staged = Join-Path $work $name
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        $parts = @(if ($entry.parts) { $entry.parts } elseif ($entry.path) { [string]$entry.path })
+        if (-not $parts.Count) { throw "invalid media entry (no path/parts): $name" }
+        if ($parts.Count -eq 1) {
+            $rel = [string]$parts[0]
+            if ($rel -notmatch '^theme/[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$' -or $rel -match '\.\.') { throw "unsafe media path: $rel" }
+            Save-MediaPart "$($cat.baseUrl)/$rel" $staged $cat.allowedHost
+        } else {
+            $outStream = [IO.File]::Create($staged)
+            try {
+                for ($pi = 0; $pi -lt $parts.Count; $pi++) {
+                    $rel = [string]$parts[$pi]
+                    if ($rel -notmatch '^theme/[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$' -or $rel -match '\.\.') { throw "unsafe media part path: $rel" }
+                    $partTmp = Join-Path $work ("part-$i-$pi.bin")
+                    Save-MediaPart "$($cat.baseUrl)/$rel" $partTmp $cat.allowedHost
+                    $inStream = [IO.File]::OpenRead($partTmp)
+                    try { $inStream.CopyTo($outStream) } finally { $inStream.Dispose() }
+                    Remove-Item -LiteralPath $partTmp -Force -ErrorAction SilentlyContinue
+                }
+            } finally { $outStream.Dispose() }
+        }
+        $stInfo = Get-Item -LiteralPath $staged -ErrorAction SilentlyContinue
+        if (-not $stInfo -or $stInfo.Length -ne $wantSize) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+            throw "media size mismatch for $name"
+        }
+        $gotSha = (Get-Sha256 $staged).ToLowerInvariant()
+        if ($gotSha -ne $wantSha) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+            throw "media SHA-256 mismatch for $name"
+        }
+        $dst = Join-Path $themeDir $name
+        $pendDst = "$dst.pending"
+        try {
+            Copy-Item -LiteralPath $staged -Destination $dst -Force
+            if (Test-Path -LiteralPath $pendDst -PathType Leaf) { Remove-Item -LiteralPath $pendDst -Force -ErrorAction SilentlyContinue }
+            $installed++
+        } catch {
+            Copy-Item -LiteralPath $staged -Destination $pendDst -Force
+            $pending++
+        }
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        $doneBytes += $wantSize
+        $pct = [math]::Min(99, [int][math]::Round(($doneBytes * 100.0) / $totalBytes))
+        [Console]::Error.WriteLine("$pct%")
+    }
+    [Console]::Error.WriteLine('100%')
+    @{ Installed = $installed; Pending = $pending }
 }
 
 function Invoke-Update {
@@ -416,12 +566,24 @@ function Invoke-Update {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('darner-update-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
+        if ($MediaOnly) {
+            $mCat = Get-MediaCatalog $To
+            if (-not $mCat) { Write-Host 'No media pack catalog configured.'; return 0 }
+            $mp = Get-MediaPackManifest $tmp $mCat
+            if (-not $mp) { throw "could not reach media CDN ($($mCat.allowedHost))" }
+            $miss = Get-MissingMediaFiles $To $mp
+            if (-not $miss.Items.Count) { Write-Host "Media pack up to date (v$($mp.version))"; return 0 }
+            if ($Check) { Write-Host ("Media: " + (Format-MediaLabel $mp $miss)); return 2 }
+            $ms = Sync-MediaPack $To $tmp $mCat $mp $miss
+            Write-Host ("Media pack v{0} ready: {1} installed, {2} queued for restart" -f $mp.version, $ms.Installed, $ms.Pending)
+            return 0
+        }
         $old = Read-Manifest $manifest
         $script:Branch = Resolve-Branch $Branch $old
         $latest = Get-Latest $tmp $UiBranch
         $prof = Get-BuildProfile $To
         $short = $latest.sha.Substring(0, 7)
-        $missingStandalone = $standalone -and ((@('scripts\LauncherStub.cs', 'apps\darner\launcher-gtavi.ico', 'catalogs\engines.json', 'catalogs\workshop.json', 'scripts\get-workshop.ps1', 'scripts\get-news.ps1', 'scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-dws.ps1', 'scripts\get-jfcontrols.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf))
+        $missingStandalone = $standalone -and ((@('scripts\LauncherStub.cs', 'apps\darner\launcher-gtavi.ico', 'catalogs\engines.json', 'catalogs\workshop.json', 'catalogs\media.json', 'scripts\get-workshop.ps1', 'scripts\get-news.ps1', 'scripts\get-homestead.ps1', 'scripts\get-samesky.ps1', 'scripts\get-dws.ps1', 'scripts\get-jfcontrols.ps1', 'scripts\get-vicehook.ps1') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $To $_) -PathType Leaf) }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $To 'Launcher-GTA-VI.exe') -PathType Leaf))
         $newFiles = (-not $EngineOnly) -and (-not $old -or $old.sha -ne $latest.sha -or $old.uiBranch -ne $UiBranch -or $missingStandalone)
         $owed = (-not $LauncherOnly) -and (-not $EngineOnly) -and [bool]($old -and -not $old.built -and $prof -and -not $NoBuild)
         $exePath = Join-Path $To 'darner.exe'
@@ -430,8 +592,13 @@ function Invoke-Update {
         $rb = if (-not $LauncherOnly -and -not $prof -and -not $NoBuild) { Get-ReleaseBuild $tmp $script:Branch } else { $null }
         $exeNew = (-not $LauncherOnly) -and (Test-ExeOwed $rb $prof $have $exePath $oldExe)
         $rbLabel = Get-ReleaseLabel $rb
-        if (-not $newFiles -and -not $owed -and -not $exeNew) { Write-Host "Up to date: $short ($($latest.message))"; return 0 }
-        if ($Check) { Write-Host (Format-UpdateCheckLine $newFiles $owed $exeNew $short $latest.message $rbLabel); return 2 }
+        $mCat = if (-not $EngineOnly) { Get-MediaCatalog $To } else { $null }
+        $mp = if ($mCat) { Get-MediaPackManifest $tmp $mCat } else { $null }
+        $mMiss = if ($mp) { Get-MissingMediaFiles $To $mp } else { @{ Items = @(); Bytes = [int64]0 } }
+        $mediaNew = [bool]($mMiss.Items.Count -gt 0)
+        $mediaLabel = if ($mediaNew) { Format-MediaLabel $mp $mMiss } else { '' }
+        if (-not $newFiles -and -not $owed -and -not $exeNew -and -not $mediaNew) { Write-Host "Up to date: $short ($($latest.message))"; return 0 }
+        if ($Check) { Write-Host (Format-UpdateCheckLine $newFiles $owed $exeNew $short $latest.message $rbLabel $mediaLabel); return 2 }
 
         $r = @{ Files = $(if ($old) { $old.files } else { @{} }); Changed = @(); Kept = @() }
         $backup = Join-Path $vhome ('update-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -456,6 +623,21 @@ function Invoke-Update {
             $r = Sync-Tree $top[0].FullName $To $(if ($old) { $old.files }) $backup $filter
             Write-Host ("{0} files changed" -f $r.Changed.Count)
             if ($r.Kept.Count) { Write-Host ("{0} files changed here were kept in {1}" -f $r.Kept.Count, $backup) }
+            if (-not $mCat) {
+                $mCat = Get-MediaCatalog $To
+                if ($mCat) {
+                    $mp = Get-MediaPackManifest $tmp $mCat
+                    if ($mp) { $mMiss = Get-MissingMediaFiles $To $mp; $mediaNew = [bool]($mMiss.Items.Count -gt 0) }
+                }
+            }
+        }
+        if ($mediaNew -and -not $EngineOnly -and $mCat -and $mp) {
+            try {
+                $ms = Sync-MediaPack $To $tmp $mCat $mp $mMiss
+                Write-Host ("Media pack v{0} synced from Cloudflare: {1} installed, {2} queued" -f $mp.version, $ms.Installed, $ms.Pending)
+            } catch {
+                Write-Host ("Media pack skipped: $($_.Exception.Message)")
+            }
         }
 
         $need = $owed -or @($r.Changed | Where-Object { $_ -match $BuildInputs }).Count -gt 0

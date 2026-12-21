@@ -4656,21 +4656,25 @@ $script:Updated = $false
 $launcherPath = $PSCommandPath
 
 function Parse-UpdateCheckLine([string]$raw) {
-    $res = @{ HasLauncher = $false; Launcher = ''; HasEngine = $false; Engine = '' }
+    $res = @{ HasLauncher = $false; Launcher = ''; HasMedia = $false; Media = ''; HasEngine = $false; Engine = '' }
     $s = ([string]$raw).Trim()
     if (-not $s) { return $res }
-    if ($s -match '^New:\s*(.+?)\s*\|\s*Engine:\s*(.+)$') {
+    if ($s -match '^New:\s*(.+?),\s*darner\.exe\s+(.+)$') {
         $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
         $res.HasEngine = $true; $res.Engine = $Matches[2].Trim()
-    } elseif ($s -match '^Engine:\s*(.+)$') {
-        $res.HasEngine = $true; $res.Engine = $Matches[1].Trim()
-    } elseif ($s -match '^New:\s*(.+?),\s*darner\.exe\s+(.+)$') {
-        $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
-        $res.HasEngine = $true; $res.Engine = $Matches[2].Trim()
-    } elseif ($s -match '^New:\s*(.+)$') {
-        $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
-    } else {
-        $res.HasLauncher = $true; $res.Launcher = $s
+        return $res
+    }
+    $segs = @($s -split '\s*\|\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($seg in $segs) {
+        if ($seg -match '^New:\s*(.+)$') {
+            $res.HasLauncher = $true; $res.Launcher = $Matches[1].Trim()
+        } elseif ($seg -match '^Media:\s*(.+)$') {
+            $res.HasMedia = $true; $res.Media = $Matches[1].Trim()
+        } elseif ($seg -match '^Engine:\s*(.+)$') {
+            $res.HasEngine = $true; $res.Engine = $Matches[1].Trim()
+        } elseif (-not $res.HasLauncher -and -not $res.HasMedia -and -not $res.HasEngine) {
+            $res.HasLauncher = $true; $res.Launcher = $seg
+        }
     }
     $res
 }
@@ -4681,6 +4685,7 @@ function Get-UpdateJob {
     $extra = @('-Branch', (Get-Channel))
     if ($script:UpdateMode -eq 'launcher') { $extra += '-LauncherOnly' }
     elseif ($script:UpdateMode -eq 'engine') { $extra += '-EngineOnly' }
+    elseif ($script:UpdateMode -eq 'media') { $extra += '-MediaOnly' }
     [pscustomobject]@{ Id = 'update'; Name = (T 'update.name'); Script = 'update.ps1'; Verb = $null; To = $repo; Declined = $null; Extra = $extra }
 }
 
@@ -4966,7 +4971,12 @@ function Show-UpdateToast([string]$kind, [string]$sub = '', $pct = $null) {
         'available' {
             $info = $script:UpdateInfo
             $ui.UpdateToastDot.Fill = Get-Brush '#FF6B95'
-            if ($info -and (-not $info.HasLauncher) -and $info.HasEngine) {
+            if ($info -and (-not $info.HasLauncher) -and $info.HasMedia) {
+                $ui.UpdateToastTitle.Text = T 'update.toast_media_title'
+                $ui.UpdateToastSub.Text = T 'update.toast_media_sub' $info.Media
+                $ui.UpdateToastInstall.Content = T 'update.toast_install_media'
+                if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Collapsed' }
+            } elseif ($info -and (-not $info.HasLauncher) -and $info.HasEngine) {
                 $ui.UpdateToastTitle.Text = T 'update.toast_eng_title' $info.Engine
                 $ui.UpdateToastSub.Text = T 'update.toast_eng_sub'
                 $ui.UpdateToastInstall.Content = T 'update.toast_install_eng'
@@ -4974,10 +4984,12 @@ function Show-UpdateToast([string]$kind, [string]$sub = '', $pct = $null) {
             } else {
                 $ui.UpdateToastTitle.Text = T 'update.toast_avail'
                 $ui.UpdateToastInstall.Content = T 'update.toast_install'
+                $bodySub = if ($info -and $info.HasMedia -and $info.Media) { "$sub`n" + (T 'update.toast_media_sub' $info.Media) } else { $sub }
                 if ($info -and $info.HasEngine -and $info.Engine) {
-                    $ui.UpdateToastSub.Text = "$sub`n" + (T 'update.toast_eng_also' $info.Engine)
+                    $ui.UpdateToastSub.Text = "$bodySub`n" + (T 'update.toast_eng_also' $info.Engine)
                     if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Visible' }
                 } else {
+                    $ui.UpdateToastSub.Text = $bodySub
                     if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Visibility = 'Collapsed' }
                 }
             }
@@ -5057,7 +5069,7 @@ function Watch-UpdateCheck {
         }
         $info = Parse-UpdateCheckLine $rawLine
         $script:UpdateInfo = $info
-        $summary = if ($info.HasLauncher) { $info.Launcher } elseif ($info.HasEngine) { "darner.exe $($info.Engine)" } else { T 'update.toast_avail_sub' }
+        $summary = if ($info.HasLauncher) { $info.Launcher } elseif ($info.HasMedia) { $info.Media } elseif ($info.HasEngine) { "darner.exe $($info.Engine)" } else { T 'update.toast_avail_sub' }
         $script:UpdateAvailable = $summary
         Update-Side
         Sync-EcosystemNotifications
@@ -5099,7 +5111,7 @@ function Get-UpdateNote([switch]$Always) {
 }
 
 function Test-LauncherChanged {
-    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'catalogs') -File -ErrorAction SilentlyContinue) |
+    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'catalogs') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Get-ThemeDir) -File -ErrorAction SilentlyContinue) |
         Where-Object { $_.LastWriteTime -gt $launchedAt }).Count -gt 0
 }
 
@@ -8821,7 +8833,9 @@ if ($ui.UpdateToastInstall) {
     $ui.UpdateToastInstall.Add_Click({
         Invoke-Safe {
             $m = if ($script:UpdateInfo) {
-                if ((-not $script:UpdateInfo.HasLauncher) -and $script:UpdateInfo.HasEngine) { 'engine' } else { 'launcher' }
+                if ((-not $script:UpdateInfo.HasLauncher) -and $script:UpdateInfo.HasMedia) { 'media' }
+                elseif ((-not $script:UpdateInfo.HasLauncher) -and $script:UpdateInfo.HasEngine) { 'engine' }
+                else { 'launcher' }
             } else { $script:UpdateMode }
             Start-Update $m
         }

@@ -9,7 +9,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script = Join-Path (Split-Path -Parent $here) 'update.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed', 'Test-ValidPe', 'Build-LauncherExe', 'Sync-DesktopShortcut', 'Format-UpdateCheckLine') -or
+foreach ($n in $ast.FindAll({ param($n) ($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-Sha256', 'Sync-Tree', 'Resolve-Branch', 'Test-RunModeExe', 'Test-ExeOwed', 'Test-ValidPe', 'Build-LauncherExe', 'Sync-DesktopShortcut', 'Format-UpdateCheckLine', 'Get-MediaCatalog', 'Get-MissingMediaFiles', 'Format-MediaLabel') -or
             ($n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$BuildInputs') }, $false)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
@@ -187,5 +187,44 @@ Describe 'Sync-DesktopShortcut migration for existing and new standalone install
         (Format-UpdateCheckLine $true $false $true  'abc1234' 'fix UI' 'v2026.12.20-nolan-opti') | Should Be 'New: abc1234 (fix UI) | Engine: v2026.12.20-nolan-opti'
         (Format-UpdateCheckLine $false $false $true 'abc1234' 'fix UI' 'v2026.12.20-nolan-opti') | Should Be 'Engine: v2026.12.20-nolan-opti'
         (Format-UpdateCheckLine $false $false $false 'abc1234' 'fix UI' '') | Should Be ''
+        (Format-UpdateCheckLine $false $false $false 'abc1234' 'fix UI' '' 'v2 (16, 70 MB)') | Should Be 'Media: v2 (16, 70 MB)'
+        (Format-UpdateCheckLine $true  $false $false 'abc1234' 'fix UI' '' 'v2 (16, 70 MB)') | Should Be 'New: abc1234 (fix UI) | Media: v2 (16, 70 MB)'
+    }
+
+    It 'validates Cloudflare media catalog, detects missing/pending files, and blocks traversal names' {
+        $d = Join-Path $root 'media-sync'
+        New-Item -ItemType Directory -Force (Join-Path $d 'catalogs'), (Join-Path $d 'theme') | Out-Null
+        try {
+            $okCat = '{"manifestUrl":"https://darner-media.pages.dev/media-pack.json","baseUrl":"https://darner-media.pages.dev","allowedHost":"darner-media.pages.dev"}'
+            [IO.File]::WriteAllText((Join-Path $d 'catalogs\media.json'), $okCat)
+            $cat = Get-MediaCatalog $d
+            $cat.allowedHost | Should Be 'darner-media.pages.dev'
+
+            # Reject HTTP or mismatched host
+            [IO.File]::WriteAllText((Join-Path $d 'catalogs\media.json'), '{"manifestUrl":"http://darner-media.pages.dev/media-pack.json","baseUrl":"https://darner-media.pages.dev","allowedHost":"darner-media.pages.dev"}')
+            (Get-MediaCatalog $d) | Should Be $null
+
+            # Prepare one matching file, one matching .pending file, one missing file, and one traversal entry
+            $f1 = Join-Path $d 'theme\music-05-rhyno.mp3'
+            $f2 = Join-Path $d 'theme\bg-00-auto-reel.mp4.pending'
+            [IO.File]::WriteAllText($f1, 'rhyno-audio')
+            [IO.File]::WriteAllText($f2, 'reel-video')
+            $h1 = (Get-Sha256 $f1).ToLowerInvariant()
+            $h2 = (Get-Sha256 $f2).ToLowerInvariant()
+            $h3 = ('a' * 64)
+            $mp = [pscustomobject]@{
+                version = 2
+                files = @(
+                    [pscustomobject]@{ name = 'music-05-rhyno.mp3'; size = (Get-Item $f1).Length; sha256 = $h1; path = 'theme/music-05-rhyno.mp3' },
+                    [pscustomobject]@{ name = 'bg-00-auto-reel.mp4'; size = (Get-Item $f2).Length; sha256 = $h2; parts = @('theme/bg-00-auto-reel.mp4.part1') },
+                    [pscustomobject]@{ name = 'music-06-burn-this-shit-down.mp3'; size = 1234; sha256 = $h3; path = 'theme/music-06-burn-this-shit-down.mp3' },
+                    [pscustomobject]@{ name = '../evil.exe'; size = 100; sha256 = $h3; path = 'theme/../evil.exe' }
+                )
+            }
+            $miss = Get-MissingMediaFiles $d $mp
+            $miss.Items.Count | Should Be 1
+            $miss.Items[0].name | Should Be 'music-06-burn-this-shit-down.mp3'
+            $miss.Bytes | Should Be 1234
+        } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

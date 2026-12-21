@@ -513,6 +513,8 @@
     "home.now_playing": "GTA VI - Drop",
     "home.now_muted": "Son coupé",
     "home.vol_tip": "Volume du son : {0} %",
+    "home.next_track_tip": "Changer de musique ({0}/{1} : {2}) — touche N",
+    "home.track_switched": "Musique : {0} ({1}/{2})",
     "home.auto_reel": "Auto",
     "home.auto_reel_tip": "Défilement automatique 60 FPS des scènes HD calées sur le rythme (3,82 s par scène)",
     "home.cinema_tip": "Mode Cinéma plein écran : masque l'interface pour profiter des scènes 60 FPS (F ou Échap)",

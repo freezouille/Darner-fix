@@ -145,7 +145,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @() }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; musicTrack = ''; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @() }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -3406,8 +3406,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                           <Border.RenderTransform><ScaleTransform x:Name="EqScale3" ScaleY="0.60"/></Border.RenderTransform>
                         </Border>
                       </StackPanel>
-                      <TextBlock x:Name="NowPlayingText" Text="GTA VI - Drop" FontSize="10.5" FontWeight="SemiBold" Foreground="#E4ECF8" VerticalAlignment="Center"/>
+                      <TextBlock x:Name="NowPlayingText" Text="GTA VI - Drop" MaxWidth="148" TextTrimming="CharacterEllipsis" FontSize="10.5" FontWeight="SemiBold" Foreground="#E4ECF8" VerticalAlignment="Center"/>
                     </StackPanel>
+                    <Button x:Name="BtnNextTrack" Style="{StaticResource Icon}" Width="22" Height="22" Margin="4,0,-4,0" Content="&#xE893;" FontSize="9.5" Visibility="Collapsed"/>
                   </StackPanel>
                   <Border x:Name="ReelProgressTrack" Height="2" CornerRadius="1" Background="#22FFFFFF" Margin="0,4,0,0">
                     <Border x:Name="ReelProgressFill" Height="2" CornerRadius="1" HorizontalAlignment="Stretch" RenderTransformOrigin="0,0.5" Background="{StaticResource Accent}">
@@ -5458,6 +5459,11 @@ function Get-SceneMood([string]$name) {
         'bg-06-jason-lucia'  { return @{ Label = 'Jason & Lucia'; Primary = '#FB7185'; Secondary = '#F59E0B'; Dot = '#FB7185' } }
         'bg-07-leonida-keys' { return @{ Label = 'Leonida Keys';  Primary = '#06B6D4'; Secondary = '#38BDF8'; Dot = '#22D3EE' } }
         'bg-08-golden-palm'  { return @{ Label = 'Golden Palm';   Primary = '#F59E0B'; Secondary = '#FF6B95'; Dot = '#FBBF24' } }
+        'bg-09-vice-highway' { return @{ Label = 'Vice Highway';  Primary = '#38BDF8'; Secondary = '#FBBF24'; Dot = '#60A5FA' } }
+        'bg-10-everglades'   { return @{ Label = 'Everglades';    Primary = '#10B981'; Secondary = '#FB7185'; Dot = '#34D399' } }
+        'bg-11-vice-sign'    { return @{ Label = 'Vice Sign';     Primary = '#F97316'; Secondary = '#F43F7A'; Dot = '#FB923C' } }
+        'bg-12-pink-smoke'   { return @{ Label = 'Pink Smoke';    Primary = '#EC4899'; Secondary = '#2DD4BF'; Dot = '#F472B6' } }
+        'bg-13-rooftop-jump' { return @{ Label = 'Rooftop Jump';  Primary = '#F59E0B'; Secondary = '#A855F7'; Dot = '#FCD34D' } }
         default {
             $lbl = if ($name) { Format-SceneLabel $name } else { 'Vice Sunset' }
             return @{ Label = $lbl; Primary = '#FF5E88'; Secondary = '#FF8A54'; Dot = '#FF6B95' }
@@ -5549,7 +5555,8 @@ function Update-ReelDotHighlight([int]$activeSub) {
         } else {
             $isPinned = ($i -eq $script:SceneIndex)
             $isAutoActive = ($script:SceneIndex -eq 0 -and $i -eq $activeSub)
-            $targetW = if ($isPinned) { 18.0 } elseif ($isAutoActive) { 14.0 } else { 6.0 }
+            $compactDots = ($script:SceneDotControls.Count -gt 10)
+            $targetW = if ($isPinned) { $(if ($compactDots) { 14.0 } else { 18.0 }) } elseif ($isAutoActive) { $(if ($compactDots) { 11.0 } else { 14.0 }) } else { $(if ($compactDots) { 5.0 } else { 6.0 }) }
             if ($Snapshot) {
                 $el.BeginAnimation([Windows.FrameworkElement]::WidthProperty, $null)
                 $el.Width = $targetW
@@ -5686,10 +5693,11 @@ function Update-SceneDots {
             $script:SceneDotControls += $chip
         } else {
             $dot = New-Object Windows.Controls.Border
-            $dot.Width = 6
-            $dot.Height = 6
-            $dot.CornerRadius = '3'
-            $dot.Margin = if ($i -lt ($n - 1)) { '0,0,5,0' } else { '0' }
+            $dotSz = if ($n -gt 10) { 5 } else { 6 }
+            $dot.Width = $dotSz
+            $dot.Height = $dotSz
+            $dot.CornerRadius = if ($n -gt 10) { '2.5' } else { '3' }
+            $dot.Margin = if ($i -lt ($n - 1)) { $(if ($n -gt 10) { '0,0,3.5,0' } else { '0,0,5,0' }) } else { '0' }
             $dot.Cursor = [Windows.Input.Cursors]::Hand
             $dot.Tag = $i
             $dot.ToolTip = (Get-SceneMood $script:ThemeScenes[$i].Name).Label
@@ -5819,16 +5827,71 @@ function Set-HeroScene([int]$index, [switch]$Save) {
     }
 }
 
-function Get-ThemeAudio {
+function Format-TrackLabel([string]$fileName) {
+    $low = if ($fileName) { $fileName.ToLowerInvariant() } else { '' }
+    switch ($low) {
+        'music-gta6-drop.mp3'                { return (T 'home.now_playing') }
+        'music-02-love-is-a-long-road.mp3'   { return 'Love Is A Long Road' }
+        'music-03-hot-together.mp3'          { return 'Hot Together' }
+        'music-04-flower-in-a-hurricane.mp3' { return 'Flower in a Hurricane' }
+        default {
+            $base = [IO.Path]::GetFileNameWithoutExtension($fileName)
+            $clean = ($base -replace '^music-\d*-?', '' -replace '^music-', '')
+            return (Format-SceneLabel $clean)
+        }
+    }
+}
+
+function Get-ThemeTracks {
     $dir = Get-ThemeDir
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
-    $tracks = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return @() }
+    $raw = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension.ToLowerInvariant() -in '.mp3', '.wav', '.m4a' -and $_.Name -notlike 'sfx-*' } | Sort-Object Name)
+    if (-not $raw.Count) { return @() }
+    $ordered = @()
+    $shippedOrder = @('music-gta6-drop.mp3', 'music-02-love-is-a-long-road.mp3', 'music-03-hot-together.mp3', 'music-04-flower-in-a-hurricane.mp3')
+    foreach ($sn in $shippedOrder) {
+        $hit = $raw | Where-Object { $_.Name -ieq $sn } | Select-Object -First 1
+        if ($hit) { $ordered += $hit }
+    }
+    foreach ($f in $raw) {
+        if ($shippedOrder -notcontains $f.Name.ToLowerInvariant()) { $ordered += $f }
+    }
+    return $ordered
+}
+
+function Get-ThemeAudio {
+    $tracks = @(Get-ThemeTracks)
     if (-not $tracks.Count) { return $null }
-    # Any custom user music takes priority over the default shipped track.
-    $custom = @($tracks | Where-Object { $_.Name -notin 'music-gta6-drop.mp3', 'music-vice-ambient.mp3' })
-    if ($custom.Count) { return $custom[0] }
+    $picked = if ($script:State -and $script:State.musicTrack) { [string]$script:State.musicTrack } else { '' }
+    if ($picked) {
+        $hit = $tracks | Where-Object { $_.Name -ieq $picked } | Select-Object -First 1
+        if ($hit) { return $hit }
+    }
     $tracks[0]
+}
+
+function Switch-HeroTrack([int]$delta = 1) {
+    $tracks = @(Get-ThemeTracks)
+    if ($tracks.Count -lt 2) { return }
+    $curIdx = 0
+    if ($script:MusicTrack) {
+        for ($i = 0; $i -lt $tracks.Count; $i++) {
+            if ($tracks[$i].Name -ieq $script:MusicTrack.Name) { $curIdx = $i; break }
+        }
+    }
+    $nextIdx = (($curIdx + $delta) % $tracks.Count + $tracks.Count) % $tracks.Count
+    $next = $tracks[$nextIdx]
+    $script:MusicTrack = $next
+    $script:State.musicTrack = $next.Name
+    if ([bool]$script:State.audioMuted -or (Get-AudioVolumePct) -le 0) {
+        $script:State.audioMuted = $false
+        if ((Get-AudioVolumePct) -le 0) { $script:State.audioVolume = 30 }
+    }
+    Save-State
+    Start-HeroAudio
+    $lbl = Format-TrackLabel $next.Name
+    Show-ActionToast (T 'home.track_switched' $lbl ($nextIdx + 1) $tracks.Count) '' 3.4 '#FF6B95'
 }
 
 function Set-EqRunning([bool]$on) {
@@ -5885,7 +5948,18 @@ function Update-AudioButton {
         Set-EqRunning $false
         return
     }
-    $label = if ($script:MusicTrack.Name -eq 'music-gta6-drop.mp3') { T 'home.now_playing' } else { Format-SceneLabel $script:MusicTrack.BaseName }
+    $label = Format-TrackLabel $script:MusicTrack.Name
+    $tracks = @(Get-ThemeTracks)
+    if ($ui.BtnNextTrack) {
+        if ($tracks.Count -gt 1) {
+            $ti = 1
+            for ($k = 0; $k -lt $tracks.Count; $k++) { if ($tracks[$k].Name -ieq $script:MusicTrack.Name) { $ti = $k + 1; break } }
+            $ui.BtnNextTrack.Visibility = 'Visible'
+            $ui.BtnNextTrack.ToolTip = T 'home.next_track_tip' $ti $tracks.Count $label
+        } else {
+            $ui.BtnNextTrack.Visibility = 'Collapsed'
+        }
+    }
     if ($muted) {
         $ui.TopAudio.Content = [string][char]0xE74F
         $ui.TopAudio.Opacity = 0.62
@@ -6558,6 +6632,10 @@ function Start-HeroMedia {
         Start-HeroKenBurns
     })
     $dir = Get-ThemeDir
+    $pendingReel = Join-Path $dir 'bg-00-auto-reel.mp4.pending'
+    if (Test-Path -LiteralPath $pendingReel -PathType Leaf) {
+        try { Move-Item -LiteralPath $pendingReel -Destination (Join-Path $dir 'bg-00-auto-reel.mp4') -Force } catch { }
+    }
     $cardArt = Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like 'card-*' -and $_.Extension.ToLowerInvariant() -in '.jpg', '.jpeg', '.png' } | Select-Object -First 1
     if ($cardArt) { $ui.GameCardArt.Source = Load-Bitmap $cardArt.FullName }
@@ -8605,6 +8683,9 @@ $win.Add_PreviewKeyDown({
         } elseif ($e.Key -eq 'M') {
             Toggle-HeroAudio
             $e.Handled = $true
+        } elseif ($e.Key -eq 'N' -and -not $script:Launching) {
+            Switch-HeroTrack 1
+            $e.Handled = $true
         } elseif (($e.Key -eq 'Left' -or $e.Key -eq 'Right') -and $script:Page -eq 'home' -and -not $script:Launching -and $script:ThemeScenes.Count -gt 1) {
             if ($ui.AudioSlider -and $ui.AudioSlider.IsKeyboardFocusWithin) { return }
             $delta = if ($e.Key -eq 'Right') { 1 } else { -1 }
@@ -8636,7 +8717,11 @@ if ($ui.AudioSlider) {
     $ui.AudioSlider.Add_LostMouseCapture({ Save-State })
     $ui.AudioSlider.Add_KeyUp({ Save-State })
 }
-if ($ui.EqPill) { $ui.EqPill.Add_MouseLeftButtonUp({ Invoke-Safe { Toggle-HeroAudio } }) }
+if ($ui.EqPill) {
+    $ui.EqPill.Add_MouseLeftButtonUp({ Invoke-Safe { Toggle-HeroAudio } })
+    $ui.EqPill.Add_MouseWheel({ param($s, $e) Invoke-Safe { Switch-HeroTrack $(if ($e.Delta -lt 0) { 1 } else { -1 }); $e.Handled = $true } })
+}
+if ($ui.BtnNextTrack) { $ui.BtnNextTrack.Add_Click({ Invoke-Safe { Switch-HeroTrack 1 } }) }
 $ui.TopTheme.Add_Click({
     $d = Get-ThemeDir
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force $d | Out-Null }

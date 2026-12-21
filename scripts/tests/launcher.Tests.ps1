@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-PowerPlanName', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-PowerPlanName', 'Format-SceneLabel', 'Format-TrackLabel', 'Get-ThemeDir', 'Get-ThemeTracks', 'Get-SceneMood', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1465,6 +1465,26 @@ Describe 'F1 restarts through the launcher' {
         # Conflict guard keeps SameSky disabled when DynamicWeatherSeasons is already enabled
         (Test-Path (Join-Path $pMods 'DynamicWeatherSeasons.asi')) | Should Be $true
         (Test-Path (Join-Path $pMods 'SameSky.asi.disabled')) | Should Be $true
+
+        # Multi-track labels, track ordering, and 5 new trailer scene moods (bg-09..bg-13)
+        (Format-TrackLabel 'music-02-love-is-a-long-road.mp3') | Should Be 'Love Is A Long Road'
+        (Format-TrackLabel 'music-03-hot-together.mp3') | Should Be 'Hot Together'
+        (Format-TrackLabel 'music-04-flower-in-a-hurricane.mp3') | Should Be 'Flower in a Hurricane'
+        $oldRepoT = $repo; $oldVhT = $vhome
+        $tRoot = Join-Path $tmpRoot 'theme-order'
+        New-Item -ItemType Directory -Force (Join-Path $tRoot 'theme') | Out-Null
+        foreach ($mf in @('music-04-flower-in-a-hurricane.mp3','music-gta6-drop.mp3','music-02-love-is-a-long-road.mp3','music-03-hot-together.mp3','sfx-launch-drop.mp3','custom-vice.mp3')) {
+            [IO.File]::WriteAllText((Join-Path $tRoot "theme\$mf"), 'mp3')
+        }
+        $repo = $tRoot; $vhome = (Join-Path $tmpRoot 'empty-vh')
+        $trk = @(Get-ThemeTracks)
+        $repo = $oldRepoT; $vhome = $oldVhT
+        (($trk | ForEach-Object Name) -join ',') | Should Be 'music-gta6-drop.mp3,music-02-love-is-a-long-road.mp3,music-03-hot-together.mp3,music-04-flower-in-a-hurricane.mp3,custom-vice.mp3'
+        (Get-SceneMood 'bg-09-vice-highway').Label | Should Be 'Vice Highway'
+        (Get-SceneMood 'bg-10-everglades').Label | Should Be 'Everglades'
+        (Get-SceneMood 'bg-11-vice-sign').Label | Should Be 'Vice Sign'
+        (Get-SceneMood 'bg-12-pink-smoke').Label | Should Be 'Pink Smoke'
+        (Get-SceneMood 'bg-13-rooftop-jump').Label | Should Be 'Rooftop Jump'
 
         # 5. Every static T '...' and Uid="..." key in launcher.ps1 exists in both FR and EN locales
         $lSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\launcher.ps1') -Raw -Encoding UTF8

@@ -6820,6 +6820,13 @@ function Update-News {
     }
 
     $ui.NewsList.Children.Clear()
+    $isFr = ($script:State.language -eq 'fr')
+    if ($isFr -and $cache -and ([int]$cache.schema -lt 2)) { Start-NewsCheck }
+    $catSumFr = @{}
+    if ($isFr) {
+        foreach ($ce in (Get-WorkshopCatalog 'engine' $vhome $repo)) { if ($ce.id -and $ce.summaryFr) { $catSumFr[[string]$ce.id] = [string]$ce.summaryFr } }
+        foreach ($cm in (Get-WorkshopCatalog 'mod' $vhome $repo)) { if ($cm.id -and $cm.summaryFr) { $catSumFr[[string]$cm.id] = [string]$cm.summaryFr } }
+    }
     $items = if ($cache -and $cache.items) { @($cache.items) } else { @() }
     $shown = 0
     foreach ($it in $items) {
@@ -6854,12 +6861,20 @@ function Update-News {
         }
         [void]$left.Children.Add($hdr)
 
-        $tTb = New-Text ([string]$it.title) 12 '#F8FAFC' -Bold -Wrap
+        $dispTitle = if ($isFr -and $it.titleFr) { [string]$it.titleFr } else { [string]$it.title }
+        $tTb = New-Text $dispTitle 12 '#F8FAFC' -Bold -Wrap
         $tTb.Margin = '0,4,12,0'
         [void]$left.Children.Add($tTb)
 
-        if ($it.summary) {
-            $sTb = New-Text ([string]$it.summary) 11 '#B6C3D8' -Wrap
+        $dispSum = if ($isFr -and $it.summaryFr) {
+            [string]$it.summaryFr
+        } elseif ($isFr -and $catSumFr.ContainsKey([string]$it.sourceId)) {
+            [string]$catSumFr[[string]$it.sourceId]
+        } else {
+            [string]$it.summary
+        }
+        if ($dispSum) {
+            $sTb = New-Text $dispSum 11 '#B6C3D8' -Wrap
             $sTb.Margin = '0,3,12,0'
             [void]$left.Children.Add($sTb)
         }

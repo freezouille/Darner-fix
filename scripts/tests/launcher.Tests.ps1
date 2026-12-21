@@ -1020,9 +1020,19 @@ Describe 'F1 restarts through the launcher' {
         $nt = $null; $ne = $null
         $nAst = [Management.Automation.Language.Parser]::ParseFile($newsScript, [ref]$nt, [ref]$ne)
         $ne.Count | Should Be 0
-        foreach ($fn in $nAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Convert-HtmlToPlain', 'Extract-VersionTag', 'Parse-FeedXml', 'Get-FeedSources') }, $false)) {
+        foreach ($fn in $nAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Convert-HtmlToPlain', 'Extract-VersionTag', 'Parse-FeedXml', 'Get-FeedSources', 'Test-LikelyFrench', 'Test-ShouldTranslateTitle', 'Parse-GoogleTranslateJson') }, $false)) {
             . ([scriptblock]::Create($fn.Extent.Text))
         }
+        (Test-LikelyFrench 'v1.1.1') | Should Be $true
+        (Test-LikelyFrench ('Correctif pour les vitres et la lumi' + [char]0x00e8 + 're')) | Should Be $true
+        (Test-LikelyFrench 'Motorbikes and quads fixed after your feedback') | Should Be $false
+        (Test-ShouldTranslateTitle 'Homestead 0.2.0-rc.25') | Should Be $false
+        (Test-ShouldTranslateTitle 'v1.14: photos for the Boutique') | Should Be $true
+        $tr1 = Parse-GoogleTranslateJson -JsonText '[["Motos et quads","en"]]' -ExpectedCount 1
+        $tr1[0] | Should Be 'Motos et quads'
+        $tr2 = Parse-GoogleTranslateJson -JsonText ("[[""version" + [char]0x00a0 + "1.1"",""en""],[""Correctif"",""en""]]") -ExpectedCount 2
+        $tr2[0] | Should Be 'version 1.1'
+        $tr2[1] | Should Be 'Correctif'
         $atomXml = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Tequila v0.4.3</title><updated>2026-12-19T03:27:29Z</updated><link href="https://github.com/recompdev/tequila/releases/tag/v0.4.3"/><content type="html">&lt;p&gt;Fixed &lt;b&gt;T-pose&lt;/b&gt; bug https://github.com/recompdev/tequila/compare/v0.4.2...v0.4.3&lt;/p&gt;</content></entry></feed>'
         $aRes = @(Parse-FeedXml -XmlText $atomXml -SourceId 'tequila' -SourceName 'Tequila' -Kind 'engine' -FallbackUrl 'https://github.com/recompdev/tequila' -Take 1)
         $aRes.Count | Should Be 1

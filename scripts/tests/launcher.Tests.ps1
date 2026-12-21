@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Resolve-WorkshopModPaths', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1299,6 +1299,55 @@ Describe 'F1 restarts through the launcher' {
         $hsMod | Should Not BeNullOrEmpty
         ('Homestead-0.2.0-rc.24.zip' -match $hsMod.assetPattern) | Should Be $true
         ('Homestead-0.2.0-rc.24-pengvin.zip' -match $hsMod.assetPattern) | Should Be $false
+
+        # Real Car Logos + Modmee + VI:MP external-tool paths, setup-needed state, and DARNER_HOME mods alignment
+        (Get-DarnerModsDir 'C:\Users\bagge\AppData\Local\darner' 'D:\darner') | Should Be 'C:\Users\bagge\AppData\Local\darner\mods'
+        (Get-DarnerModsDir '' 'D:\darner') | Should Be 'D:\darner\mods'
+
+        $rclMod = $wsCatalog | Where-Object { $_.id -eq 'real-car-logos' } | Select-Object -First 1
+        $rclMod | Should Not BeNullOrEmpty
+        $rclMod.primaryFile | Should Be 'carswap.dll'
+        $rclMod.installerFile | Should Be 'Installer.bat'
+
+        $mmMod = $wsCatalog | Where-Object { $_.id -eq 'modmee-editor' } | Select-Object -First 1
+        $mmMod | Should Not BeNullOrEmpty
+        $mmMod.primaryFile | Should Be 'plugins/modmee.asi'
+        $mmMod.installerFile | Should Be 'Install Modmee.exe'
+
+        $rclBase = Join-Path $dir 'rcl-vhome'
+        $rclMods = Join-Path $dir 'rcl-local-mods'
+        $rclRun  = Join-Path $dir 'rcl-runner'
+        $rclPkg  = Join-Path $rclBase 'workshop-packages\real-car-logos\Vrais-Logos-Voitures-1.7'
+        New-Item -ItemType Directory -Force $rclMods, $rclRun, $rclPkg | Out-Null
+        [IO.File]::WriteAllText((Join-Path $rclPkg 'Installer.bat'), '@echo off')
+        $stPre = Get-WorkshopModState $rclMod $rclMods $rclRun $rclBase $null
+        $stPre.Installed | Should Be $true
+        $stPre.Enabled | Should Be $false
+        $stPre.CanToggle | Should Be $false
+        $stPre.NeedsSetup | Should Be $true
+        (Split-Path $stPre.Installer -Leaf) | Should Be 'Installer.bat'
+        (Set-WorkshopModEnabled $rclMod $rclMods $rclRun $rclBase $true) | Should Be $false
+
+        # Once Installer.bat creates carswap.dll in %LOCALAPPDATA%\darner\mods, toggle activates and works cleanly
+        [IO.File]::WriteAllText((Join-Path $rclMods 'carswap.dll'), 'MZ')
+        $stPost = Get-WorkshopModState $rclMod $rclMods $rclRun $rclBase $null
+        $stPost.Installed | Should Be $true
+        $stPost.Enabled | Should Be $true
+        $stPost.CanToggle | Should Be $true
+        $stPost.NeedsSetup | Should Be $false
+        (Set-WorkshopModEnabled $rclMod $rclMods $rclRun $rclBase $false) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $rclMods 'carswap.dll.disabled')) | Should Be $true
+        (Set-WorkshopModEnabled $rclMod $rclMods $rclRun $rclBase $true) | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $rclMods 'carswap.dll')) | Should Be $true
+
+        # VI:MP resolves vimp.exe inside its workshop-packages folder rather than modsDir
+        $vimpMod = $wsCatalog | Where-Object { $_.id -eq 'vi-mp' } | Select-Object -First 1
+        $vimpPkg = Join-Path $rclBase 'workshop-packages\vi-mp'
+        New-Item -ItemType Directory -Force $vimpPkg | Out-Null
+        [IO.File]::WriteAllText((Join-Path $vimpPkg 'vimp.exe'), 'MZ')
+        $stVimp = Get-WorkshopModState $vimpMod $rclMods $rclRun $rclBase $null
+        $stVimp.Enabled | Should Be $true
+        $stVimp.NeedsSetup | Should Be $false
     }
 
     It 'reads ASAV save percentage, extracts phone photos, runs verify/repair, and covers gallery/discord/saves locales' {

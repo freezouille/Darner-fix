@@ -7,6 +7,7 @@ param(
     [string]$Kind = 'mod',
     [string]$Id = '',
     [string]$To = (Join-Path $env:LOCALAPPDATA 'darner'),
+    [string]$ModsDir = '',
     [string]$RunnerDir = (Split-Path $PSScriptRoot -Parent),
     [string]$CatalogDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'catalogs'),
     [switch]$OfflineHelperCheck
@@ -394,7 +395,7 @@ try {
     }
 
     # --- MOD INSTALL ---
-    $modsDir = Join-Path $To 'mods'
+    $modsDir = if ($ModsDir) { $ModsDir } else { Join-Path $To 'mods' }
     New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
 
     # Auto-install dependencies if missing
@@ -406,7 +407,7 @@ try {
             elseif ($dep -eq 'phone-kit') { $depReady = Test-Path -LiteralPath (Join-Path $RunnerDir 'plugins\phone-kit.asi') }
             if (-not $depReady) {
                 Write-Output "Installing dependency: $dep..."
-                & $PSCommandPath -Kind mod -Id $dep -To $To -RunnerDir $RunnerDir -CatalogDir $CatalogDir
+                & $PSCommandPath -Kind mod -Id $dep -To $To -ModsDir $modsDir -RunnerDir $RunnerDir -CatalogDir $CatalogDir
             }
         }
     }

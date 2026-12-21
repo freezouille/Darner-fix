@@ -44,6 +44,14 @@ $defaultHome = Join-Path $env:LOCALAPPDATA 'darner'
 $pickedFolders = Read-KeyFile (Join-Path $defaultHome 'folders.txt')
 $vhome = if ($env:DARNER_HOME) { $env:DARNER_HOME } elseif ($pickedFolders['DARNER_HOME']) { $pickedFolders['DARNER_HOME'] } else { $defaultHome }
 $cacheDir = if ($env:DARNER_CACHE_DIR) { $env:DARNER_CACHE_DIR } elseif ($pickedFolders['DARNER_CACHE_DIR']) { $pickedFolders['DARNER_CACHE_DIR'] } else { Join-Path $vhome 'cache' }
+# darner.exe (apps/darner/src/mods.rs load_mods) loads .dll/.asi mods from %LOCALAPPDATA%\darner\mods
+# (and beside darner.exe), ignoring DARNER_HOME / folders.txt. Keep all mod installs and toggles aligned.
+function Get-DarnerModsDir([string]$defaultHomeDir, [string]$vhomeDir) {
+    if ($defaultHomeDir) { return (Join-Path $defaultHomeDir 'mods') }
+    if ($vhomeDir) { return (Join-Path $vhomeDir 'mods') }
+    ''
+}
+$modsHome = Get-DarnerModsDir $defaultHome $vhome
 # DARNER_DATA_DIR as Windows gave it to this window, before a start sets it (Get-DataDir).
 $script:EnvDataDir = $env:DARNER_DATA_DIR
 $script:EnvControlsIni = $env:DARNER_CONTROLS_INI
@@ -715,19 +723,38 @@ function Get-WorkshopInstalledMap([string]$baseDir) {
     $map
 }
 
+function Find-WorkshopToolFile([string]$pkgDir, [string]$fileName) {
+    if (-not $pkgDir -or -not $fileName -or -not (Test-Path -LiteralPath $pkgDir -PathType Container)) { return '' }
+    $direct = Join-Path $pkgDir $fileName
+    if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
+    foreach ($sub in @(Get-ChildItem -LiteralPath $pkgDir -Directory -ErrorAction SilentlyContinue)) {
+        $nested = Join-Path $sub.FullName $fileName
+        if (Test-Path -LiteralPath $nested -PathType Leaf) { return $nested }
+    }
+    ''
+}
+
 function Resolve-WorkshopModPaths($mod, [string]$modsDir, [string]$runnerDir, [string]$baseDir) {
     $rel = ([string]$mod.primaryFile) -replace '/', '\'
     if ($mod.installType -in @('vise-core', 'phone-kit', 'app-dock', 'vise-luau', 'vise-luau-single', 'vise-pack', 'vise-plugin', 'discord-rpc')) {
         $active = Join-Path $runnerDir $rel
-        return @{ Active = $active; Disabled = "$active.disabled"; Dir = (Split-Path $active -Parent) }
+        return @{ Active = $active; Disabled = "$active.disabled"; Dir = (Split-Path $active -Parent); Installer = '' }
     }
     if ($mod.installType -eq 'external-tool') {
         $pkgDir = Join-Path (Join-Path $baseDir 'workshop-packages') $mod.id
-        $active = if ($rel -match '^(plugins|scripts)\\') { Join-Path $runnerDir $rel } else { Join-Path $modsDir $rel }
-        return @{ Active = $active; Disabled = "$active.disabled"; Dir = $pkgDir }
+        $active = if ($rel -match '^(plugins|scripts)\\') {
+            Join-Path $runnerDir $rel
+        } elseif ($rel -match '\.exe$') {
+            $foundExe = Find-WorkshopToolFile $pkgDir $rel
+            if ($foundExe) { $foundExe } else { Join-Path $pkgDir $rel }
+        } else {
+            Join-Path $modsDir $rel
+        }
+        $installer = if ($mod.installerFile) { Find-WorkshopToolFile $pkgDir ([string]$mod.installerFile) } else { '' }
+        return @{ Active = $active; Disabled = "$active.disabled"; Dir = $pkgDir; Installer = $installer }
     }
     $active = Join-Path $modsDir $rel
-    @{ Active = $active; Disabled = "$active.disabled"; Dir = $modsDir }
+    @{ Active = $active; Disabled = "$active.disabled"; Dir = $modsDir; Installer = '' }
 }
 
 function Get-WorkshopModState($mod, [string]$modsDir, [string]$runnerDir, [string]$baseDir, $installedMap) {
@@ -735,15 +762,20 @@ function Get-WorkshopModState($mod, [string]$modsDir, [string]$runnerDir, [strin
     $hasOn = Test-Path -LiteralPath $paths.Active -PathType Leaf
     $hasOff = Test-Path -LiteralPath $paths.Disabled -PathType Leaf
     $pkgExists = ($mod.installType -eq 'external-tool') -and (Test-Path -LiteralPath $paths.Dir -PathType Container)
+    $canToggle = ($hasOn -or $hasOff)
+    $needsSetup = ($pkgExists -and -not $canToggle)
     $rec = if ($installedMap -and $installedMap.mods -and $installedMap.mods.ContainsKey($mod.id)) { $installedMap.mods[$mod.id] } else { $null }
     $ver = if ($rec -and $rec.version) { [string]$rec.version } else { '' }
     @{
-        Installed = ($hasOn -or $hasOff -or $pkgExists)
-        Enabled   = $hasOn
-        Version   = $ver
-        Active    = $paths.Active
-        Disabled  = $paths.Disabled
-        Dir       = $paths.Dir
+        Installed  = ($hasOn -or $hasOff -or $pkgExists)
+        Enabled    = $hasOn
+        CanToggle  = $canToggle
+        NeedsSetup = $needsSetup
+        Installer  = [string]$paths.Installer
+        Version    = $ver
+        Active     = $paths.Active
+        Disabled   = $paths.Disabled
+        Dir        = $paths.Dir
     }
 }
 
@@ -922,7 +954,7 @@ function Get-Pc([string]$game, [string]$darner) {
     $gameDir = if ($game) { Split-Path $game -Parent } else { $null }
     $dlss5 = Find-Dlss5 $darnerDir $gameDir
     $sdl3 = Find-Sdl3 $darnerDir $gameDir
-    $featuredMods = @(Get-FeaturedMods (Join-Path $vhome 'mods'))
+    $featuredMods = @(Get-FeaturedMods $(if ($modsHome) { $modsHome } else { Join-Path $vhome 'mods' }))
 
     $hwRt = Get-HwRt $darner $gpu $rtx
     $ramMB = if ($rig) { Get-IntOr $rig.Keys['ram_mb'] 0 } else { [int]($os.TotalVisibleMemorySize / 1KB) }
@@ -1261,7 +1293,7 @@ function Get-SaveBackupSlots([string]$backupRoot) {
     @($slots)
 }
 
-function Invoke-IntegrityScan([string]$gameExe, [string]$darnerExe, [string]$vhomeDir, [string]$runnerDir, $pc) {
+function Invoke-IntegrityScan([string]$gameExe, [string]$darnerExe, [string]$vhomeDir, [string]$runnerDir, $pc, [string]$modsDir = '') {
     $results = New-Object Collections.Generic.List[object]
 
     # 1. GTA VI 12 .rpf + 5 Xbox DLLs
@@ -1298,7 +1330,7 @@ function Invoke-IntegrityScan([string]$gameExe, [string]$darnerExe, [string]$vho
     }
 
     # 4. Mod integrity & conflicts (duplicate ViceHook.dll, corrupt/0-byte DLL/ASI, known crasher vi-emotes-pose 1.0.59)
-    $modsDir = Join-Path $vhomeDir 'mods'
+    if (-not $modsDir) { $modsDir = Join-Path $vhomeDir 'mods' }
     $gameModsDir = if ($gameExe) { Join-Path (Split-Path $gameExe -Parent) 'mods' } else { '' }
     $dupVh = ($gameModsDir -and (Test-Path -LiteralPath (Join-Path $modsDir 'ViceHook.dll')) -and (Test-Path -LiteralPath (Join-Path $gameModsDir 'ViceHook.dll')))
     $badFiles = New-Object Collections.Generic.List[string]
@@ -1419,7 +1451,7 @@ function Set-StartEnvironment($data, $pc) {
     Set-EnvValue 'DARNER_SDL_PATH' $(if ($pc -and $pc.Sdl3Pass) { $pc.Sdl3Dir } else { $script:EnvSdlPath })
     $jfOn = [bool]($pc -and $pc.PSObject.Properties['FeaturedMods'] -and @($pc.FeaturedMods | Where-Object { $_.Id -eq 'jfcontrols' -and $_.Enabled }).Count -gt 0)
     if ($jfOn) {
-        $noCtrlDir = Join-Path $vhome 'mods\native-input'
+        $noCtrlDir = Join-Path $(if ($modsHome) { $modsHome } else { Join-Path $vhome 'mods' }) 'native-input'
         $noCtrl = Join-Path $noCtrlDir 'darner-no-controls.ini'
         try {
             New-Item -ItemType Directory -Force $noCtrlDir | Out-Null
@@ -2181,7 +2213,7 @@ function Get-Components($pc) {
     $dDir = if ($script:DarnerExe) { Split-Path $script:DarnerExe -Parent } else { $null }
     $kind = Get-CardKind $pc
     $fsrPicked = (Get-Profile $pc).fgType -in 'fsr', 'fsr4'
-    $modsDir = Join-Path $vhome 'mods'
+    $modsDir = if ($modsHome) { $modsHome } else { Join-Path $vhome 'mods' }
     $fms = if ($pc.PSObject.Properties['FeaturedMods'] -and $pc.FeaturedMods) { @($pc.FeaturedMods) } else { @(Get-FeaturedMods $modsDir) }
     $comps = @(
         [pscustomobject]@{ Id = 'dlss'; Name = 'DLSS + Ray Reconstruction + Frame Generation (NVIDIA)'; Present = [bool]($pc.DlssFiles -and $pc.DlssFg); Partial = [bool]$pc.DlssPartial
@@ -4283,7 +4315,7 @@ function Start-NextInstall {
             $fetcher = Join-Path $PSScriptRoot 'get-workshop.ps1'
             if (-not (Test-Path -LiteralPath $fetcher -PathType Leaf)) { $script:InstallFailed[$id] = 'get-workshop.ps1 missing'; continue }
             $catDir = Join-Path $repo 'catalogs'
-            $wArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fetcher`"", '-Kind', $wj.Kind, '-Id', $wj.Id, '-To', "`"$vhome`"", '-RunnerDir', "`"$repo`"", '-CatalogDir', "`"$catDir`"")
+            $wArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fetcher`"", '-Kind', $wj.Kind, '-Id', $wj.Id, '-To', "`"$vhome`"", '-ModsDir', "`"$modsHome`"", '-RunnerDir', "`"$repo`"", '-CatalogDir', "`"$catDir`"")
             $proc = Start-Process -FilePath $psExe -ArgumentList $wArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
             $null = $proc.Handle
             $script:InstallFailed.Remove($id)
@@ -6727,7 +6759,7 @@ function Update-Settings {
         $ui.CloseAppsCheck.IsChecked = [bool]$script:State.closeApps
 
         $ui.ModList.Children.Clear()
-        $modsDir = Join-Path $vhome 'mods'
+        $modsDir = $modsHome
         $featured = @(Get-FeaturedMods $modsDir)
         $featuredFiles = @($featured | ForEach-Object { $_.FileName.ToLowerInvariant() })
         $wsInstMap = Get-WorkshopInstalledMap $vhome
@@ -6761,7 +6793,7 @@ function Update-Settings {
                     [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
                     return
                 }
-                $mDir = Join-Path $vhome 'mods'
+                $mDir = $modsHome
                 $cur = Get-FeaturedMods $mDir | Where-Object Id -eq $mod.Id
                 if (-not $cur -or -not $cur.Installed) {
                     $s.IsChecked = $false
@@ -6810,7 +6842,7 @@ function Update-Settings {
                     [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
                     return
                 }
-                [void](Set-ModEnabled (Join-Path $vhome 'mods') ([string]$s.Tag) $want)
+                [void](Set-ModEnabled $modsHome ([string]$s.Tag) $want)
                 $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
                 Update-All
             } })
@@ -6924,7 +6956,7 @@ function Update-System {
     $ui.SavesWhy.Text = T "sys.saves_$($data.Why)" $data.Path
     $ui.DefaultSaves.Visibility = if ($data.Why -eq 'picked') { 'Visible' } else { 'Collapsed' }
     $ui.HomePath.Text = (T 'sys.home' $vhome) + "`n" + (T 'sys.cache_line' $cacheDir)
-    $modsDir = Join-Path $vhome 'mods'
+    $modsDir = $modsHome
     if (Test-Path -LiteralPath $modsDir -PathType Container) {
         $modList = @(Get-ChildItem -LiteralPath $modsDir -File -ErrorAction SilentlyContinue |
             Where-Object { $_.Extension -in '.asi', '.dll' } | Sort-Object Name | ForEach-Object {
@@ -7277,7 +7309,7 @@ function Update-Workshop {
     $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
     $instMap = Get-WorkshopInstalledMap $vhome
     $newsCache = Read-NewsCache
-    $modsDir = Join-Path $vhome 'mods'
+    $modsDir = $modsHome
     $q = ([string]$ui.WsSearch.Text).Trim().ToLowerInvariant()
 
     $totalOn = 0; $totalInst = 0
@@ -7342,6 +7374,8 @@ function Update-Workshop {
         [void]$hdr.Children.Add((New-Badge (T "ws.cat.$($m.category)") '#262B3A55' '#CBD5E1'))
         if ($st.Enabled) {
             [void]$hdr.Children.Add((New-Badge (T 'ws.badge.on') '#2A10B981' '#6EE7B7' '#5534D399'))
+        } elseif ($st.NeedsSetup) {
+            [void]$hdr.Children.Add((New-Badge (T 'ws.badge.needs_setup') '#38F59E0B' '#FDE68A' '#66F59E0B'))
         } elseif ($st.Installed) {
             [void]$hdr.Children.Add((New-Badge (T 'ws.badge.off') '#2A94A3B8' '#CBD5E1' '#4494A3B8'))
         } else {
@@ -7360,6 +7394,14 @@ function Update-Workshop {
         $sumTb.Margin = '0,4,12,0'
         [void]$left.Children.Add($sumTb)
 
+        if ($st.NeedsSetup) {
+            $setupRel = ([string]$m.primaryFile) -replace '/', '\'
+            $setupHint = if ($setupRel -match '^(plugins|scripts)\\') { T 'ws.setup_hint_runner' $repo } else { T 'ws.setup_hint_mods' $modsDir }
+            $setupTb = New-Text $setupHint 10.6 '#FDE68A' -Wrap
+            $setupTb.Margin = '0,4,12,0'
+            [void]$left.Children.Add($setupTb)
+        }
+
         if ($m.deps -and $m.deps.Count -gt 0) {
             $depTb = New-Text (T 'ws.deps' (($m.deps) -join ', ')) 10.2 '#94A3B8' -Wrap
             $depTb.Margin = '0,3,0,0'
@@ -7371,7 +7413,7 @@ function Update-Workshop {
         $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
         [Windows.Controls.Grid]::SetColumn($right, 1)
 
-        if ($st.Installed -and $m.toggleable) {
+        if ($st.Installed -and $m.toggleable -and $st.CanToggle) {
             $cb = New-Object Windows.Controls.CheckBox
             $cb.Style = $win.FindResource('Switch'); $cb.IsChecked = [bool]$st.Enabled; $cb.Margin = '0,0,10,0'
             $cb.Tag = $m
@@ -7382,7 +7424,8 @@ function Update-Workshop {
                     [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
                     return
                 }
-                [void](Set-WorkshopModEnabled $mod (Join-Path $vhome 'mods') $repo $vhome $want)
+                $toggled = Set-WorkshopModEnabled $mod $modsHome $repo $vhome $want
+                if (-not $toggled) { $s.IsChecked = -not $want; Update-Workshop; return }
                 $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
                 $shortName = ([string]$mod.name -replace '\s*\(.*$', '')
                 Show-ActionToast (T $(if ($want) { 'ws.toast_on' } else { 'ws.toast_off' }) $shortName)
@@ -7391,8 +7434,26 @@ function Update-Workshop {
             [void]$right.Children.Add($cb)
         }
 
+        if ($st.NeedsSetup -and $st.Installer) {
+            $setupBtn = New-Object Windows.Controls.Button
+            $setupBtn.Style = $win.FindResource('Primary'); $setupBtn.Content = T 'ws.btn.run_setup'; $setupBtn.Margin = '0,0,6,0'; $setupBtn.Tag = $st.Installer
+            $setupBtn.Add_Click({ param($s, $e) Invoke-Safe {
+                if ($script:Running) {
+                    [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
+                    return
+                }
+                $instPath = [string]$s.Tag
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $instPath
+                $psi.WorkingDirectory = Split-Path $instPath -Parent
+                $psi.UseShellExecute = $true
+                [void][System.Diagnostics.Process]::Start($psi)
+            } })
+            [void]$right.Children.Add($setupBtn)
+        }
+
         $btn = New-Object Windows.Controls.Button
-        $btn.Style = $win.FindResource($(if (-not $st.Installed -or $hasUpdate) { 'Primary' } else { 'Ghost' }))
+        $btn.Style = $win.FindResource($(if ((-not $st.Installed) -or ($hasUpdate -and -not ($st.NeedsSetup -and $st.Installer))) { 'Primary' } else { 'Ghost' }))
         $btn.Content = if ($busy) { T 'install.working' } elseif ($st.Installed) { T 'ws.btn.update' } else { T 'ws.btn.install' ([int]$m.sizeMB) }
         $btn.IsEnabled = -not $busy
         $btn.Margin = '0,0,6,0'; $btn.Tag = $m
@@ -7589,7 +7650,7 @@ function Sync-EcosystemNotifications([switch]$AllowToast) {
     $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
     $engs = @(Get-WorkshopCatalog 'engine' $vhome $repo)
     $instMap = Get-WorkshopInstalledMap $vhome
-    $modsDir = Join-Path $vhome 'mods'
+    $modsDir = $modsHome
 
     $modUpdList = @()
     foreach ($m in $mods) {
@@ -8380,7 +8441,7 @@ if ($ui.ExportSupportBtn) {
         Invoke-Safe {
             $desk = [Environment]::GetFolderPath('Desktop')
             $outZip = Join-Path $desk ('GTA6-Support-' + (Get-Date -Format 'yyyyMMdd-HHmm') + '.zip')
-            $modsDir = Join-Path $vhome 'mods'
+            $modsDir = $modsHome
             $lines = @(
                 "GTA VI Liquid Glass Launcher - Support Diagnostic"
                 "Generated : $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
@@ -8421,7 +8482,7 @@ if ($ui.BackupSavesBtn) {
 if ($ui.DefenderExclBtn) {
     $ui.DefenderExclBtn.Add_Click({
         Invoke-Safe {
-            $modsDir = Join-Path $vhome 'mods'
+            $modsDir = $modsHome
             New-Item -ItemType Directory -Force $modsDir | Out-Null
             if ([Windows.MessageBox]::Show($win, (T 'sys.defender_confirm' $repo $modsDir), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return }
             $p1 = $repo.Replace("'", "''")
@@ -8481,7 +8542,7 @@ if ($ui.WsUpdateAll) {
         if ($queued -gt 0) { Show-ActionToast (T 'ws.toast_update_all' $queued) 'workshop' 4.2 '#FF6B95' }
     } })
 }
-if ($ui.WsOpenModsDir) { $ui.WsOpenModsDir.Add_Click({ Invoke-Safe { $d = Join-Path $vhome 'mods'; New-Item -ItemType Directory -Force $d | Out-Null; Start-Process explorer.exe $d } }) }
+if ($ui.WsOpenModsDir) { $ui.WsOpenModsDir.Add_Click({ Invoke-Safe { $d = $modsHome; New-Item -ItemType Directory -Force $d | Out-Null; Start-Process explorer.exe $d } }) }
 if ($ui.EngRecBtn) {
     $ui.EngRecBtn.Add_Click({ param($s, $e) Invoke-Safe {
         $eng = $s.Tag
@@ -8506,7 +8567,7 @@ if ($ui.VerifyScanBtn) {
     $ui.VerifyScanBtn.Add_Click({
         Invoke-Safe {
             $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
-            $scan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc
+            $scan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc $modsHome
             Update-VerifyUi $scan
         }
     })
@@ -8516,14 +8577,14 @@ if ($ui.VerifyRepairBtn) {
         Invoke-Safe {
             if ($script:Running) { Show-Message (T 'verify.running_err') 'Warning'; return }
             if (-not $script:LastVerifyScan) {
-                $script:LastVerifyScan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc
+                $script:LastVerifyScan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc $modsHome
             }
             $rep = Invoke-IntegrityRepair $script:LastVerifyScan $repo
             if ($rep.QueueComponents -and $rep.QueueComponents.Count -gt 0) {
                 [void](Start-Install $rep.QueueComponents -Confirm)
             }
             $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
-            $scan2 = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc
+            $scan2 = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc $modsHome
             Update-VerifyUi $scan2
             if ($rep.Fixed -gt 0) { Show-ActionToast (T 'verify.repaired' $rep.Fixed) '' 4.5 '#34D399' }
             elseif (-not $rep.QueueComponents.Count) { Show-ActionToast (T 'verify.nothing_to_fix') '' 4.0 '#38BDF8' }

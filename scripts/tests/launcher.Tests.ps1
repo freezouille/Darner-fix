@@ -1348,6 +1348,20 @@ Describe 'F1 restarts through the launcher' {
         $stVimp = Get-WorkshopModState $vimpMod $rclMods $rclRun $rclBase $null
         $stVimp.Enabled | Should Be $true
         $stVimp.NeedsSetup | Should Be $false
+
+        # NativeTransmission (VISE plugin) and Vehicle Care (ViceHook asi-single + ini) catalog entries
+        $ntMod = $wsCatalog | Where-Object { $_.id -eq 'native-transmission' } | Select-Object -First 1
+        $ntMod | Should Not BeNullOrEmpty
+        ('NativeTransmission-v0.1.3.zip' -match $ntMod.assetPattern) | Should Be $true
+        $ntMod.primaryFile | Should Be 'plugins/NativeTransmission.asi'
+        ($ntMod.deps -contains 'vise') | Should Be $true
+
+        $vcMod = $wsCatalog | Where-Object { $_.id -eq 'vehicle-care' } | Select-Object -First 1
+        $vcMod | Should Not BeNullOrEmpty
+        ('vehicle-care.asi' -match $vcMod.assetPattern) | Should Be $true
+        ('vehicle-care.ini' -match $vcMod.extraAssetPattern) | Should Be $true
+        $vcMod.primaryFile | Should Be 'vehicle-care.asi'
+        ($vcMod.deps -contains 'vicehook') | Should Be $true
     }
 
     It 'reads ASAV save percentage, extracts phone photos, runs verify/repair, and covers gallery/discord/saves locales' {

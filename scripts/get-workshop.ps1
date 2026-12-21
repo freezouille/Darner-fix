@@ -594,23 +594,32 @@ try {
             Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path $dst
         }
         'vise-plugin' {
-            $extDir = Join-Path $work 'ext'
-            Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
-            $srcDir = if (Test-Path -LiteralPath (Join-Path $root 'plugins')) { Join-Path $root 'plugins' } else { $root }
             $pluginsDir = Join-Path $RunnerDir 'plugins'
             New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
-            foreach ($f in Get-ChildItem -LiteralPath $srcDir -Recurse -File) {
-                if ($f.Name -match '(?i)^(README|LICENSE)') { continue }
-                $relPath = $f.FullName.Substring($srcDir.Length).TrimStart('\')
-                $dst = Join-Path $pluginsDir $relPath
-                if (($f.Extension -ieq '.ini') -and (Test-Path -LiteralPath $dst)) { continue }
-                $dp = Split-Path $dst -Parent
-                if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
-                Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
-            }
             $primaryPath = Join-Path $RunnerDir ($item.primaryFile -replace '/', '\')
+            if ($dlPath -match '(?i)\.zip$') {
+                $extDir = Join-Path $work 'ext'
+                Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
+                $root = Get-SingleNestedRoot $extDir
+                $srcDir = if (Test-Path -LiteralPath (Join-Path $root 'plugins')) { Join-Path $root 'plugins' } else { $root }
+                foreach ($f in Get-ChildItem -LiteralPath $srcDir -Recurse -File) {
+                    if ($f.Name -match '(?i)^(README|LICENSE)') { continue }
+                    $relPath = $f.FullName.Substring($srcDir.Length).TrimStart('\')
+                    $dst = Join-Path $pluginsDir $relPath
+                    if (($f.Extension -ieq '.ini') -and (Test-Path -LiteralPath $dst)) { continue }
+                    $dp = Split-Path $dst -Parent
+                    if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
+                    Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+                }
+            } else {
+                $dp = Split-Path $primaryPath -Parent
+                if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
+                Copy-Item -LiteralPath $dlPath -Destination $primaryPath -Force
+            }
             if (Test-Path -LiteralPath "$primaryPath.disabled") { Remove-Item -LiteralPath "$primaryPath.disabled" -Force -ErrorAction SilentlyContinue }
+            if ($item.requiresViseOverlay) {
+                Enable-ViseOverlayForHud -TargetRunnerDir $RunnerDir
+            }
             Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path $primaryPath
         }
         'discord-rpc' {

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-20",
+  "updated": "2026-12-21",
   "mods": [
     {
       "id": "vicehook",
@@ -104,6 +104,24 @@
       "sizeMB": 9,
       "url": "https://github.com/VI-MP/VI-MP/releases",
       "feedUrl": "https://github.com/VI-MP/VI-MP/releases.atom"
+    },
+    {
+      "id": "vicetwice",
+      "name": "ViceTwice (Co-op Histoire 2 Joueurs — Jason & Lucia)",
+      "category": "gameplay",
+      "summaryFr": "Joue l'histoire de GTA VI en duo co-op sur 2 PC (l'hôte joue Jason, l'invité joue Lucia) : poses, véhicules, armes, météo et missions synchronisés. Touche Fin (End) en jeu pour héberger ou rejoindre (LAN, Tailscale ou UDP 7777).",
+      "summaryEn": "Play the GTA VI story in 2-player co-op across 2 PCs (host plays Jason, guest plays Lucia) with synced poses, vehicles, weapons, weather, and missions. Press End in-game to host or join (LAN, Tailscale, or UDP 7777).",
+      "provider": "gtahub",
+      "repo": "EmberReD/vicetwice",
+      "assetPattern": "^vicetwice-.*\\.asi$",
+      "installType": "vise-plugin",
+      "primaryFile": "plugins/vicetwice.asi",
+      "requiresViseOverlay": true,
+      "toggleable": true,
+      "deps": ["vise"],
+      "sizeMB": 5,
+      "url": "https://git.gtahub.st/EmberReD/vicetwice/releases",
+      "feedUrl": "https://git.gtahub.st/EmberReD/vicetwice/releases.rss"
     },
     {
       "id": "native-first-person",

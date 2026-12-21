@@ -137,7 +137,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = ''; discordRpc = $true; galleryDir = '' }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -5995,7 +5995,8 @@ function Get-GuidedTourSteps {
         [pscustomobject]@{ Page = 'workshop'; Icon = [string][char]0xE7B8; TitleKey = 'tour.s3.title'; DescKey = 'tour.s3.desc'; TipKey = 'tour.s3.tip' },
         [pscustomobject]@{ Page = 'settings'; Icon = [string][char]0xE713; TitleKey = 'tour.s4.title'; DescKey = 'tour.s4.desc'; TipKey = 'tour.s4.tip' },
         [pscustomobject]@{ Page = 'news';     Icon = [string][char]0xE789; TitleKey = 'tour.s5.title'; DescKey = 'tour.s5.desc'; TipKey = 'tour.s5.tip' },
-        [pscustomobject]@{ Page = 'system';   Icon = [string][char]0xE7F8; TitleKey = 'tour.s6.title'; DescKey = 'tour.s6.desc'; TipKey = 'tour.s6.tip' }
+        [pscustomobject]@{ Page = 'gallery';  Icon = [string][char]0xEB9F; TitleKey = 'tour.s6.title'; DescKey = 'tour.s6.desc'; TipKey = 'tour.s6.tip' },
+        [pscustomobject]@{ Page = 'system';   Icon = [string][char]0xE7F8; TitleKey = 'tour.s7.title'; DescKey = 'tour.s7.desc'; TipKey = 'tour.s7.tip' }
     )
 }
 
@@ -6034,6 +6035,8 @@ function Show-TourStep([int]$idx, [int]$dir = 1) {
         }
     }
     if (-not $Snapshot -and $ui.TourBodyWrap -and $ui.TourBodySlide) {
+        $ui.TourBodyWrap.Opacity = 1.0
+        $ui.TourBodySlide.X = 0.0
         try {
             $fromX = if ($dir -ge 0) { 26.0 } else { -26.0 }
             $ui.TourBodyWrap.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 220 (New-CubicEase 'EaseOut') 0.0))
@@ -6048,8 +6051,17 @@ function Show-TourStep([int]$idx, [int]$dir = 1) {
 function Start-GuidedTour([int]$startIndex = 0) {
     if (-not $ui.TourOverlay) { return }
     if ($script:CinemaMode) { Set-CinemaMode $false }
+    # Guarantee IntroOverlay (higher XAML layer) can never cover TourOverlay even if fade callbacks were skipped.
+    if ($ui.IntroOverlay) {
+        try { $ui.IntroOverlay.BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+        $ui.IntroOverlay.Visibility = 'Collapsed'
+        $ui.IntroOverlay.Opacity = 0.0
+    }
+    $script:IntroDone = $true
     $script:TourActive = $true
     $ui.TourOverlay.Visibility = 'Visible'
+    $ui.TourOverlay.Opacity = 1.0
+    if ($ui.TourCardY) { $ui.TourCardY.Y = 0.0 }
     Show-TourStep $startIndex 1
     if ($Snapshot) {
         $ui.TourOverlay.Opacity = 1.0
@@ -6123,10 +6135,14 @@ function Dismiss-IntroOverlay {
     }
     if (-not $Snapshot -and -not $script:State.tourDone -and -not $script:Running -and $ui.TourOverlay) {
         $tt = New-Object Windows.Threading.DispatcherTimer
-        $tt.Interval = [TimeSpan]::FromMilliseconds(480)
+        $tt.Interval = [TimeSpan]::FromMilliseconds(420)
         $tt.Add_Tick({
-            if ($script:TourAutoTimer) { try { $script:TourAutoTimer.Stop() } catch { }; $script:TourAutoTimer = $null }
-            if (-not $script:State.tourDone -and -not $script:Running -and -not $script:Launching) { Start-GuidedTour 0 }
+            Invoke-Safe {
+                if ($script:TourAutoTimer) { try { $script:TourAutoTimer.Stop() } catch { }; $script:TourAutoTimer = $null }
+                if (-not $script:State.tourDone -and -not $script:Running -and -not $script:Launching -and -not $script:TourActive) {
+                    Start-GuidedTour 0
+                }
+            }
         })
         $script:TourAutoTimer = $tt
         $tt.Start()
@@ -6170,6 +6186,8 @@ function Play-EntranceAnim {
             $it.Add_Tick({ Dismiss-IntroOverlay })
             $script:IntroTimer = $it
             $it.Start()
+        } else {
+            Dismiss-IntroOverlay
         }
     } catch {
         $ui.Root.Opacity = 1.0; $ui.RootScale.ScaleX = 1.0; $ui.RootScale.ScaleY = 1.0
@@ -8652,7 +8670,11 @@ $win.Width = 1180 * $fit; $win.Height = 720 * $fit
 Draw-Hero $ui.Hero
 Start-HeroMedia
 Set-StaticTexts $win
-$win.Add_Closing({ Stop-HeroMedia; Stop-DiscordPresence })
+$win.Add_Closing({
+    if ($script:TourActive -and -not $Snapshot) { $script:State.tourDone = $true; Save-State }
+    Stop-HeroMedia
+    Stop-DiscordPresence
+})
 
 $script:Started = $false
 $win.Add_ContentRendered({
@@ -8746,8 +8768,8 @@ function Save-Snapshots([string]$dir) {
     $ui.LaunchOverlay.Visibility = 'Collapsed'
     $ui.LaunchOverlay.Opacity = 0.0
     if ($ui.LaunchCrestShimmer) { $ui.LaunchCrestShimmer.Opacity = 0.0; $ui.LaunchCrestShimmerX.X = 0.0 }
-    # Capture step 3 (Workshop Mods) of the interactive Guided Tour for visual verification.
-    Start-GuidedTour 2
+    # Capture step 6 (Gallery) of the interactive Guided Tour for visual verification.
+    Start-GuidedTour 5
     Update-Screen
     $bmpT = New-Object Windows.Media.Imaging.RenderTargetBitmap 1180, 720, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
     $bmpT.Render($ui.Root)

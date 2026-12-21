@@ -1195,10 +1195,10 @@ Describe 'F1 restarts through the launcher' {
             ($names -contains 'mods/homestead-owned.tsv') | Should Be $false
         } finally { $zr.Dispose() }
 
-        # Guided tour defines 6 valid pages and complete FR/EN translations
+        # Guided tour defines 7 valid pages (including Gallery) and complete beginner-friendly FR/EN translations
         $tourSteps = @(Get-GuidedTourSteps)
-        $tourSteps.Count | Should Be 6
-        (($tourSteps | ForEach-Object Page) -join ',') | Should Be 'home,engines,workshop,settings,news,system'
+        $tourSteps.Count | Should Be 7
+        (($tourSteps | ForEach-Object Page) -join ',') | Should Be 'home,engines,workshop,settings,news,gallery,system'
         foreach ($lang in 'fr', 'en') {
             $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
             foreach ($tk in @('sys.replay_tour', 'tour.badge', 'tour.skip', 'tour.prev', 'tour.next', 'tour.done', 'ws.btn.update_all', 'ws.toast_update_all', 'eng.rec_cta_launch', 'eng.rec_cta_install', 'news.open_workshop', 'news.open_engines', 'pack.aniso_16x.title', 'pack.aniso_16x.sub', 'pack.aniso_16x.why')) {
@@ -1208,6 +1208,8 @@ Describe 'F1 restarts through the launcher' {
                 $msgs.($ts.TitleKey) | Should Not BeNullOrEmpty
                 $msgs.($ts.DescKey)  | Should Not BeNullOrEmpty
                 $msgs.($ts.TipKey)   | Should Not BeNullOrEmpty
+                $blob = "$($msgs.($ts.TitleKey)) $($msgs.($ts.DescKey)) $($msgs.($ts.TipKey))"
+                ($blob -match '(?i)antivirus|defender|game_scarlett_master') | Should Be $false
             }
         }
 

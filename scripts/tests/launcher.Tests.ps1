@@ -1362,12 +1362,15 @@ Describe 'F1 restarts through the launcher' {
         ($iniAfter -match 'enable_overlay = true') | Should Be $true
         ($iniAfter -match 'frame_gen_compat = off') | Should Be $true
 
-        # 4. All new FR & EN locale keys exist
+        # 4. Every static T '...' and Uid="..." key in launcher.ps1 exists in both FR and EN locales
+        $lSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\launcher.ps1') -Raw -Encoding UTF8
+        $allKeys = New-Object Collections.Generic.HashSet[string]
+        foreach ($km in [regex]::Matches($lSrc, '\bT\s+''([a-z0-9_.\-]+)''')) { [void]$allKeys.Add($km.Groups[1].Value) }
+        foreach ($km in [regex]::Matches($lSrc, 'Uid="([a-z0-9_.\-]+)"')) { [void]$allKeys.Add($km.Groups[1].Value) }
         foreach ($lang in 'fr', 'en') {
             $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
-            foreach ($k in @('nav.gallery', 'tab.gallery', 'home.playtime_h', 'home.save_pct', 'home.last_compact', 'verify.title', 'verify.btn_scan', 'verify.btn_repair', 'saves.title', 'saves.btn_create', 'saves.btn_restore', 'discord.toggle', 'discord.connected', 'gal.title', 'gal.copy_discord', 'gal.save_jpg')) {
-                $msgs.$k | Should Not BeNullOrEmpty
-            }
+            $missing = @($allKeys | Where-Object { -not $msgs.PSObject.Properties[$_] })
+            ($missing -join ', ') | Should Be ''
         }
     }
 

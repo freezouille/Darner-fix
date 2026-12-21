@@ -344,6 +344,8 @@
     "sys.partial": "incomplet (un téléchargement s'est arrêté en route) : réinstallez",
     "install.confirm": "Télécharger et installer ces fichiers ? Ils viennent uniquement des sources officielles des fabricants (NVIDIA, AMD, Microsoft) et sont vérifiés avant usage. Il faut Internet ; rien n'est mis dans le dossier du jeu.",
     "install.progress": "Installation de {0}...",
+    "install.working": "Installation...",
+    "pick.game": "Sélectionner le jeu GTA VI",
     "install.progress_pct": "Installation de {0} : {1:N0} %",
     "install.more": "(puis {0} autre(s))",
     "install.done": "Installé : {0}.",

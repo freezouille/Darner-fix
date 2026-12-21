@@ -137,7 +137,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = '' }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = ''; discordRpc = $true; galleryDir = '' }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -1064,6 +1064,339 @@ function Get-DataDir {
     }
     if ($oldValid) { return [pscustomobject]@{ Path = $old; Why = 'victory' } }
     [pscustomobject]@{ Path = $own; Why = 'default' }
+}
+
+# Reads GTA VI ASAV save headers (SARC*\v*\0): magic "ASAV" at 0x000, Unix timestamp uint64 at 0x020,
+# UTF-16LE mission name at 0x028, completion percentage float32 at 0x158, slot uint32 at 0x15C.
+function Read-SaveProgress([string]$dataDir) {
+    $empty = [pscustomobject]@{ Found = $false; Percent = 0.0; Name = ''; Slot = -1; UpdatedAt = $null; SlotsCount = 0; Path = '' }
+    if (-not $dataDir -or -not (Test-Path -LiteralPath $dataDir -PathType Container)) { return $empty }
+    $sarcFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq '0' -and $_.Directory -and $_.Directory.Parent -and $_.Directory.Parent.Name -like 'SARC*' })
+    if (-not $sarcFiles.Count) { return $empty }
+    $best = $null
+    $validCount = 0
+    foreach ($f in $sarcFiles) {
+        try {
+            if ($f.Length -lt 0x160) { continue }
+            $fs = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $buf = New-Object byte[] 0x160
+            try { $read = $fs.Read($buf, 0, $buf.Length) } finally { $fs.Dispose() }
+            if ($read -lt 0x160) { continue }
+            if ($buf[0] -ne 0x41 -or $buf[1] -ne 0x53 -or $buf[2] -ne 0x41 -or $buf[3] -ne 0x56) { continue }
+            $pct = [double][BitConverter]::ToSingle($buf, 0x158)
+            if ([double]::IsNaN($pct) -or [double]::IsInfinity($pct) -or $pct -lt 0.0 -or $pct -gt 100.5) { continue }
+            $pct = [math]::Min(100.0, [math]::Max(0.0, $pct))
+            $slot = [int][BitConverter]::ToUInt32($buf, 0x15C)
+            $unix = [int64][BitConverter]::ToUInt64($buf, 0x20)
+            $when = $f.LastWriteTime
+            if ($unix -gt 1577836800 -and $unix -lt 2524608000) {
+                try { $when = [DateTimeOffset]::FromUnixTimeSeconds($unix).LocalDateTime } catch { }
+            }
+            $rawName = [Text.Encoding]::Unicode.GetString($buf, 0x28, 256)
+            $nul = $rawName.IndexOf([char]0)
+            if ($nul -ge 0) { $rawName = $rawName.Substring(0, $nul) }
+            $rawName = ($rawName -replace '[\x00-\x1F]+', ' ').Trim()
+            $validCount++
+            $cand = [pscustomobject]@{ Found = $true; Percent = $pct; Name = $rawName; Slot = $slot; UpdatedAt = $when; SortKey = $when.Ticks; SlotsCount = 0; Path = $f.FullName }
+            if (-not $best -or $cand.SortKey -gt $best.SortKey) { $best = $cand }
+        } catch { }
+    }
+    if (-not $best) { return $empty }
+    $best.SlotsCount = $validCount
+    $best
+}
+
+function Get-TotalPlaytimeSeconds($logs) {
+    $total = 0.0
+    foreach ($f in @($logs)) {
+        if (-not $f) { continue }
+        try {
+            $dur = ($f.LastWriteTime - $f.CreationTime).TotalSeconds
+            if ($dur -lt 15 -or $dur -gt 43200) {
+                # Fallback to UTC timestamp encoded in darner-play-YYYYMMDD-HHMMSS-*.log
+                if ($f.Name -match '(\d{8})-(\d{6})') {
+                    $stUtc = [datetime]::ParseExact("$($Matches[1])$($Matches[2])", 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal)
+                    $dur = ($f.LastWriteTimeUtc - $stUtc.ToUniversalTime()).TotalSeconds
+                }
+            }
+            if ($dur -ge 15 -and $dur -le 43200) { $total += $dur }
+        } catch { }
+    }
+    $total
+}
+
+function Extract-GamePhotoJpeg([string]$asavPath, [string]$cacheDir) {
+    if (-not $asavPath -or -not (Test-Path -LiteralPath $asavPath -PathType Leaf)) { return '' }
+    if (-not $cacheDir) { return '' }
+    try {
+        $fi = Get-Item -LiteralPath $asavPath
+        New-Item -ItemType Directory -Force $cacheDir | Out-Null
+        $outJpg = Join-Path $cacheDir ($fi.Name + '.jpg')
+        if ((Test-Path -LiteralPath $outJpg -PathType Leaf) -and (Get-Item -LiteralPath $outJpg).LastWriteTimeUtc -ge $fi.LastWriteTimeUtc) {
+            return $outJpg
+        }
+        $bytes = [IO.File]::ReadAllBytes($asavPath)
+        if ($bytes.Length -lt 512) { return '' }
+        $off = -1
+        if ($bytes.Length -gt 400 -and $bytes[396] -eq 0xFF -and $bytes[397] -eq 0xD8 -and $bytes[398] -eq 0xFF) {
+            $off = 396
+        } else {
+            $lim = [math]::Min(4096, $bytes.Length - 3)
+            for ($i = 0; $i -lt $lim; $i++) {
+                if ($bytes[$i] -eq 0xFF -and $bytes[$i + 1] -eq 0xD8 -and $bytes[$i + 2] -eq 0xFF) { $off = $i; break }
+            }
+        }
+        if ($off -lt 0) { return '' }
+        $len = $bytes.Length - $off
+        $fs = [IO.File]::Create($outJpg)
+        try { $fs.Write($bytes, $off, $len) } finally { $fs.Dispose() }
+        [IO.File]::SetLastWriteTimeUtc($outJpg, $fi.LastWriteTimeUtc)
+        return $outJpg
+    } catch { return '' }
+}
+
+function Get-GalleryItems([string]$dataDir, [string]$customDir, [string]$cacheDir) {
+    $items = New-Object Collections.Generic.List[object]
+    $seenPaths = @{}
+
+    # 1. In-game GTA VI phone photos (ASAV GA4* 16:9 widescreen preferred over GA8* square thumbnails)
+    $storageDirs = New-Object Collections.Generic.List[string]
+    if ($dataDir -and (Test-Path -LiteralPath $dataDir -PathType Container)) {
+        Get-ChildItem -LiteralPath $dataDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $st = Join-Path $_.FullName 'storage'
+            if (Test-Path -LiteralPath $st -PathType Container) { $storageDirs.Add($st) }
+        }
+    }
+    $seenPhotoIds = @{}
+    foreach ($stDir in $storageDirs) {
+        $gaFiles = @(Get-ChildItem -LiteralPath $stDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^GA[48]\d+_\d+$' } |
+            Sort-Object @{ Expression = { if ($_.Name -like 'GA4*') { 0 } else { 1 } } }, @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true })
+        foreach ($gf in $gaFiles) {
+            $pidKey = if ($gf.Name -match '_(\d+)$') { $Matches[1] } else { $gf.Name }
+            if ($seenPhotoIds.ContainsKey($pidKey)) { continue }
+            $jpg = Extract-GamePhotoJpeg $gf.FullName $cacheDir
+            if ($jpg) {
+                $seenPhotoIds[$pidKey] = $true
+                $items.Add([pscustomobject]@{
+                    Path = $jpg; SourcePath = $gf.FullName; Name = $gf.Name; Kind = 'phone'
+                    When = $gf.LastWriteTime; SizeKB = [int]([math]::Round((Get-Item -LiteralPath $jpg).Length / 1KB))
+                })
+            }
+        }
+    }
+
+    # 2. PC screenshots (custom picked folder + Windows/OneDrive/NVIDIA/OBS capture folders)
+    $scanDirs = New-Object Collections.Generic.List[object]
+    if ($customDir -and (Test-Path -LiteralPath $customDir -PathType Container)) {
+        $scanDirs.Add([pscustomobject]@{ Dir = $customDir; MatchAll = $true })
+    }
+    $stdDirs = @(
+        (Join-Path $env:USERPROFILE 'Videos\Grand Theft Auto VI'),
+        (Join-Path $env:USERPROFILE 'Pictures\Screenshots'),
+        (Join-Path $env:USERPROFILE 'OneDrive\Images\Captures d''écran'),
+        (Join-Path $env:USERPROFILE 'OneDrive\Pictures\Screenshots'),
+        (Join-Path $env:USERPROFILE 'Videos\Captures'),
+        (Join-Path $env:USERPROFILE 'OneDrive\Vidéos\Captures')
+    )
+    foreach ($sd in $stdDirs) {
+        if ($sd -and (Test-Path -LiteralPath $sd -PathType Container)) {
+            $isDedicated = ($sd -like '*Grand Theft Auto*')
+            $scanDirs.Add([pscustomobject]@{ Dir = $sd; MatchAll = $isDedicated })
+        }
+    }
+    $pcFiles = New-Object Collections.Generic.List[object]
+    foreach ($entry in $scanDirs) {
+        $imgs = @(Get-ChildItem -LiteralPath $entry.Dir -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Extension -match '^\.(png|jpg|jpeg|webp)$' -and
+                ($entry.MatchAll -or $_.Name -match '(?i)(gta|darner|victory|vodka|vice|scarlett|screenshot|capture)')
+            } | Sort-Object LastWriteTime -Descending | Select-Object -First 40)
+        foreach ($im in $imgs) {
+            $k = $im.FullName.ToLowerInvariant()
+            if ($seenPaths.ContainsKey($k)) { continue }
+            $seenPaths[$k] = $true
+            $pcFiles.Add([pscustomobject]@{
+                Path = $im.FullName; SourcePath = $im.FullName; Name = $im.Name; Kind = 'pc'
+                When = $im.LastWriteTime; SizeKB = [int]([math]::Round($im.Length / 1KB))
+            })
+        }
+    }
+    foreach ($pf in ($pcFiles | Sort-Object When -Descending | Select-Object -First 40)) { $items.Add($pf) }
+    @($items | Sort-Object When -Descending | Select-Object -First 64)
+}
+
+function Get-SaveBackupSlots([string]$backupRoot) {
+    if (-not $backupRoot -or -not (Test-Path -LiteralPath $backupRoot -PathType Container)) { return @() }
+    $slots = @()
+    foreach ($dir in @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 20)) {
+        $metaFile = Join-Path $dir.FullName 'meta.json'
+        $label = $dir.Name
+        $pct = $null
+        $mission = ''
+        $when = $dir.LastWriteTime
+        if (Test-Path -LiteralPath $metaFile -PathType Leaf) {
+            try {
+                $m = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($m.label) { $label = [string]$m.label }
+                if ($null -ne $m.percent) { $pct = [double]$m.percent }
+                if ($m.mission) { $mission = [string]$m.mission }
+                if ($m.createdAt) { try { $when = [datetime]::Parse([string]$m.createdAt) } catch { } }
+            } catch { }
+        }
+        if ($null -eq $pct -or -not $mission) {
+            $sp = Read-SaveProgress $dir.FullName
+            if ($sp.Found) {
+                if ($null -eq $pct) { $pct = $sp.Percent }
+                if (-not $mission) { $mission = $sp.Name }
+            }
+        }
+        $bytes = (Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+        $slots += [pscustomobject]@{
+            Path = $dir.FullName; FolderName = $dir.Name; Label = $label
+            Percent = $pct; Mission = $mission; When = $when; SizeMB = [double]$bytes / 1MB
+        }
+    }
+    @($slots)
+}
+
+function Invoke-IntegrityScan([string]$gameExe, [string]$darnerExe, [string]$vhomeDir, [string]$runnerDir, $pc) {
+    $results = New-Object Collections.Generic.List[object]
+
+    # 1. GTA VI 12 .rpf + 5 Xbox DLLs
+    if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe -PathType Leaf)) {
+        $results.Add([pscustomobject]@{ Id = 'rpf'; Status = 'fix'; Detail = (T 'verify.rpf_nogame'); Fixable = $false })
+    } else {
+        $rpf = Test-GameRpfPack $gameExe
+        if ($rpf.Ok) { $results.Add([pscustomobject]@{ Id = 'rpf'; Status = 'ok'; Detail = (T 'verify.rpf_ok'); Fixable = $false }) }
+        else { $results.Add([pscustomobject]@{ Id = 'rpf'; Status = 'fix'; Detail = (T 'verify.rpf_missing' (($rpf.Missing | Select-Object -First 4) -join ', ')); Fixable = $false }) }
+    }
+
+    # 2. darner.exe PE validity
+    $exeOk = $false; $exeMB = 0.0
+    if ($darnerExe -and (Test-Path -LiteralPath $darnerExe -PathType Leaf)) {
+        try {
+            $fi = Get-Item -LiteralPath $darnerExe
+            $exeMB = $fi.Length / 1MB
+            $fs = [IO.File]::OpenRead($darnerExe)
+            $mz = New-Object byte[] 2
+            try { [void]$fs.Read($mz, 0, 2) } finally { $fs.Dispose() }
+            $exeOk = ($mz[0] -eq 0x4D -and $mz[1] -eq 0x5A -and $fi.Length -ge 15MB)
+        } catch { }
+    }
+    if ($exeOk) { $results.Add([pscustomobject]@{ Id = 'exe'; Status = 'ok'; Detail = (T 'verify.exe_ok' $exeMB); Fixable = $false }) }
+    else { $results.Add([pscustomobject]@{ Id = 'exe'; Status = 'fix'; Detail = (T 'verify.exe_bad'); Fixable = $false }) }
+
+    # 3. GPU & controller components
+    $missingComp = if ($pc) { @(Get-MissingComponents $pc) } else { @() }
+    if ($missingComp.Count -eq 0) {
+        $results.Add([pscustomobject]@{ Id = 'gpu'; Status = 'ok'; Detail = (T 'verify.gpu_ok'); Fixable = $false })
+    } else {
+        $names = ($missingComp | ForEach-Object { $_.Name }) -join ', '
+        $results.Add([pscustomobject]@{ Id = 'gpu'; Status = 'warn'; Detail = (T 'verify.gpu_missing' $names); Fixable = $true; MissingIds = @($missingComp | ForEach-Object { $_.Id }) })
+    }
+
+    # 4. Mod integrity & conflicts (duplicate ViceHook.dll, corrupt/0-byte DLL/ASI, known crasher vi-emotes-pose 1.0.59)
+    $modsDir = Join-Path $vhomeDir 'mods'
+    $gameModsDir = if ($gameExe) { Join-Path (Split-Path $gameExe -Parent) 'mods' } else { '' }
+    $dupVh = ($gameModsDir -and (Test-Path -LiteralPath (Join-Path $modsDir 'ViceHook.dll')) -and (Test-Path -LiteralPath (Join-Path $gameModsDir 'ViceHook.dll')))
+    $badFiles = New-Object Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $modsDir -PathType Container) {
+        foreach ($mf in @(Get-ChildItem -LiteralPath $modsDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.dll', '.asi' })) {
+            try {
+                if ($mf.Length -lt 1024) { $badFiles.Add($mf.FullName); continue }
+                $fs = [IO.File]::OpenRead($mf.FullName)
+                $mz = New-Object byte[] 2
+                try { [void]$fs.Read($mz, 0, 2) } finally { $fs.Dispose() }
+                if ($mz[0] -ne 0x4D -or $mz[1] -ne 0x5A) { $badFiles.Add($mf.FullName) }
+            } catch { }
+        }
+    }
+    $visePlugDir = Join-Path $runnerDir 'plugins'
+    $poseCrasher = ''
+    $poseAsi = Join-Path $visePlugDir 'vi-emotes-pose.asi'
+    if (Test-Path -LiteralPath $poseAsi -PathType Leaf) {
+        try {
+            $pv = [string](Get-Item -LiteralPath $poseAsi).VersionInfo.FileVersion
+            if ($pv -match '^1\.0\.59\b') { $poseCrasher = $poseAsi }
+        } catch { }
+    }
+    if ($dupVh) {
+        $results.Add([pscustomobject]@{ Id = 'mods'; Status = 'fix'; Detail = (T 'verify.mods_dup'); Fixable = $true; DupVhPath = (Join-Path $gameModsDir 'ViceHook.dll'); BadFiles = @($badFiles) })
+    } elseif ($badFiles.Count -gt 0 -or $poseCrasher) {
+        $badNames = @($badFiles | ForEach-Object { Split-Path $_ -Leaf })
+        if ($poseCrasher) { $badNames += 'vi-emotes-pose.asi (v1.0.59 crash)' }
+        $results.Add([pscustomobject]@{ Id = 'mods'; Status = 'fix'; Detail = (T 'verify.mods_bad' ($badNames -join ', ')); Fixable = $true; BadFiles = @($badFiles); PoseCrasher = $poseCrasher })
+    } else {
+        $results.Add([pscustomobject]@{ Id = 'mods'; Status = 'ok'; Detail = (T 'verify.mods_ok'); Fixable = $false })
+    }
+
+    # 5. VISE overlay config check (required for VI-Emotes / WebShooters HUDs under DLSS FG)
+    $scriptsDir = Join-Path $runnerDir 'scripts'
+    $needsViseHud = (Test-Path -LiteralPath (Join-Path $scriptsDir 'vi_emotes.luau')) -or (Test-Path -LiteralPath (Join-Path $scriptsDir 'web_swing.luau'))
+    $viseIni = Join-Path $runnerDir 'vise.ini'
+    $viseFixNeeded = $false
+    if ($needsViseHud -and (Test-Path -LiteralPath $viseIni -PathType Leaf)) {
+        try {
+            $iniTxt = Get-Content -LiteralPath $viseIni -Raw -Encoding UTF8
+            $ovOk = ($iniTxt -match '(?mi)^\s*enable_overlay\s*=\s*true\b')
+            $fgOk = ($iniTxt -match '(?mi)^\s*frame_gen_compat\s*=\s*off\b')
+            if (-not $ovOk -or -not $fgOk) { $viseFixNeeded = $true }
+        } catch { }
+    }
+    if ($viseFixNeeded) {
+        $results.Add([pscustomobject]@{ Id = 'vise'; Status = 'warn'; Detail = (T 'verify.vise_fix'); Fixable = $true; ViseIni = $viseIni })
+    } else {
+        $results.Add([pscustomobject]@{ Id = 'vise'; Status = 'ok'; Detail = (T 'verify.vise_ok'); Fixable = $false })
+    }
+
+    # 6. Saves readability
+    $sp = Read-SaveProgress (Get-DataDir).Path
+    if ($sp.Found) {
+        $results.Add([pscustomobject]@{ Id = 'saves'; Status = 'ok'; Detail = (T 'verify.saves_ok' $sp.Percent $sp.Name $sp.SlotsCount); Fixable = $false })
+    } else {
+        $results.Add([pscustomobject]@{ Id = 'saves'; Status = 'ok'; Detail = (T 'verify.saves_new'); Fixable = $false })
+    }
+
+    @($results)
+}
+
+function Invoke-IntegrityRepair($scanItems, [string]$runnerDir) {
+    $fixed = 0
+    $queueComp = @()
+    foreach ($it in @($scanItems)) {
+        if (-not $it.Fixable) { continue }
+        if ($it.Id -eq 'mods') {
+            if ($it.DupVhPath -and (Test-Path -LiteralPath $it.DupVhPath -PathType Leaf)) {
+                Move-Item -LiteralPath $it.DupVhPath -Destination ($it.DupVhPath + '.dup.bak') -Force -ErrorAction SilentlyContinue
+                $fixed++
+            }
+            foreach ($bf in @($it.BadFiles)) {
+                if ($bf -and (Test-Path -LiteralPath $bf -PathType Leaf)) {
+                    Move-Item -LiteralPath $bf -Destination ($bf + '.corrupt.bak') -Force -ErrorAction SilentlyContinue
+                    $fixed++
+                }
+            }
+            if ($it.PoseCrasher -and (Test-Path -LiteralPath $it.PoseCrasher -PathType Leaf)) {
+                Move-Item -LiteralPath $it.PoseCrasher -Destination ($it.PoseCrasher + '.crash1059.bak') -Force -ErrorAction SilentlyContinue
+                $fixed++
+            }
+        } elseif ($it.Id -eq 'vise' -and $it.ViseIni -and (Test-Path -LiteralPath $it.ViseIni -PathType Leaf)) {
+            $bak = $it.ViseIni + '.bak-repair'
+            if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $it.ViseIni -Destination $bak -Force }
+            $txt = Get-Content -LiteralPath $it.ViseIni -Raw -Encoding UTF8
+            if ($txt -match '(?mi)^\s*enable_overlay\s*=') { $txt = [regex]::Replace($txt, '(?mi)^\s*enable_overlay\s*=\s*\S+', 'enable_overlay = true') }
+            else { $txt = $txt.TrimEnd() + "`r`nenable_overlay = true`r`n" }
+            if ($txt -match '(?mi)^\s*frame_gen_compat\s*=') { $txt = [regex]::Replace($txt, '(?mi)^\s*frame_gen_compat\s*=\s*\S+', 'frame_gen_compat = off') }
+            else { $txt = $txt.TrimEnd() + "`r`nframe_gen_compat = off`r`n" }
+            [IO.File]::WriteAllText($it.ViseIni, $txt, [Text.UTF8Encoding]::new($false))
+            $fixed++
+        } elseif ($it.Id -eq 'gpu' -and $it.MissingIds) {
+            $queueComp += @($it.MissingIds)
+        }
+    }
+    [pscustomobject]@{ Fixed = $fixed; QueueComponents = @($queueComp | Select-Object -Unique) }
 }
 
 # The environment a start hands darner.exe: DARNER_DATA_DIR as Get-DataDir says, DARNER_STREAMLINE_DIR and
@@ -2787,6 +3120,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 <RadioButton x:Name="NavWorkshop" Style="{StaticResource Nav}" Tag="&#xE7B8;" Uid="nav.workshop"/>
                 <RadioButton x:Name="NavEngines" Style="{StaticResource Nav}" Tag="&#xE950;" Uid="nav.engines"/>
                 <RadioButton x:Name="NavNews" Style="{StaticResource Nav}" Tag="&#xE789;" Uid="nav.news"/>
+                <RadioButton x:Name="NavGallery" Style="{StaticResource Nav}" Tag="&#xEB9F;" Uid="nav.gallery"/>
                 <RadioButton x:Name="NavStats" Style="{StaticResource Nav}" Tag="&#xE9D2;" Uid="nav.stats"/>
                 <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F8;" Uid="nav.system"/>
               </StackPanel>
@@ -2852,6 +3186,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 <RadioButton x:Name="TabWorkshop" Style="{StaticResource Tab}" Uid="tab.workshop"/>
                 <RadioButton x:Name="TabEngines" Style="{StaticResource Tab}" Uid="tab.engines"/>
                 <RadioButton x:Name="TabNews" Style="{StaticResource Tab}" Uid="tab.news"/>
+                <RadioButton x:Name="TabGallery" Style="{StaticResource Tab}" Uid="tab.gallery"/>
                 <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
               </StackPanel>
             </Border>
@@ -2984,10 +3319,36 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                   </Grid>
                   <Button x:Name="PlayGear" Style="{StaticResource GlassCircle}" Width="54" Height="54" Margin="12,0,0,0" FontFamily="Segoe MDL2 Assets" FontSize="18" Content="&#xE713;"/>
                 </StackPanel>
-                <Border CornerRadius="12" Padding="12,8" Margin="0,12,0,0" Background="#8A0B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" MaxWidth="430" HorizontalAlignment="Left">
+                <!-- Steam-style Playtime, Save Completion % & Last Session Strip -->
+                <Border x:Name="HeroStatsStrip" CornerRadius="12" Padding="12,8" Margin="0,10,0,0" Background="#940B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" MaxWidth="448" HorizontalAlignment="Left">
                   <StackPanel>
-                    <TextBlock x:Name="HomeInfo" FontSize="11" Foreground="#CBD5E8"/>
-                    <TextBlock x:Name="HomeStatus" FontSize="11.5" FontWeight="SemiBold" Foreground="#FF9EB6" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                    <WrapPanel VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <TextBlock Text="&#xE823;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#38BDF8" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                        <TextBlock x:Name="HeroPlaytime" FontSize="11" FontWeight="SemiBold" Foreground="#EEF3FC" VerticalAlignment="Center"/>
+                      </StackPanel>
+                      <StackPanel x:Name="HeroSaveLink" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0" Cursor="Hand">
+                        <TextBlock Text="&#xE734;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FF6B95" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                        <TextBlock x:Name="HeroSavePct" FontSize="11" FontWeight="SemiBold" Foreground="#FFD1DC" VerticalAlignment="Center"/>
+                      </StackPanel>
+                      <StackPanel x:Name="HeroLastLink" Orientation="Horizontal" VerticalAlignment="Center" Cursor="Hand">
+                        <Ellipse x:Name="HeroLastDot" Width="6" Height="6" Fill="#34D399" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="HeroLastBrief" FontSize="10.5" Foreground="#C4CFE4" VerticalAlignment="Center"/>
+                      </StackPanel>
+                    </WrapPanel>
+                    <Grid x:Name="HeroSaveBarRow" Margin="0,6,0,0" Visibility="Collapsed">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="136"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <Border Height="4" CornerRadius="2" Background="#28FFFFFF" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <Border x:Name="HeroSaveBarFill" Height="4" Width="0" CornerRadius="2" HorizontalAlignment="Left" Background="{StaticResource Accent}"/>
+                      </Border>
+                      <TextBlock x:Name="HeroSaveMission" Grid.Column="1" FontSize="10" Foreground="#9FB0CC" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    </Grid>
+                  </StackPanel>
+                </Border>
+                <Border CornerRadius="12" Padding="12,7" Margin="0,8,0,0" Background="#860B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" MaxWidth="448" HorizontalAlignment="Left">
+                  <StackPanel>
+                    <TextBlock x:Name="HomeInfo" FontSize="10.5" Foreground="#CBD5E8"/>
+                    <TextBlock x:Name="HomeStatus" FontSize="11" FontWeight="SemiBold" Foreground="#FF9EB6" Margin="0,2,0,0" TextWrapping="Wrap"/>
                   </StackPanel>
                 </Border>
               </StackPanel>
@@ -3284,6 +3645,49 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                     <TextBlock x:Name="HomePath" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                   </StackPanel>
                 </Border>
+                <!-- Official-style Verify & Repair + Save Slots Manager -->
+                <Grid Margin="0,14,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Border Style="{StaticResource Card}" VerticalAlignment="Top">
+                    <StackPanel>
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Uid="verify.title" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                        <Border x:Name="VerifyBadge" Grid.Column="1" CornerRadius="8" Padding="8,3" Background="#24FFFFFF" BorderBrush="#36FFFFFF" BorderThickness="1" VerticalAlignment="Center" Margin="8,0,0,8">
+                          <TextBlock x:Name="VerifyBadgeText" FontSize="10.5" FontWeight="SemiBold" Foreground="#DCE3F0"/>
+                        </Border>
+                      </Grid>
+                      <TextBlock Uid="verify.sub" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                      <WrapPanel Margin="0,0,0,8">
+                        <Button x:Name="VerifyScanBtn" Style="{StaticResource Primary}" Uid="verify.btn_scan" Padding="14,6" FontSize="11.5" Margin="0,0,8,6"/>
+                        <Button x:Name="VerifyRepairBtn" Style="{StaticResource Ghost}" Uid="verify.btn_repair" Padding="12,6" FontSize="11.5" Margin="0,0,8,6" IsEnabled="False"/>
+                      </WrapPanel>
+                      <ProgressBar x:Name="VerifyBar" Height="5" Minimum="0" Maximum="100" Value="0" Foreground="#34D399" Background="#22FFFFFF" BorderThickness="0" Margin="0,0,0,8" Visibility="Collapsed"/>
+                      <StackPanel x:Name="VerifyList"/>
+                    </StackPanel>
+                  </Border>
+                  <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+                    <StackPanel>
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Uid="saves.title" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                        <Button x:Name="SaveOpenBackupsBtn" Grid.Column="1" Style="{StaticResource Ghost}" Uid="saves.btn_open" Padding="9,4" FontSize="10.5" Margin="8,0,0,8"/>
+                      </Grid>
+                      <Border CornerRadius="9" Padding="10,7" Background="#2210B981" BorderBrush="#4034D399" BorderThickness="1" Margin="0,0,0,10">
+                        <TextBlock x:Name="SaveActiveText" FontSize="11.5" FontWeight="SemiBold" Foreground="#A7F3D0" TextWrapping="Wrap"/>
+                      </Border>
+                      <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid>
+                          <TextBox x:Name="SaveSlotLabel"/>
+                          <TextBlock x:Name="SaveSlotHint" Uid="saves.label_hint" FontSize="11" Foreground="#6F7E99" Margin="11,0,10,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                        </Grid>
+                        <Button x:Name="SaveCreateBtn" Grid.Column="1" Style="{StaticResource Primary}" Uid="saves.btn_create" Padding="12,6" FontSize="11.5" Margin="8,0,0,0"/>
+                      </Grid>
+                      <StackPanel x:Name="SaveSlotsList"/>
+                    </StackPanel>
+                  </Border>
+                </Grid>
                 <Grid Margin="0,14,0,0">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                   <Border Style="{StaticResource Card}" VerticalAlignment="Top">
@@ -3338,6 +3742,12 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         <TextBlock Uid="sys.beta_note" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
                         <TextBlock Uid="sys.language" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,10,0,6"/>
                         <WrapPanel x:Name="LanguageRow"/>
+                        <TextBlock Uid="discord.title" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,12,0,4"/>
+                        <CheckBox x:Name="DiscordRpcCheck" Style="{StaticResource Check}" Uid="discord.toggle" Margin="0,2,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="26,3,0,0">
+                          <Ellipse x:Name="DiscordRpcDot" Width="7" Height="7" Fill="#94A3B8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                          <TextBlock x:Name="DiscordRpcStatus" FontSize="10.5" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+                        </StackPanel>
                       </StackPanel>
                     </Border>
                   </StackPanel>
@@ -3433,6 +3843,33 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               </StackPanel>
             </ScrollViewer>
 
+            <!-- PAGE GALLERY (In-Game GTA VI Phone Photos + PC Screenshots) -->
+            <ScrollViewer x:Name="PageGallery" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="24,10,24,22" RenderTransformOrigin="0.5,0.5">
+              <ScrollViewer.RenderTransform><TranslateTransform Y="0"/></ScrollViewer.RenderTransform>
+              <StackPanel>
+                <Border Style="{StaticResource Card}">
+                  <StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel>
+                        <TextBlock Uid="gal.title" Style="{StaticResource Caption}"/>
+                        <TextBlock Uid="gal.sub" FontSize="12" Foreground="#DCE3F0" TextWrapping="Wrap"/>
+                      </StackPanel>
+                      <Button x:Name="GalleryRefreshBtn" Grid.Column="1" Style="{StaticResource Ghost}" Uid="gal.refresh" Margin="10,0,0,0" VerticalAlignment="Top"/>
+                      <Button x:Name="GalleryPickDirBtn" Grid.Column="2" Style="{StaticResource Ghost}" Uid="gal.pick_dir" Margin="8,0,0,0" VerticalAlignment="Top"/>
+                      <Button x:Name="GalleryOpenDirBtn" Grid.Column="3" Style="{StaticResource Ghost}" Uid="gal.open_dir" Margin="8,0,0,0" VerticalAlignment="Top"/>
+                    </Grid>
+                    <Grid Margin="0,10,0,0">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <WrapPanel x:Name="GalleryFilterRow"/>
+                      <TextBlock x:Name="GalleryMeta" Grid.Column="1" FontSize="11" Foreground="#9FB0CC" VerticalAlignment="Center"/>
+                    </Grid>
+                  </StackPanel>
+                </Border>
+                <WrapPanel x:Name="GalleryGrid" Margin="0,10,0,0"/>
+              </StackPanel>
+            </ScrollViewer>
+
             <!-- Subtle Action / Notification Toast (bottom-right, clickable when linked to a page) -->
             <Border x:Name="ActionToast" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,18" CornerRadius="12" Padding="14,9" Background="#EE10182B" BorderBrush="#6634D399" BorderThickness="1" IsHitTestVisible="False">
               <StackPanel Orientation="Horizontal">
@@ -3488,6 +3925,36 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           </StackPanel>
         </StackPanel>
       </Border>
+
+      <!-- Layer 3.2: Frosted Liquid Glass Gallery Lightbox Overlay -->
+      <Grid x:Name="GalleryLightbox" Visibility="Collapsed" Background="#D805070E">
+        <Border HorizontalAlignment="Center" VerticalAlignment="Center" Width="960" MaxHeight="650" CornerRadius="20" Padding="18" Background="#F40E1424" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+          <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="40" ShadowDepth="8" Opacity="0.72"/></Border.Effect>
+          <Grid>
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid Margin="0,0,0,12">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock x:Name="LightboxTitle" FontSize="14" FontWeight="Bold" Foreground="White" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="LightboxMeta" FontSize="11" Foreground="#9FB0CC" Margin="0,2,0,0"/>
+              </StackPanel>
+              <Button x:Name="LightboxCloseBtn" Grid.Column="1" Style="{StaticResource IconClose}" Content="&#xE8BB;" FontSize="11" Width="32" Height="32"/>
+            </Grid>
+            <Border Grid.Row="1" CornerRadius="14" Background="#80060912" BorderBrush="#28FFFFFF" BorderThickness="1" MaxHeight="490" ClipToBounds="True">
+              <Grid>
+                <Image x:Name="LightboxImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" MaxHeight="484"/>
+                <Button x:Name="LightboxPrev" Style="{StaticResource GlassCircle}" Width="40" Height="40" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="12,0,0,0" FontFamily="Segoe MDL2 Assets" FontSize="14" Content="&#xE76B;"/>
+                <Button x:Name="LightboxNext" Style="{StaticResource GlassCircle}" Width="40" Height="40" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="14" Content="&#xE76C;"/>
+              </Grid>
+            </Border>
+            <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+              <Button x:Name="LightboxCopyBtn" Style="{StaticResource Primary}" Uid="gal.copy_discord" Padding="14,7" FontSize="11.5" Margin="0,0,8,0"/>
+              <Button x:Name="LightboxSaveBtn" Style="{StaticResource Ghost}" Uid="gal.save_jpg" Padding="12,7" FontSize="11.5" Margin="0,0,8,0"/>
+              <Button x:Name="LightboxOpenBtn" Style="{StaticResource Ghost}" Uid="gal.open_file" Padding="12,7" FontSize="11.5"/>
+            </StackPanel>
+          </Grid>
+        </Border>
+      </Grid>
 
       <!-- Layer 3: Full-Window Cinematic Liquid Glass Launch Sequence Overlay -->
       <Grid x:Name="LaunchOverlay" Visibility="Collapsed" Opacity="0">
@@ -4019,15 +4486,204 @@ function Get-UpdateJob {
 
 # Before the first move to beta, a copy of the saves (the folder Get-DataDir names) in save-backup\<time>\, so a
 # beta build that goes wrong cannot cost them. Nothing when there are none or they are over 2 GB (said in the log).
-function Backup-Saves {
+function Backup-Saves([string]$label = '') {
     $d = (Get-DataDir).Path
     if (-not (Test-HasSaves $d)) { return '' }
     $size = (Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
     if ($size -gt 2GB) { Write-Host "saves not copied: $([int]($size / 1MB)) MB in $d"; return '' }
-    $to = Join-Path $vhome ('save-backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $safe = (($label.Trim()) -replace '[^a-zA-Z0-9_\-]', '-').Trim('-')
+    if ($safe.Length -gt 28) { $safe = $safe.Substring(0, 28) }
+    $dirName = if ($safe) { "${stamp}_${safe}" } else { $stamp }
+    $to = Join-Path $vhome ('save-backup\' + $dirName)
     New-Item -ItemType Directory -Force $to | Out-Null
     Copy-Item -LiteralPath $d -Destination $to -Recurse -Force
+    $sp = Read-SaveProgress $d
+    $meta = [ordered]@{
+        label     = if ($label.Trim()) { $label.Trim() } else { $stamp }
+        createdAt = (Get-Date).ToString('o')
+        percent   = if ($sp.Found) { [math]::Round($sp.Percent, 2) } else { $null }
+        mission   = if ($sp.Found) { $sp.Name } else { '' }
+        sourceDir = $d
+    }
+    try { [IO.File]::WriteAllText((Join-Path $to 'meta.json'), ($meta | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false)) } catch { }
     $to
+}
+
+function Restore-SaveBackupSlot([string]$backupPath) {
+    $backupRoot = [IO.Path]::GetFullPath((Join-Path $vhome 'save-backup'))
+    $full = [IO.Path]::GetFullPath($backupPath)
+    if (-not $full.StartsWith($backupRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "Invalid backup path" }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { throw "Backup not found" }
+    $target = (Get-DataDir).Path
+    if (-not $target) { throw "No active save folder" }
+    # Always safeguard current save before restoring.
+    [void](Backup-Saves 'avant-restauration')
+    # Backup-Saves copies the source folder as a single child directory beside meta.json.
+    $subDirs = @(Get-ChildItem -LiteralPath $full -Directory -ErrorAction SilentlyContinue)
+    $srcRoot = if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $full 'meta.json') -PathType Leaf -ErrorAction SilentlyContinue -or $subDirs[0].Name -like 'data*')) {
+        $subDirs[0].FullName
+    } else { $full }
+    New-Item -ItemType Directory -Force $target | Out-Null
+    foreach ($item in @(Get-ChildItem -LiteralPath $srcRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'meta.json' })) {
+        Copy-Item -LiteralPath $item.FullName -Destination $target -Recurse -Force
+    }
+    $true
+}
+
+# Native Discord Rich Presence client over Windows named pipes (zero third-party .exe or DLL).
+$script:DiscordRpc = $null
+$script:DiscordRpcConnected = $false
+$script:DiscordRpcStartUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$script:DiscordRpcAppId = '1581823566062686361'
+
+function Initialize-DiscordRpcType {
+    if ([System.Management.Automation.PSTypeName]'LauncherDiscordRpc'.Type) { return $true }
+    $cs = @'
+using System;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed class LauncherDiscordRpc : IDisposable {
+    private NamedPipeClientStream _pipe;
+    private bool _ready;
+    public bool IsConnected { get { return _pipe != null && _pipe.IsConnected && _ready; } }
+
+    public bool Connect(string clientId) {
+        Dispose();
+        for (int i = 0; i < 10; i++) {
+            NamedPipeClientStream p = null;
+            try {
+                p = new NamedPipeClientStream(".", "discord-ipc-" + i, PipeDirection.InOut, PipeOptions.Asynchronous);
+                p.Connect(150);
+                _pipe = p;
+                WriteFrame(0, "{\"v\":1,\"client_id\":\"" + Esc(clientId) + "\"}");
+                string ack = ReadFrame(400);
+                if (!string.IsNullOrEmpty(ack) && ack.IndexOf("READY", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    _ready = true;
+                    return true;
+                }
+                Dispose();
+            } catch {
+                if (p != null) { try { p.Dispose(); } catch { } }
+                _pipe = null;
+            }
+        }
+        return false;
+    }
+
+    public bool SetActivity(string details, string state, string largeImage, string largeText, long startUnix) {
+        if (!IsConnected) return false;
+        try {
+            int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            string nonce = Guid.NewGuid().ToString("N");
+            string ts = startUnix > 0 ? ",\"timestamps\":{\"start\":" + startUnix + "}" : "";
+            string assets = !string.IsNullOrEmpty(largeImage)
+                ? ",\"assets\":{\"large_image\":\"" + Esc(largeImage) + "\",\"large_text\":\"" + Esc(largeText) + "\"}"
+                : "";
+            string payload = "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + pid + ",\"activity\":{\"details\":\"" + Esc(details) + "\",\"state\":\"" + Esc(state) + "\"" + ts + assets + "}},\"nonce\":\"" + nonce + "\"}";
+            WriteFrame(1, payload);
+            string ack = ReadFrame(400);
+            return !string.IsNullOrEmpty(ack) && ack.IndexOf("\"evt\":\"ERROR\"", StringComparison.OrdinalIgnoreCase) < 0;
+        } catch {
+            Dispose();
+            return false;
+        }
+    }
+
+    private void WriteFrame(int op, string json) {
+        byte[] data = Encoding.UTF8.GetBytes(json);
+        byte[] hdr = new byte[8];
+        Buffer.BlockCopy(BitConverter.GetBytes(op), 0, hdr, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(data.Length), 0, hdr, 4, 4);
+        _pipe.Write(hdr, 0, 8);
+        _pipe.Write(data, 0, data.Length);
+        _pipe.Flush();
+    }
+
+    private string ReadFrame(int timeoutMs) {
+        byte[] hdr = new byte[8];
+        if (ReadExactAsync(hdr, 8, timeoutMs) < 8) return "";
+        int len = BitConverter.ToInt32(hdr, 4);
+        if (len <= 0 || len > 524288) return "";
+        byte[] buf = new byte[len];
+        return ReadExactAsync(buf, len, timeoutMs) == len ? Encoding.UTF8.GetString(buf) : "";
+    }
+
+    private int ReadExactAsync(byte[] buf, int count, int timeoutMs) {
+        int total = 0;
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (total < count) {
+            int rem = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+            if (rem <= 0) break;
+            Task<int> t = _pipe.ReadAsync(buf, total, count - total);
+            if (!t.Wait(rem)) break;
+            int n = t.Result;
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static string Esc(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+    }
+
+    public void Dispose() {
+        _ready = false;
+        if (_pipe != null) {
+            try { _pipe.Dispose(); } catch { }
+            _pipe = null;
+        }
+    }
+}
+'@
+    try { Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop; return $true } catch { return $false }
+}
+
+function Stop-DiscordPresence {
+    if ($script:DiscordRpc) {
+        try { $script:DiscordRpc.Dispose() } catch { }
+        $script:DiscordRpc = $null
+    }
+    $script:DiscordRpcConnected = $false
+}
+
+function Sync-DiscordPresence {
+    if ($Snapshot) { return }
+    if (-not $script:State.discordRpc) {
+        Stop-DiscordPresence
+        return
+    }
+    if (-not (Initialize-DiscordRpcType)) { return }
+    if (-not $script:DiscordRpc) { $script:DiscordRpc = New-Object LauncherDiscordRpc }
+    if (-not $script:DiscordRpc.IsConnected) {
+        if (-not $script:DiscordRpc.Connect($script:DiscordRpcAppId)) {
+            $script:DiscordRpcConnected = $false
+            return
+        }
+    }
+    $sp = Read-SaveProgress (Get-DataDir).Path
+    $pctPart = if ($sp.Found) { ('{0:N1}%' -f $sp.Percent) } else { '' }
+    $p = if ($script:Plan) { $script:Plan.Profile } else { $null }
+    if ($script:Running) {
+        $details = T 'discord.state_playing'
+        $parts = @('Darner Liquid')
+        if ($p -and $p.res) { $parts += (T "res.$($p.res)") }
+        if ($pctPart) { $parts += $pctPart }
+        $stateTxt = $parts -join ' · '
+        $startUnix = [DateTimeOffset]::new($script:Running.Started.ToUniversalTime()).ToUnixTimeSeconds()
+    } else {
+        $details = T 'discord.state_launcher'
+        $parts = @('Darner Liquid')
+        if ($pctPart) { $parts += $pctPart }
+        $stateTxt = $parts -join ' · '
+        $startUnix = $script:DiscordRpcStartUnix
+    }
+    $script:DiscordRpcConnected = [bool]$script:DiscordRpc.SetActivity($details, $stateTxt, 'gtavi_1', 'Grand Theft Auto VI', $startUnix)
 }
 
 # Packages privacy-safe diagnostics + recent game/mod crash logs into a compact ZIP for Discord #bug-report.
@@ -5769,9 +6425,9 @@ function Stop-HeroMedia {
 # ---------------------------------------------------------------------------------------------------------------
 # Pages
 # ---------------------------------------------------------------------------------------------------------------
-$script:Pages = [ordered]@{ home = 'PageHome'; auto = 'PageAuto'; settings = 'PageSettings'; workshop = 'PageWorkshop'; engines = 'PageEngines'; news = 'PageNews'; stats = 'PageStats'; system = 'PageSystem' }
-$script:NavFor = @{ home = 'NavHome'; auto = 'NavAuto'; settings = 'NavSettings'; workshop = 'NavWorkshop'; engines = 'NavEngines'; news = 'NavNews'; stats = 'NavStats'; system = 'NavSystem' }
-$script:TabFor = @{ home = 'TabHome'; workshop = 'TabWorkshop'; engines = 'TabEngines'; news = 'TabNews'; settings = 'TabSettings' }
+$script:Pages = [ordered]@{ home = 'PageHome'; auto = 'PageAuto'; settings = 'PageSettings'; workshop = 'PageWorkshop'; engines = 'PageEngines'; news = 'PageNews'; gallery = 'PageGallery'; stats = 'PageStats'; system = 'PageSystem' }
+$script:NavFor = @{ home = 'NavHome'; auto = 'NavAuto'; settings = 'NavSettings'; workshop = 'NavWorkshop'; engines = 'NavEngines'; news = 'NavNews'; gallery = 'NavGallery'; stats = 'NavStats'; system = 'NavSystem' }
+$script:TabFor = @{ home = 'TabHome'; workshop = 'TabWorkshop'; engines = 'TabEngines'; news = 'TabNews'; gallery = 'TabGallery'; settings = 'TabSettings' }
 $script:Switching = $false
 $script:Building = $false
 $script:Page = 'home'
@@ -5813,6 +6469,11 @@ function Show-Page([string]$page) {
             Save-State
             Update-News
             Sync-EcosystemNotifications
+        } elseif ($page -eq 'gallery') {
+            Update-Gallery
+        } elseif ($page -eq 'system') {
+            Update-SaveSlots
+            Update-DiscordUi
         }
     } finally { $script:Switching = $false }
 }
@@ -5856,6 +6517,42 @@ function Update-Home {
     if ($script:Pc.Disk) { $parts += T 'home.info_free' $script:Pc.Disk.FreeGB }
     if ($script:GameExe) { $parts += (Split-Path $script:GameExe -Parent) } else { $parts += T 'home.info_nogame' }
     $ui.HomeInfo.Text = [string]::Join('   |   ', $parts)
+    # Steam-style Playtime, Save Completion % & Last Session Strip
+    if ($ui.HeroPlaytime) {
+        $totSec = Get-TotalPlaytimeSeconds (Get-RunLogs)
+        $ui.HeroPlaytime.Text = if ($totSec -lt 60) { T 'home.playtime_zero' } elseif ($totSec -lt 3600) { T 'home.playtime_m' ([int][math]::Round($totSec / 60)) } else { T 'home.playtime_h' ($totSec / 3600.0) }
+    }
+    if ($ui.HeroSavePct) {
+        $sp = Read-SaveProgress (Get-DataDir).Path
+        if ($sp.Found) {
+            $ui.HeroSavePct.Text = T 'home.save_pct' $sp.Percent
+            if ($ui.HeroSaveLink) { $ui.HeroSaveLink.ToolTip = T 'home.save_mission_tip' $sp.Name }
+            if ($ui.HeroSaveBarRow) { $ui.HeroSaveBarRow.Visibility = 'Visible' }
+            if ($ui.HeroSaveBarFill) { $ui.HeroSaveBarFill.Width = [math]::Max(4.0, [math]::Min(126.0, 126.0 * ($sp.Percent / 100.0))) }
+            if ($ui.HeroSaveMission) { $ui.HeroSaveMission.Text = $sp.Name }
+        } else {
+            $ui.HeroSavePct.Text = T 'home.save_none'
+            if ($ui.HeroSaveLink) { $ui.HeroSaveLink.ToolTip = $null }
+            if ($ui.HeroSaveBarRow) { $ui.HeroSaveBarRow.Visibility = 'Collapsed' }
+        }
+    }
+    if ($ui.HeroLastBrief) {
+        $lRun = $script:State.lastRun
+        $lA = $script:LastAnalysis
+        $lEnded = if ($lA) { $lA.Ended } elseif ($lRun -is [hashtable] -and $lRun.ended) { [string]$lRun.ended } else { '' }
+        $lSec = if ($lA) { [double]$lA.Seconds } elseif ($lRun -is [hashtable] -and $null -ne $lRun.seconds) { [double]$lRun.seconds } else { 0.0 }
+        $lFps = if ($lA -and $lA.World.Samples) { $lA.World.Fps } elseif ($lRun -is [hashtable] -and $null -ne $lRun.fps) { [double]$lRun.fps } else { $null }
+        if ($lEnded -eq 'crashed') {
+            $ui.HeroLastBrief.Text = T 'home.last_compact_crash' ([math]::Max(1, [math]::Round($lSec / 60.0)))
+            if ($ui.HeroLastDot) { $ui.HeroLastDot.Fill = Get-Brush '#FB7185' }
+        } elseif ($null -ne $lFps) {
+            $ui.HeroLastBrief.Text = T 'home.last_compact' $lFps ([math]::Max(1, [math]::Round($lSec / 60.0)))
+            if ($ui.HeroLastDot) { $ui.HeroLastDot.Fill = Get-Brush '#34D399' }
+        } else {
+            $ui.HeroLastBrief.Text = T 'home.last_compact_none'
+            if ($ui.HeroLastDot) { $ui.HeroLastDot.Fill = Get-Brush '#94A3B8' }
+        }
+    }
     if ($ui.OnboardingBar) {
         $gOk = ($script:GameExe -and (Test-GameRpfPack $script:GameExe).Ok)
         $eOk = [bool]$script:DarnerExe
@@ -6259,6 +6956,248 @@ function Update-System {
         $pill.Add_Checked({ param($s, $e) if (-not $script:Building) { Invoke-Safe { Set-Language $s.Tag } } })
         [void]$ui.LanguageRow.Children.Add($pill)
     }
+    Update-SaveSlots
+    Update-DiscordUi
+    if ($ui.VerifyBadgeText -and -not $script:LastVerifyScan) {
+        $ui.VerifyBadgeText.Text = T 'verify.badge_idle'
+    }
+}
+
+$script:LastVerifyScan = $null
+function Update-VerifyUi($scanItems) {
+    if (-not $ui.VerifyList) { return }
+    $script:LastVerifyScan = @($scanItems)
+    $ui.VerifyList.Children.Clear()
+    $issues = 0; $fixable = 0
+    foreach ($it in $script:LastVerifyScan) {
+        if ($it.Status -ne 'ok') { $issues++ }
+        if ($it.Fixable) { $fixable++ }
+        $row = New-Object Windows.Controls.Grid
+        $row.Margin = '0,3'
+        $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = 'Auto'; $row.ColumnDefinitions.Add($c0)
+        $row.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $dot = New-Object Windows.Shapes.Ellipse
+        $dot.Width = 7; $dot.Height = 7; $dot.Margin = '0,4,8,0'; $dot.VerticalAlignment = 'Top'
+        $dot.Fill = Get-Brush $(switch ($it.Status) { 'ok' { '#34D399' } 'warn' { '#FBBF24' } default { '#FB7185' } })
+        [void]$row.Children.Add($dot)
+        $sp = New-Object Windows.Controls.StackPanel
+        [Windows.Controls.Grid]::SetColumn($sp, 1)
+        [void]$sp.Children.Add((New-Text (T "verify.item_$($it.Id)") 11.5 '#FFFFFF' -Bold))
+        [void]$sp.Children.Add((New-Text ([string]$it.Detail) 10.5 '#B4C0D6' -Wrap))
+        [void]$row.Children.Add($sp)
+        [void]$ui.VerifyList.Children.Add($row)
+    }
+    if ($ui.VerifyBar) {
+        $ui.VerifyBar.Visibility = 'Visible'
+        $ui.VerifyBar.Value = 100
+        $ui.VerifyBar.Foreground = Get-Brush $(if ($issues -eq 0) { '#34D399' } else { '#FBBF24' })
+    }
+    if ($ui.VerifyBadgeText) {
+        $ui.VerifyBadgeText.Text = if ($issues -eq 0) { T 'verify.badge_ok' $script:LastVerifyScan.Count } else { T 'verify.badge_issues' $issues }
+        $ui.VerifyBadgeText.Foreground = Get-Brush $(if ($issues -eq 0) { '#A7F3D0' } else { '#FDE68A' })
+    }
+    if ($ui.VerifyBadge) {
+        $ui.VerifyBadge.Background = Get-Brush $(if ($issues -eq 0) { '#2A10B981' } else { '#30F59E0B' })
+        $ui.VerifyBadge.BorderBrush = Get-Brush $(if ($issues -eq 0) { '#4834D399' } else { '#55FBBF24' })
+    }
+    if ($ui.VerifyRepairBtn) { $ui.VerifyRepairBtn.IsEnabled = ($fixable -gt 0) }
+}
+
+function Update-SaveSlots {
+    if (-not $ui.SaveSlotsList) { return }
+    $sp = Read-SaveProgress (Get-DataDir).Path
+    if ($ui.SaveActiveText) {
+        $ui.SaveActiveText.Text = if ($sp.Found) { T 'saves.active' $sp.Percent $sp.Name } else { T 'saves.active_none' }
+    }
+    $ui.SaveSlotsList.Children.Clear()
+    $slots = @(Get-SaveBackupSlots (Join-Path $vhome 'save-backup'))
+    if (-not $slots.Count) {
+        [void]$ui.SaveSlotsList.Children.Add((New-Text (T 'saves.empty') 11 '#94A3B8' -Wrap))
+        return
+    }
+    foreach ($sl in ($slots | Select-Object -First 8)) {
+        $card = New-Object Windows.Controls.Border
+        $card.CornerRadius = '10'; $card.Padding = '10,7'; $card.Margin = '0,0,0,6'
+        $card.Background = Get-Brush '#1AFFFFFF'; $card.BorderBrush = Get-Brush '#28FFFFFF'; $card.BorderThickness = '1'
+        $g = New-Object Windows.Controls.Grid
+        $g.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $cR = New-Object Windows.Controls.ColumnDefinition; $cR.Width = 'Auto'; $g.ColumnDefinitions.Add($cR)
+
+        $left = New-Object Windows.Controls.StackPanel
+        $hdr = New-Object Windows.Controls.WrapPanel
+        [void]$hdr.Children.Add((New-Text ([string]$sl.Label) 11.5 '#FFFFFF' -Bold))
+        if ($null -ne $sl.Percent) {
+            [void]$hdr.Children.Add((New-Badge ('{0:N1} %' -f $sl.Percent) '#2A10B981' '#A7F3D0' '#4434D399'))
+        }
+        [void]$left.Children.Add($hdr)
+        $subParts = @($sl.When.ToString('dd/MM/yyyy HH:mm'), ('{0:N1} Mo' -f $sl.SizeMB))
+        if ($sl.Mission) { $subParts = @($sl.Mission) + $subParts }
+        [void]$left.Children.Add((New-Text ($subParts -join '  ·  ') 10 '#9FB0CC' -Wrap))
+        [void]$g.Children.Add($left)
+
+        $acts = New-Object Windows.Controls.StackPanel
+        $acts.Orientation = 'Horizontal'; $acts.VerticalAlignment = 'Center'
+        [Windows.Controls.Grid]::SetColumn($acts, 1)
+        $bRest = New-Object Windows.Controls.Button
+        $bRest.Style = $win.FindResource('Ghost'); $bRest.Content = T 'saves.btn_restore'; $bRest.Padding = '9,4'; $bRest.FontSize = 10.5; $bRest.Margin = '6,0,4,0'
+        $bRest.Tag = $sl
+        $bRest.Add_Click({ param($s, $e) Invoke-Safe {
+            if ($script:Running) { Show-Message (T 'saves.running_err') 'Warning'; return }
+            $slot = $s.Tag
+            $pctStr = if ($null -ne $slot.Percent) { '{0:N1} %' -f $slot.Percent } else { $slot.When.ToString('dd/MM HH:mm') }
+            if ([Windows.MessageBox]::Show($win, (T 'saves.restore_confirm' $slot.Label $pctStr), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return }
+            Set-Busy (T 'saves.btn_restore')
+            try { [void](Restore-SaveBackupSlot $slot.Path) } finally { Set-Busy '' }
+            Update-Home; Update-SaveSlots; Sync-DiscordPresence
+            Show-ActionToast (T 'saves.restore_ok' $slot.Label) '' 5.0 '#34D399'
+        } })
+        $bDel = New-Object Windows.Controls.Button
+        $bDel.Style = $win.FindResource('Ghost'); $bDel.Content = T 'saves.btn_delete'; $bDel.Padding = '8,4'; $bDel.FontSize = 10.5; $bDel.Margin = '0'
+        $bDel.Tag = $sl
+        $bDel.Add_Click({ param($s, $e) Invoke-Safe {
+            $slot = $s.Tag
+            if ([Windows.MessageBox]::Show($win, (T 'saves.delete_confirm' $slot.Label), 'Launcher GTA VI', 'YesNo', 'Question') -ne 'Yes') { return }
+            Remove-Item -LiteralPath $slot.Path -Recurse -Force -ErrorAction SilentlyContinue
+            Update-SaveSlots
+            Show-ActionToast (T 'saves.deleted_ok' $slot.Label) '' 3.5 '#FBBF24'
+        } })
+        [void]$acts.Children.Add($bRest)
+        [void]$acts.Children.Add($bDel)
+        [void]$g.Children.Add($acts)
+        $card.Child = $g
+        [void]$ui.SaveSlotsList.Children.Add($card)
+    }
+}
+
+function Update-DiscordUi {
+    if ($ui.DiscordRpcCheck) { $ui.DiscordRpcCheck.IsChecked = [bool]$script:State.discordRpc }
+    if ($ui.DiscordRpcStatus) {
+        if (-not $script:State.discordRpc) {
+            $ui.DiscordRpcStatus.Text = T 'discord.off'
+            if ($ui.DiscordRpcDot) { $ui.DiscordRpcDot.Fill = Get-Brush '#64748B' }
+        } elseif ($script:DiscordRpcConnected) {
+            $ui.DiscordRpcStatus.Text = T 'discord.connected'
+            if ($ui.DiscordRpcDot) { $ui.DiscordRpcDot.Fill = Get-Brush '#34D399' }
+        } else {
+            $ui.DiscordRpcStatus.Text = T 'discord.idle'
+            if ($ui.DiscordRpcDot) { $ui.DiscordRpcDot.Fill = Get-Brush '#FBBF24' }
+        }
+    }
+}
+
+$script:GalleryFilter = 'all'
+$script:GalleryItems = @()
+$script:LightboxIndex = -1
+
+function Load-BitmapSafe([string]$path, [int]$decodeWidth = 0) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $bmp = New-Object Windows.Media.Imaging.BitmapImage
+        $bmp.BeginInit()
+        $bmp.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        if ($decodeWidth -gt 0) { $bmp.DecodePixelWidth = $decodeWidth }
+        $bmp.UriSource = New-Object Uri $path
+        $bmp.EndInit()
+        $bmp.Freeze()
+        return $bmp
+    } catch { return $null }
+}
+
+function Open-GalleryLightbox([int]$index) {
+    if (-not $ui.GalleryLightbox -or -not $script:GalleryItems.Count) { return }
+    $idx = (($index % $script:GalleryItems.Count) + $script:GalleryItems.Count) % $script:GalleryItems.Count
+    $script:LightboxIndex = $idx
+    $it = $script:GalleryItems[$idx]
+    $bmp = Load-BitmapSafe $it.Path 0
+    $ui.LightboxImage.Source = $bmp
+    $ui.LightboxTitle.Text = [string]$it.Name
+    $dim = if ($bmp) { "$($bmp.PixelWidth)x$($bmp.PixelHeight)" } else { '' }
+    $srcLabel = if ($it.Kind -eq 'phone') { T 'gal.badge_phone' } else { T 'gal.badge_pc' }
+    $ui.LightboxMeta.Text = (@($srcLabel, $it.When.ToString('dd/MM/yyyy HH:mm'), $dim, "$($it.SizeKB) Ko") | Where-Object { $_ }) -join '  ·  '
+    $ui.GalleryLightbox.Visibility = 'Visible'
+}
+
+function Close-GalleryLightbox {
+    if (-not $ui.GalleryLightbox) { return }
+    $ui.GalleryLightbox.Visibility = 'Collapsed'
+    if ($ui.LightboxImage) { $ui.LightboxImage.Source = $null }
+    $script:LightboxIndex = -1
+}
+
+function Update-Gallery {
+    if (-not $ui.GalleryGrid) { return }
+    $ui.GalleryFilterRow.Children.Clear()
+    foreach ($f in @('all', 'phone', 'pc')) {
+        $p = New-Pill (T "gal.cat.$f") 'galFilter' $f ($script:GalleryFilter -eq $f)
+        $p.Add_Click({ param($s, $e) Invoke-Safe { $script:GalleryFilter = [string]$s.Tag; Update-Gallery } })
+        [void]$ui.GalleryFilterRow.Children.Add($p)
+    }
+
+    $cacheDir = Join-Path $vhome 'gallery-cache'
+    $all = @(Get-GalleryItems (Get-DataDir).Path ([string]$script:State.galleryDir) $cacheDir)
+    $phoneCount = @($all | Where-Object { $_.Kind -eq 'phone' }).Count
+    $pcCount = @($all | Where-Object { $_.Kind -eq 'pc' }).Count
+    if ($ui.GalleryMeta) { $ui.GalleryMeta.Text = T 'gal.count' $all.Count $phoneCount $pcCount }
+
+    $shownList = @($all | Where-Object { $script:GalleryFilter -eq 'all' -or $_.Kind -eq $script:GalleryFilter })
+    $script:GalleryItems = $shownList
+    $ui.GalleryGrid.Children.Clear()
+
+    if (-not $shownList.Count) {
+        $empty = New-Text (T 'gal.empty') 12 '#94A3B8' -Wrap
+        $empty.Margin = '4,14,0,0'
+        [void]$ui.GalleryGrid.Children.Add($empty)
+        return
+    }
+
+    for ($gi = 0; $gi -lt $shownList.Count; $gi++) {
+        $it = $shownList[$gi]
+        $card = New-Object Windows.Controls.Border
+        $card.Width = 206; $card.Height = 148; $card.Margin = '0,0,10,12'; $card.CornerRadius = '13'
+        $card.Background = Get-Brush '#920D1220'; $card.BorderBrush = Get-Brush '#32FFFFFF'; $card.BorderThickness = '1'
+        $card.Cursor = [Windows.Input.Cursors]::Hand; $card.ClipToBounds = $true
+        $card.Tag = $gi
+
+        $g = New-Object Windows.Controls.Grid
+        $g.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition))
+        $rBot = New-Object Windows.Controls.RowDefinition; $rBot.Height = '32'; $g.RowDefinitions.Add($rBot)
+
+        $imgWrap = New-Object Windows.Controls.Grid
+        $imgWrap.ClipToBounds = $true
+        $img = New-Object Windows.Controls.Image
+        $img.Stretch = [Windows.Media.Stretch]::UniformToFill
+        $img.Source = Load-BitmapSafe $it.Path 320
+        [void]$imgWrap.Children.Add($img)
+
+        $badgeBg = if ($it.Kind -eq 'phone') { '#CCEC4899' } else { '#CC0EA5E9' }
+        $badgeTxt = if ($it.Kind -eq 'phone') { T 'gal.badge_phone' } else { T 'gal.badge_pc' }
+        $b = New-Object Windows.Controls.Border
+        $b.CornerRadius = '6'; $b.Padding = '6,2'; $b.Margin = '7,7,0,0'; $b.Background = Get-Brush $badgeBg
+        $b.HorizontalAlignment = 'Left'; $b.VerticalAlignment = 'Top'
+        $b.Child = New-Text $badgeTxt 9 '#FFFFFF' -Bold
+        [void]$imgWrap.Children.Add($b)
+        [void]$g.Children.Add($imgWrap)
+
+        $foot = New-Object Windows.Controls.Grid
+        $foot.Margin = '9,0,9,0'
+        [Windows.Controls.Grid]::SetRow($foot, 1)
+        $foot.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $fcR = New-Object Windows.Controls.ColumnDefinition; $fcR.Width = 'Auto'; $foot.ColumnDefinitions.Add($fcR)
+        $ftName = New-Text ([string]$it.Name) 10.5 '#E2E9F7'
+        $ftName.VerticalAlignment = 'Center'; $ftName.TextTrimming = 'CharacterEllipsis'
+        $ftDate = New-Text ($it.When.ToString('dd/MM')) 10 '#94A3B8'
+        $ftDate.VerticalAlignment = 'Center'; $ftDate.Margin = '6,0,0,0'
+        [Windows.Controls.Grid]::SetColumn($ftDate, 1)
+        [void]$foot.Children.Add($ftName)
+        [void]$foot.Children.Add($ftDate)
+        [void]$g.Children.Add($foot)
+
+        $card.Child = $g
+        $card.Add_MouseLeftButtonUp({ param($s, $e) Invoke-Safe { Open-GalleryLightbox ([int]$s.Tag) } })
+        $card.Add_MouseEnter({ param($s, $e) $s.BorderBrush = Get-Brush '#AAFF6B95' })
+        $card.Add_MouseLeave({ param($s, $e) $s.BorderBrush = Get-Brush '#32FFFFFF' })
+        [void]$ui.GalleryGrid.Children.Add($card)
+    }
 }
 
 function New-Badge([string]$text, [string]$bgHex, [string]$fgHex, [string]$borderHex = '#28FFFFFF') {
@@ -6301,8 +7240,7 @@ function Update-Workshop {
     # Category filter pills (including Installed quick filter)
     $ui.WsFilterRow.Children.Clear()
     foreach ($cat in @('all', 'installed', 'core', 'world', 'phone', 'visual', 'gameplay', 'tools')) {
-        $p = New-Pill (T "ws.cat.$cat") ($script:WsCategory -eq $cat)
-        $p.Tag = $cat
+        $p = New-Pill (T "ws.cat.$cat") 'wsCat' $cat ($script:WsCategory -eq $cat)
         $p.Add_Click({ param($s, $e) Invoke-Safe { $script:WsCategory = [string]$s.Tag; Update-Workshop } })
         [void]$ui.WsFilterRow.Children.Add($p)
     }
@@ -6804,8 +7742,7 @@ function Update-News {
     if (-not $ui.NewsList) { return }
     $ui.NewsFilterRow.Children.Clear()
     foreach ($f in @('all', 'engine', 'mod')) {
-        $p = New-Pill (T "news.cat.$f") ($script:NewsFilter -eq $f)
-        $p.Tag = $f
+        $p = New-Pill (T "news.cat.$f") 'newsFilter' $f ($script:NewsFilter -eq $f)
         $p.Add_Click({ param($s, $e) Invoke-Safe { $script:NewsFilter = [string]$s.Tag; Update-News } })
         [void]$ui.NewsFilterRow.Children.Add($p)
     }
@@ -6820,7 +7757,7 @@ function Update-News {
     }
 
     $ui.NewsList.Children.Clear()
-    $isFr = ($script:State.language -eq 'fr')
+    $isFr = ([string]$script:LangTag -like 'fr*')
     if ($isFr -and $cache -and ([int]$cache.schema -lt 2)) { Start-NewsCheck }
     $catSumFr = @{}
     if ($isFr) {
@@ -6936,6 +7873,7 @@ function Update-All {
     if ($script:Page -eq 'workshop') { Update-Workshop }
     if ($script:Page -eq 'engines') { Update-Engines }
     if ($script:Page -eq 'news') { Update-News }
+    if ($script:Page -eq 'gallery') { Update-Gallery }
     Update-InstallUi
     if ($ui.TopCinema) { $ui.TopCinema.ToolTip = T 'home.cinema_tip' }
     if ($ui.TopPreview) { $ui.TopPreview.ToolTip = T 'home.preview_tip' }
@@ -7078,6 +8016,8 @@ function Start-Game([switch]$NoAsk) {
         }
         $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $script:Plan.Preload; Key = $script:Plan.PreloadKey; Gone = 0 }
         Set-HeroPaused $true
+        Sync-DiscordPresence
+        Update-DiscordUi
         $ui.HomeStatus.Text = if ($script:Plan.Preload) { T 'play.started_preload' } else { T 'play.started' }
         $script:StatusHeld = $true
     } finally { Set-Busy '' }
@@ -7121,6 +8061,8 @@ function Watch-Game {
     } catch { }
     $script:PreloadKey = $null
     Update-All
+    Sync-DiscordPresence
+    Update-DiscordUi
     $ui.HomeStatus.Text = if (-not $a) { T 'play.no_log' } elseif ($notes.Count) { (T 'play.done_adjusted') + ' ' + ($notes -join ' ') } else { T 'play.done' }
     $script:StatusHeld = $true
     try { [void]$win.Activate() } catch { }
@@ -7168,10 +8110,16 @@ $win.Add_PreviewKeyDown({
     Invoke-Safe {
         $inTextBox = ($e.OriginalSource -is [Windows.Controls.TextBox]) -or ([Windows.Input.Keyboard]::FocusedElement -is [Windows.Controls.TextBox])
         if ($e.Key -eq 'Escape') {
+            if ($ui.GalleryLightbox -and $ui.GalleryLightbox.Visibility -eq 'Visible') { Close-GalleryLightbox; $e.Handled = $true; return }
             if ($script:TourActive) { Close-GuidedTour -ReturnHome; $e.Handled = $true; return }
             if ($script:CinemaMode) { Set-CinemaMode $false; $e.Handled = $true; return }
             if (-not $script:IntroDone -and $ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') { Dismiss-IntroOverlay; $e.Handled = $true; return }
             if ($script:Launching -and $script:LaunchIsPreview) { Cancel-LaunchPreview; $e.Handled = $true; return }
+            return
+        }
+        if ($ui.GalleryLightbox -and $ui.GalleryLightbox.Visibility -eq 'Visible') {
+            if ($e.Key -eq 'Right') { Open-GalleryLightbox ($script:LightboxIndex + 1); $e.Handled = $true }
+            elseif ($e.Key -eq 'Left') { Open-GalleryLightbox ($script:LightboxIndex - 1); $e.Handled = $true }
             return
         }
         if ($script:TourActive) {
@@ -7433,6 +8381,7 @@ if ($ui.BackupSavesBtn) {
             Set-Busy (T 'sys.backup_saves')
             try { $dst = Backup-Saves } finally { Set-Busy '' }
             if ($dst) {
+                Update-SaveSlots
                 Show-ActionToast (T 'sys.backup_saves_ok') '' 5.0 '#34D399'
                 Open-Path $dst
             } else {
@@ -7522,6 +8471,136 @@ if ($ui.EngPickGame) {
     } })
 }
 if ($ui.NewsRefreshBtn) { $ui.NewsRefreshBtn.Add_Click({ Invoke-Safe { Start-NewsCheck -Force } }) }
+if ($ui.HeroSaveLink) { $ui.HeroSaveLink.Add_MouseLeftButtonUp({ Invoke-Safe { Show-Page 'system' } }) }
+if ($ui.HeroLastLink) { $ui.HeroLastLink.Add_MouseLeftButtonUp({ Invoke-Safe { Show-Page 'stats' } }) }
+if ($ui.VerifyScanBtn) {
+    $ui.VerifyScanBtn.Add_Click({
+        Invoke-Safe {
+            $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+            $scan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc
+            Update-VerifyUi $scan
+        }
+    })
+}
+if ($ui.VerifyRepairBtn) {
+    $ui.VerifyRepairBtn.Add_Click({
+        Invoke-Safe {
+            if ($script:Running) { Show-Message (T 'verify.running_err') 'Warning'; return }
+            if (-not $script:LastVerifyScan) {
+                $script:LastVerifyScan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc
+            }
+            $rep = Invoke-IntegrityRepair $script:LastVerifyScan $repo
+            if ($rep.QueueComponents -and $rep.QueueComponents.Count -gt 0) {
+                [void](Start-Install $rep.QueueComponents -Confirm)
+            }
+            $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+            $scan2 = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc
+            Update-VerifyUi $scan2
+            if ($rep.Fixed -gt 0) { Show-ActionToast (T 'verify.repaired' $rep.Fixed) '' 4.5 '#34D399' }
+            elseif (-not $rep.QueueComponents.Count) { Show-ActionToast (T 'verify.nothing_to_fix') '' 4.0 '#38BDF8' }
+        }
+    })
+}
+if ($ui.SaveSlotLabel) {
+    $ui.SaveSlotLabel.Add_TextChanged({ if ($ui.SaveSlotHint) { $ui.SaveSlotHint.Visibility = if ($ui.SaveSlotLabel.Text) { 'Collapsed' } else { 'Visible' } } })
+}
+if ($ui.SaveCreateBtn) {
+    $ui.SaveCreateBtn.Add_Click({
+        Invoke-Safe {
+            $lbl = if ($ui.SaveSlotLabel) { [string]$ui.SaveSlotLabel.Text } else { '' }
+            Set-Busy (T 'saves.btn_create')
+            try { $dst = Backup-Saves $lbl } finally { Set-Busy '' }
+            if ($dst) {
+                if ($ui.SaveSlotLabel) { $ui.SaveSlotLabel.Text = '' }
+                Update-SaveSlots
+                Show-ActionToast (T 'saves.created_ok' (Split-Path $dst -Leaf)) '' 4.5 '#34D399'
+            } else {
+                Show-Message (T 'sys.backup_saves_empty') 'Information'
+            }
+        }
+    })
+}
+if ($ui.SaveOpenBackupsBtn) {
+    $ui.SaveOpenBackupsBtn.Add_Click({
+        Invoke-Safe {
+            $bd = Join-Path $vhome 'save-backup'
+            New-Item -ItemType Directory -Force $bd | Out-Null
+            Open-Path $bd
+        }
+    })
+}
+if ($ui.DiscordRpcCheck) {
+    $ui.DiscordRpcCheck.Add_Click({
+        Invoke-Safe {
+            $script:State.discordRpc = [bool]$ui.DiscordRpcCheck.IsChecked
+            Save-State
+            Sync-DiscordPresence
+            Update-DiscordUi
+        }
+    })
+}
+if ($ui.GalleryRefreshBtn) { $ui.GalleryRefreshBtn.Add_Click({ Invoke-Safe { Update-Gallery } }) }
+if ($ui.GalleryPickDirBtn) {
+    $ui.GalleryPickDirBtn.Add_Click({
+        Invoke-Safe {
+            $d = New-Object Windows.Forms.FolderBrowserDialog
+            $d.Description = T 'gal.pick_desc'
+            if ($script:State.galleryDir -and (Test-Path -LiteralPath $script:State.galleryDir)) { $d.SelectedPath = $script:State.galleryDir }
+            if ($d.ShowDialog() -eq 'OK' -and $d.SelectedPath) {
+                $script:State.galleryDir = $d.SelectedPath
+                Save-State
+                Update-Gallery
+            }
+        }
+    })
+}
+if ($ui.GalleryOpenDirBtn) {
+    $ui.GalleryOpenDirBtn.Add_Click({
+        Invoke-Safe {
+            $dir = if ($script:State.galleryDir -and (Test-Path -LiteralPath $script:State.galleryDir)) { $script:State.galleryDir } else { Join-Path $vhome 'gallery-cache' }
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Open-Path $dir
+        }
+    })
+}
+if ($ui.LightboxCloseBtn) { $ui.LightboxCloseBtn.Add_Click({ Invoke-Safe { Close-GalleryLightbox } }) }
+if ($ui.LightboxPrev) { $ui.LightboxPrev.Add_Click({ Invoke-Safe { Open-GalleryLightbox ($script:LightboxIndex - 1) } }) }
+if ($ui.LightboxNext) { $ui.LightboxNext.Add_Click({ Invoke-Safe { Open-GalleryLightbox ($script:LightboxIndex + 1) } }) }
+if ($ui.LightboxCopyBtn) {
+    $ui.LightboxCopyBtn.Add_Click({
+        Invoke-Safe {
+            if ($script:LightboxIndex -lt 0 -or $script:LightboxIndex -ge $script:GalleryItems.Count) { return }
+            $bmp = Load-BitmapSafe $script:GalleryItems[$script:LightboxIndex].Path 0
+            if ($bmp) {
+                [Windows.Clipboard]::SetImage($bmp)
+                Show-ActionToast (T 'gal.copied_ok') '' 3.8 '#34D399'
+            }
+        }
+    })
+}
+if ($ui.LightboxSaveBtn) {
+    $ui.LightboxSaveBtn.Add_Click({
+        Invoke-Safe {
+            if ($script:LightboxIndex -lt 0 -or $script:LightboxIndex -ge $script:GalleryItems.Count) { return }
+            $it = $script:GalleryItems[$script:LightboxIndex]
+            $sd = New-Object Microsoft.Win32.SaveFileDialog
+            $sd.Filter = 'JPEG Image (*.jpg)|*.jpg|PNG Image (*.png)|*.png'
+            $sd.FileName = [IO.Path]::GetFileNameWithoutExtension($it.Name) + '.jpg'
+            if ($sd.ShowDialog($win)) {
+                Copy-Item -LiteralPath $it.Path -Destination $sd.FileName -Force
+                Show-ActionToast (T 'gal.saved_ok' (Split-Path $sd.FileName -Leaf)) '' 4.0 '#34D399'
+            }
+        }
+    })
+}
+if ($ui.LightboxOpenBtn) {
+    $ui.LightboxOpenBtn.Add_Click({
+        Invoke-Safe {
+            if ($script:LightboxIndex -lt 0 -or $script:LightboxIndex -ge $script:GalleryItems.Count) { return }
+            Start-Process explorer.exe -ArgumentList "/select,`"$($script:GalleryItems[$script:LightboxIndex].Path)`""
+        }
+    })
+}
 if ($ui.OnboardStep1) {
     $ui.OnboardStep1.Add_Click({ Invoke-Safe {
         $picked = Pick-File (T 'pick.game') 'game_scarlett_master.exe|game_scarlett_master.exe|*.exe|*.exe' $(if ($script:GameExe) { Split-Path $script:GameExe -Parent } else { $null })
@@ -7573,7 +8652,7 @@ $win.Width = 1180 * $fit; $win.Height = 720 * $fit
 Draw-Hero $ui.Hero
 Start-HeroMedia
 Set-StaticTexts $win
-$win.Add_Closing({ Stop-HeroMedia })
+$win.Add_Closing({ Stop-HeroMedia; Stop-DiscordPresence })
 
 $script:Started = $false
 $win.Add_ContentRendered({
@@ -7614,6 +8693,8 @@ $win.Add_ContentRendered({
         }
         Sync-EcosystemNotifications
         Start-NewsCheck
+        Sync-DiscordPresence
+        Update-DiscordUi
     } catch {
         Set-Busy ''
         if ($Snapshot) {

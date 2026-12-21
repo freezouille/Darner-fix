@@ -1299,5 +1299,75 @@ Describe 'F1 restarts through the launcher' {
         ('Homestead-0.2.0-rc.24-pengvin.zip' -match $hsMod.assetPattern) | Should Be $false
     }
 
+    It 'reads ASAV save percentage, extracts phone photos, runs verify/repair, and covers gallery/discord/saves locales' {
+        $repoRoot = Split-Path (Split-Path $here -Parent) -Parent
+        $lTok = $null; $lErr = $null
+        $lAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\launcher.ps1'), [ref]$lTok, [ref]$lErr)
+        $lErr.Count | Should Be 0
+        foreach ($lfn in $lAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Read-SaveProgress', 'Get-TotalPlaytimeSeconds', 'Extract-GamePhotoJpeg', 'Get-SaveBackupSlots', 'Invoke-IntegrityRepair') }, $false)) {
+            . ([scriptblock]::Create($lfn.Extent.Text))
+        }
+        $tmpRoot = Join-Path $dir 'official-features'
+        New-Item -ItemType Directory -Force $tmpRoot | Out-Null
+
+        # 1. Read-SaveProgress on synthetic ASAV header (70.29%, slot 15, mission title)
+        $sarcDir = Join-Path $tmpRoot 'data\7952987A\saves\SARC0015~abc\v10'
+        New-Item -ItemType Directory -Force $sarcDir | Out-Null
+        $buf = New-Object byte[] 0x200
+        [Text.Encoding]::ASCII.GetBytes('ASAV').CopyTo($buf, 0)
+        [BitConverter]::GetBytes([uint64]1797815062).CopyTo($buf, 0x20)
+        [Text.Encoding]::Unicode.GetBytes('(Auto) Voitures de fonction').CopyTo($buf, 0x28)
+        [BitConverter]::GetBytes([single]70.29).CopyTo($buf, 0x158)
+        [BitConverter]::GetBytes([uint32]15).CopyTo($buf, 0x15C)
+        [IO.File]::WriteAllBytes((Join-Path $sarcDir '0'), $buf)
+        $sp = Read-SaveProgress (Join-Path $tmpRoot 'data')
+        $sp.Found | Should Be $true
+        ([math]::Abs($sp.Percent - 70.29) -lt 0.05) | Should Be $true
+        $sp.Name | Should Be '(Auto) Voitures de fonction'
+        $sp.Slot | Should Be 15
+
+        # 2. Extract-GamePhotoJpeg extracts embedded JPEG at offset 396
+        $asavPhoto = Join-Path $tmpRoot 'GA410_123456'
+        $pBuf = New-Object byte[] 600
+        [Text.Encoding]::ASCII.GetBytes('ASAV').CopyTo($pBuf, 0)
+        $pBuf[396] = 0xFF; $pBuf[397] = 0xD8; $pBuf[398] = 0xFF; $pBuf[399] = 0xE0
+        $pBuf[598] = 0xFF; $pBuf[599] = 0xD9
+        [IO.File]::WriteAllBytes($asavPhoto, $pBuf)
+        $jpgOut = Extract-GamePhotoJpeg $asavPhoto (Join-Path $tmpRoot 'gal-cache')
+        ($jpgOut -and (Test-Path $jpgOut)) | Should Be $true
+        $jpgBytes = [IO.File]::ReadAllBytes($jpgOut)
+        $jpgBytes[0] | Should Be 0xFF
+        $jpgBytes[1] | Should Be 0xD8
+        $jpgBytes.Length | Should Be 204
+
+        # 3. Invoke-IntegrityRepair fixes vise.ini and quarantines duplicate ViceHook.dll
+        $repRun = Join-Path $tmpRoot 'runner'
+        $repGameMods = Join-Path $tmpRoot 'game\mods'
+        New-Item -ItemType Directory -Force $repRun, $repGameMods | Out-Null
+        $iniP = Join-Path $repRun 'vise.ini'
+        $dupP = Join-Path $repGameMods 'ViceHook.dll'
+        [IO.File]::WriteAllText($iniP, "[vise]`r`nenable_overlay = false`r`nframe_gen_compat = auto`r`n")
+        [IO.File]::WriteAllText($dupP, 'MZ_DUP')
+        $fakeScan = @(
+            [pscustomobject]@{ Id = 'vise'; Status = 'warn'; Fixable = $true; ViseIni = $iniP },
+            [pscustomobject]@{ Id = 'mods'; Status = 'fix'; Fixable = $true; DupVhPath = $dupP; BadFiles = @() }
+        )
+        $repRes = Invoke-IntegrityRepair $fakeScan $repRun
+        $repRes.Fixed | Should Be 2
+        (Test-Path ($dupP + '.dup.bak')) | Should Be $true
+        (Test-Path $dupP) | Should Be $false
+        $iniAfter = Get-Content $iniP -Raw
+        ($iniAfter -match 'enable_overlay = true') | Should Be $true
+        ($iniAfter -match 'frame_gen_compat = off') | Should Be $true
+
+        # 4. All new FR & EN locale keys exist
+        foreach ($lang in 'fr', 'en') {
+            $msgs = (Get-Content -LiteralPath (Join-Path $repoRoot "locales\launcher\$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).messages
+            foreach ($k in @('nav.gallery', 'tab.gallery', 'home.playtime_h', 'home.save_pct', 'home.last_compact', 'verify.title', 'verify.btn_scan', 'verify.btn_repair', 'saves.title', 'saves.btn_create', 'saves.btn_restore', 'discord.toggle', 'discord.connected', 'gal.title', 'gal.copy_discord', 'gal.save_jpg')) {
+                $msgs.$k | Should Not BeNullOrEmpty
+            }
+        }
+    }
+
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }

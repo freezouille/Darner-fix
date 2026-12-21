@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-PowerPlanName', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1411,7 +1411,48 @@ Describe 'F1 restarts through the launcher' {
         ($iniAfter -match 'enable_overlay = true') | Should Be $true
         ($iniAfter -match 'frame_gen_compat = off') | Should Be $true
 
-        # 4. Every static T '...' and Uid="..." key in launcher.ps1 exists in both FR and EN locales
+        # 4. Fullscreen width scaling, dstorage path, crash diagnosis, and 1-click Workshop mod presets
+        (Get-FullscreenCanvasWidth 2560 1440) | Should Be 1280
+        (Get-FullscreenCanvasWidth 3440 1440) | Should Be 1720
+        (Get-FullscreenCanvasWidth 1280 800)  | Should Be 1180
+        (Get-DstorageCacheDir 'D:\darner-cache') | Should Be 'D:\darner-cache\dstorage'
+        (Get-DstorageCacheDir '') | Should Be ''
+
+        $cMods = Join-Path $tmpRoot 'crash-mods'
+        New-Item -ItemType Directory -Force $cMods | Out-Null
+        (Get-CrashDiagnosis ([pscustomobject]@{ Ended = 'closed' }) $cMods).Crashed | Should Be $false
+        (Get-CrashDiagnosis ([pscustomobject]@{ Ended = 'crashed'; FgAccessDenied = $true; BudgetMB = 15000; FilledMB = 9000 }) $cMods).Key | Should Be 'home.crash_fg'
+        (Get-CrashDiagnosis ([pscustomobject]@{ Ended = 'crashed'; FgAccessDenied = $false; BudgetMB = 15000; FilledMB = 14600 }) $cMods).Key | Should Be 'home.crash_vram'
+        [IO.File]::WriteAllText((Join-Path $cMods 'ViceHook-crash.txt'), '0xC0000005')
+        (Get-CrashDiagnosis ([pscustomobject]@{ Ended = 'crashed'; FgAccessDenied = $false; BudgetMB = 15000; FilledMB = 8000 }) $cMods).Key | Should Be 'home.crash_vh'
+
+        $pMods = Join-Path $tmpRoot 'preset-mods'
+        $pRun  = Join-Path $tmpRoot 'preset-run'
+        New-Item -ItemType Directory -Force $pMods, $pRun | Out-Null
+        [IO.File]::WriteAllText((Join-Path $pMods 'homestead.dll'), 'MZ')
+        [IO.File]::WriteAllText((Join-Path $pMods 'DynamicWeatherSeasons.asi'), 'MZ')
+        [IO.File]::WriteAllText((Join-Path $pMods 'SameSky.asi.disabled'), 'MZ')
+        $presetCatalog = @(
+            [pscustomobject]@{ id = 'homestead'; installType = 'dll-mods'; primaryFile = 'homestead.dll'; toggleable = $true; conflictsWith = @() },
+            [pscustomobject]@{ id = 'dws'; installType = 'asi-mods'; primaryFile = 'DynamicWeatherSeasons.asi'; toggleable = $true; conflictsWith = @('SameSky.asi') },
+            [pscustomobject]@{ id = 'samesky'; installType = 'asi-single'; primaryFile = 'SameSky.asi'; toggleable = $true; conflictsWith = @('DynamicWeatherSeasons.asi') }
+        )
+        $rSolo = Invoke-WorkshopModPreset 'solo' $presetCatalog $pMods $pRun $tmpRoot @()
+        $rSolo.Changed | Should Be 2
+        ($rSolo.Captured -join ',') | Should Be 'homestead,dws'
+        (Test-Path (Join-Path $pMods 'homestead.dll.disabled')) | Should Be $true
+        (Test-Path (Join-Path $pMods 'DynamicWeatherSeasons.asi.disabled')) | Should Be $true
+        $rRest = Invoke-WorkshopModPreset 'restore' $presetCatalog $pMods $pRun $tmpRoot $rSolo.Captured
+        $rRest.Changed | Should Be 2
+        (Test-Path (Join-Path $pMods 'homestead.dll')) | Should Be $true
+        (Test-Path (Join-Path $pMods 'DynamicWeatherSeasons.asi')) | Should Be $true
+        (Test-Path (Join-Path $pMods 'SameSky.asi.disabled')) | Should Be $true
+        $rAll = Invoke-WorkshopModPreset 'all' $presetCatalog $pMods $pRun $tmpRoot @()
+        # Conflict guard keeps SameSky disabled when DynamicWeatherSeasons is already enabled
+        (Test-Path (Join-Path $pMods 'DynamicWeatherSeasons.asi')) | Should Be $true
+        (Test-Path (Join-Path $pMods 'SameSky.asi.disabled')) | Should Be $true
+
+        # 5. Every static T '...' and Uid="..." key in launcher.ps1 exists in both FR and EN locales
         $lSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\launcher.ps1') -Raw -Encoding UTF8
         $allKeys = New-Object Collections.Generic.HashSet[string]
         foreach ($km in [regex]::Matches($lSrc, '\bT\s+''([a-z0-9_.\-]+)''')) { [void]$allKeys.Add($km.Groups[1].Value) }

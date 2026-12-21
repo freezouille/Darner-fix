@@ -145,7 +145,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @() }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -463,6 +463,7 @@ function Get-RtxGeneration([string]$name, [string]$pnpId = '') {
 # Every darner.exe and whether it was left behind (play-rig.ps1 Get-DarnerProcesses: a game without a window,
 # or a preload or warm process whose parent is gone).
 function Get-DarnerProcesses {
+    if (-not (Get-Process -Name 'darner' -ErrorAction SilentlyContinue)) { return @() }
     $all = @(Get-CimInstance Win32_Process -Filter "Name='darner.exe'" -ErrorAction SilentlyContinue)
     $alive = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $alive[[int]$p.Id] = $p }
     foreach ($w in $all) {
@@ -820,6 +821,96 @@ function Set-WorkshopModEnabled($mod, [string]$modsDir, [string]$runnerDir, [str
     return $ok
 }
 
+function Get-FullscreenCanvasWidth([double]$workW, [double]$workH) {
+    if ($workW -le 0 -or $workH -le 0) { return 1180 }
+    [math]::Max(1180, [math]::Min(1920, [int][math]::Round(720.0 * ($workW / $workH))))
+}
+
+function Get-DstorageCacheDir([string]$cacheRoot) {
+    if ([string]::IsNullOrWhiteSpace($cacheRoot)) { return '' }
+    Join-Path $cacheRoot 'dstorage'
+}
+
+function Get-CrashDiagnosis($analysis, [string]$modsDir) {
+    if (-not $analysis -or $analysis.Ended -ne 'crashed') {
+        return @{ Crashed = $false; Key = '' }
+    }
+    if ($modsDir) {
+        $vhCrash = Join-Path $modsDir 'ViceHook-crash.txt'
+        if (Test-Path -LiteralPath $vhCrash -PathType Leaf) {
+            try {
+                $fi = Get-Item -LiteralPath $vhCrash
+                if ($fi.Length -gt 0 -and ((Get-Date) - $fi.LastWriteTime).TotalHours -le 24) {
+                    return @{ Crashed = $true; Key = 'home.crash_vh' }
+                }
+            } catch { }
+        }
+    }
+    if ($analysis.PSObject.Properties['FgAccessDenied'] -and $analysis.FgAccessDenied) {
+        return @{ Crashed = $true; Key = 'home.crash_fg' }
+    }
+    if ($analysis.BudgetMB -gt 0 -and $analysis.FilledMB -gt 0 -and ($analysis.FilledMB / [double]$analysis.BudgetMB) -ge 0.94) {
+        return @{ Crashed = $true; Key = 'home.crash_vram' }
+    }
+    @{ Crashed = $true; Key = 'home.crash_generic' }
+}
+
+function Invoke-WorkshopModPreset([string]$mode, $mods, [string]$modsDir, [string]$runnerDir, [string]$baseDir, [string[]]$savedIds) {
+    $changed = 0
+    $captured = New-Object Collections.Generic.List[string]
+    $list = @($mods | Where-Object { $_ -and $_.toggleable })
+    if ($mode -eq 'solo') {
+        foreach ($m in $list) {
+            $st = Get-WorkshopModState $m $modsDir $runnerDir $baseDir $null
+            if ($st.CanToggle -and $st.Enabled) {
+                $captured.Add([string]$m.id)
+                if (Set-WorkshopModEnabled $m $modsDir $runnerDir $baseDir $false) { $changed++ }
+            }
+        }
+        return @{ Changed = $changed; Captured = @($captured) }
+    }
+    $targetSet = $null
+    if ($mode -eq 'restore') {
+        $targetSet = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($sid in @($savedIds)) { if ($sid) { [void]$targetSet.Add([string]$sid) } }
+    }
+    $enabledFiles = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in $list) {
+        $st = Get-WorkshopModState $m $modsDir $runnerDir $baseDir $null
+        if (-not $st.CanToggle) { continue }
+        $want = if ($mode -eq 'restore') { $targetSet.Contains([string]$m.id) } else { $true }
+        if ($want -and $m.conflictsWith) {
+            $hasConflict = $false
+            foreach ($cf in @($m.conflictsWith)) { if ($enabledFiles.Contains([string]$cf)) { $hasConflict = $true; break } }
+            if ($hasConflict) { $want = $false }
+        }
+        if ($want -ne [bool]$st.Enabled) {
+            if (Set-WorkshopModEnabled $m $modsDir $runnerDir $baseDir $want) { $changed++ }
+        }
+        if ($want -and $m.primaryFile) { [void]$enabledFiles.Add((Split-Path ([string]$m.primaryFile) -Leaf)) }
+    }
+    @{ Changed = $changed; Captured = @() }
+}
+
+function Get-PowerPlanName {
+    try {
+        $psKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes'
+        $guid = (Get-ItemProperty -LiteralPath $psKey -Name ActivePowerScheme -ErrorAction Stop).ActivePowerScheme
+        if ($guid) {
+            $fn = [string](Get-ItemProperty -LiteralPath (Join-Path $psKey $guid) -Name FriendlyName -ErrorAction SilentlyContinue).FriendlyName
+            if ($fn -match ',\s*([^,]+)$') { return $Matches[1].Trim() }
+            if ($fn -and -not $fn.StartsWith('@')) { return $fn.Trim() }
+        }
+    } catch { }
+    try {
+        $planLine = powercfg /getactivescheme 2>$null
+        if ($planLine -match '\(([^)]+)\)\s*$') { return $Matches[1] }
+    } catch { }
+    ''
+}
+
+$script:HwCache = $null
+
 function Get-EngineInstallState($eng, [string]$baseDir, [string]$runnerDir, $installedMap) {
     $rec = if ($installedMap -and $installedMap.engines -and $installedMap.engines.ContainsKey($eng.id)) { $installedMap.engines[$eng.id] } else { $null }
     $ver = if ($rec -and $rec.version) { [string]$rec.version } else { '' }
@@ -874,73 +965,89 @@ function Test-WorkshopItemHasUpdate([bool]$installed, [string]$installedVer, [st
     $false
 }
 
-function Get-Pc([string]$game, [string]$darner) {
-    $rig = Get-RigKeys $darner ''
-    $os = Get-CimInstance Win32_OperatingSystem
-    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-    $cs = Get-CimInstance Win32_ComputerSystem
-    $build = [Environment]::OSVersion.Version.Build
+function Get-Pc([string]$game, [string]$darner, [switch]$ForceHardware) {
+    $hwKey = "$game|$darner"
+    $useCache = (-not $ForceHardware) -and $script:HwCache -and ($script:HwCache.Key -eq $hwKey)
+    if ($useCache) {
+        $hw = $script:HwCache
+        $rig = $hw.Rig; $os = $hw.Os; $cpu = $hw.Cpu; $cs = $hw.Cs; $build = $hw.Build
+        $gpu = $hw.Gpu; $shown = $hw.Shown; $rtx = $hw.Rtx; $hags = $hw.Hags
+        $sticks = $hw.Sticks; $ramSpeed = $hw.RamSpeed; $rated = $hw.Rated
+        $plan = $hw.Plan; $disk = $hw.Disk; $hwRt = $hw.HwRt; $shaderHeap = $hw.ShaderHeap
+    } else {
+        $rig = Get-RigKeys $darner ''
+        $os = Get-CimInstance Win32_OperatingSystem
+        $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        $cs = Get-CimInstance Win32_ComputerSystem
+        $build = [Environment]::OSVersion.Version.Build
 
-    $gpu = @{ Name = ''; Driver = ''; VramMB = 0; BudgetMB = 0; Vendor = ''; Laptop = $false }
-    $controllers = @(Get-CimInstance Win32_VideoController)
-    $shown = $controllers | Where-Object { $_.CurrentVerticalResolution } | Sort-Object CurrentVerticalResolution -Descending | Select-Object -First 1
-    if ($rig) {
-        $gpu.Name = $rig.Keys['gpu.name']; $gpu.VramMB = Get-IntOr $rig.Keys['gpu.dedicated_mb'] 0
-        $gpu.BudgetMB = Get-IntOr $rig.Keys['gpu.budget_mb'] 0; $gpu.Vendor = $rig.Keys['gpu.vendor']; $gpu.Laptop = $rig.Keys['gpu.laptop'] -eq '1'
-    }
-    $card = $controllers | Where-Object { $gpu.Name -and $_.Name -eq $gpu.Name } | Select-Object -First 1
-    if (-not $card) { $card = $controllers | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1 }
-    if (-not $card) { $card = $controllers | Select-Object -First 1 }
-    if ($card) {
-        $gpu.Driver = [string]$card.DriverVersion
-        if (-not $gpu.Name) { $gpu.Name = [string]$card.Name }
-    }
-    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-    if ($smi -and $gpu.Name -match 'NVIDIA') {
-        $row = & $smi.Source --query-gpu=driver_version,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
-        if ($row -match '^\s*([\d.]+),\s*(\d+)') { $gpu.Driver = $Matches[1]; if (-not $gpu.VramMB) { $gpu.VramMB = [int]$Matches[2] } }
-    }
-    if (-not $gpu.VramMB -and $card) {
-        $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-        Get-ChildItem $key -ErrorAction SilentlyContinue | ForEach-Object {
-            $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-            if ($p.DriverDesc -eq $card.Name -and $p.'HardwareInformation.qwMemorySize') { $gpu.VramMB = [int]([int64]$p.'HardwareInformation.qwMemorySize' / 1MB) }
+        $gpu = @{ Name = ''; Driver = ''; VramMB = 0; BudgetMB = 0; Vendor = ''; Laptop = $false }
+        $controllers = @(Get-CimInstance Win32_VideoController)
+        $shown = $controllers | Where-Object { $_.CurrentVerticalResolution } | Sort-Object CurrentVerticalResolution -Descending | Select-Object -First 1
+        if ($rig) {
+            $gpu.Name = $rig.Keys['gpu.name']; $gpu.VramMB = Get-IntOr $rig.Keys['gpu.dedicated_mb'] 0
+            $gpu.BudgetMB = Get-IntOr $rig.Keys['gpu.budget_mb'] 0; $gpu.Vendor = $rig.Keys['gpu.vendor']; $gpu.Laptop = $rig.Keys['gpu.laptop'] -eq '1'
         }
-    }
-    $pnpId = if ($card) { [string]$card.PNPDeviceID } else { '' }
-    if (-not $gpu.Vendor) {
-        $gpu.Vendor = if ($gpu.Name -match 'NVIDIA') { 'NVIDIA' } elseif ($gpu.Name -match 'AMD|Radeon') { 'AMD' } elseif ($gpu.Name -match 'Intel|Arc') { 'Intel' } else { Get-VendorFromPciId $pnpId }
-    }
-    # What Windows gives as the budget of a card of this size (rig.rs on an 8147 MB RX 6600: 7379 MB).
-    if (-not $gpu.BudgetMB -and $gpu.VramMB) { $gpu.BudgetMB = [int]($gpu.VramMB * 0.906) }
-    $rtx = if ($rig -and $rig.Keys['gpu.rtx']) { Get-IntOr $rig.Keys['gpu.rtx'] 0 } else { Get-RtxGeneration $gpu.Name $pnpId }
+        $card = $controllers | Where-Object { $gpu.Name -and $_.Name -eq $gpu.Name } | Select-Object -First 1
+        if (-not $card) { $card = $controllers | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1 }
+        if (-not $card) { $card = $controllers | Select-Object -First 1 }
+        if ($card) {
+            $gpu.Driver = [string]$card.DriverVersion
+            if (-not $gpu.Name) { $gpu.Name = [string]$card.Name }
+        }
+        $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if ($smi -and $gpu.Name -match 'NVIDIA') {
+            $row = & $smi.Source --query-gpu=driver_version,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+            if ($row -match '^\s*([\d.]+),\s*(\d+)') { $gpu.Driver = $Matches[1]; if (-not $gpu.VramMB) { $gpu.VramMB = [int]$Matches[2] } }
+        }
+        if (-not $gpu.VramMB -and $card) {
+            $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+            Get-ChildItem $key -ErrorAction SilentlyContinue | ForEach-Object {
+                $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                if ($p.DriverDesc -eq $card.Name -and $p.'HardwareInformation.qwMemorySize') { $gpu.VramMB = [int]([int64]$p.'HardwareInformation.qwMemorySize' / 1MB) }
+            }
+        }
+        $pnpId = if ($card) { [string]$card.PNPDeviceID } else { '' }
+        if (-not $gpu.Vendor) {
+            $gpu.Vendor = if ($gpu.Name -match 'NVIDIA') { 'NVIDIA' } elseif ($gpu.Name -match 'AMD|Radeon') { 'AMD' } elseif ($gpu.Name -match 'Intel|Arc') { 'Intel' } else { Get-VendorFromPciId $pnpId }
+        }
+        # What Windows gives as the budget of a card of this size (rig.rs on an 8147 MB RX 6600: 7379 MB).
+        if (-not $gpu.BudgetMB -and $gpu.VramMB) { $gpu.BudgetMB = [int]($gpu.VramMB * 0.906) }
+        $rtx = if ($rig -and $rig.Keys['gpu.rtx']) { Get-IntOr $rig.Keys['gpu.rtx'] 0 } else { Get-RtxGeneration $gpu.Name $pnpId }
 
-    $hagsMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
-    $hags = if ($rig -and $rig.Keys.ContainsKey('hags')) { $rig.Keys['hags'] -eq 'on' } else { ($hagsMode -eq 2) -or ($null -eq $hagsMode -and $build -ge 22000) }
+        $hagsMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
+        $hags = if ($rig -and $rig.Keys.ContainsKey('hags')) { $rig.Keys['hags'] -eq 'on' } else { ($hagsMode -eq 2) -or ($null -eq $hagsMode -and $build -ge 22000) }
 
-    $sticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
-    $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
-    # The speed the sticks are sold at, where the part number says it (CMK32GX5M2B5600C36: 5600).
-    $rated = 0
-    foreach ($s in $sticks) {
-        foreach ($m in [regex]::Matches([string]$s.PartNumber, '\d{4}')) { $v = [int]$m.Value; if ($v -ge 2133 -and $v -le 9600 -and $v -gt $rated) { $rated = $v } }
-    }
-    $plan = ''
-    $planLine = powercfg /getactivescheme 2>$null
-    if ($planLine -match '\(([^)]+)\)\s*$') { $plan = $Matches[1] }
+        $sticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+        $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
+        # The speed the sticks are sold at, where the part number says it (CMK32GX5M2B5600C36: 5600).
+        $rated = 0
+        foreach ($s in $sticks) {
+            foreach ($m in [regex]::Matches([string]$s.PartNumber, '\d{4}')) { $v = [int]$m.Value; if ($v -ge 2133 -and $v -le 9600 -and $v -gt $rated) { $rated = $v } }
+        }
+        $plan = Get-PowerPlanName
 
-    $disk = $null
-    if ($game) {
-        try {
-            $letter = (Split-Path -Qualifier $game).TrimEnd(':')
-            $vol = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
-            $disk = @{ Letter = $letter; Bus = ''; Media = ''; FreeGB = if ($vol) { $vol.SizeRemaining / 1GB } else { 0 } }
-            $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
-            $d = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
-            $pd = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DeviceId -eq [string]$d.Number } | Select-Object -First 1
-            $disk.Bus = [string]$d.BusType
-            $disk.Media = if ($pd) { [string]$pd.MediaType } else { '' }
-        } catch { }
+        $disk = $null
+        if ($game) {
+            try {
+                $letter = (Split-Path -Qualifier $game).TrimEnd(':')
+                $vol = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
+                $disk = @{ Letter = $letter; Bus = ''; Media = ''; FreeGB = if ($vol) { $vol.SizeRemaining / 1GB } else { 0 } }
+                $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
+                $d = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+                $pd = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DeviceId -eq [string]$d.Number } | Select-Object -First 1
+                $disk.Bus = [string]$d.BusType
+                $disk.Media = if ($pd) { [string]$pd.MediaType } else { '' }
+            } catch { }
+        }
+        $hwRt = Get-HwRt $darner $gpu $rtx
+        $shaderHeap = Get-ShaderHeap $darner $gpu
+        $script:HwCache = @{
+            Key = $hwKey; Rig = $rig; Os = $os; Cpu = $cpu; Cs = $cs; Build = $build
+            Gpu = $gpu; Shown = $shown; Rtx = $rtx; Hags = $hags
+            Sticks = $sticks; RamSpeed = $ramSpeed; Rated = $rated
+            Plan = $plan; Disk = $disk; HwRt = $hwRt; ShaderHeap = $shaderHeap
+        }
     }
 
     $darnerDir = if ($darner) { Split-Path $darner -Parent } else { $null }
@@ -956,7 +1063,6 @@ function Get-Pc([string]$game, [string]$darner) {
     $sdl3 = Find-Sdl3 $darnerDir $gameDir
     $featuredMods = @(Get-FeaturedMods $(if ($modsHome) { $modsHome } else { Join-Path $vhome 'mods' }))
 
-    $hwRt = Get-HwRt $darner $gpu $rtx
     $ramMB = if ($rig) { Get-IntOr $rig.Keys['ram_mb'] 0 } else { [int]($os.TotalVisibleMemorySize / 1KB) }
     $pc = [ordered]@{
         Rig = $rig
@@ -1007,7 +1113,7 @@ function Get-Pc([string]$game, [string]$darner) {
     $pc.Tier = if ($rig) { Get-IntOr $rig.Keys['tier'] 1 } else { Get-FallbackTier $pc }
     $pc.TierRange = if ($rig) { $rig.Keys['tier.range'] } else { '' }
     $pc.TierMeasured = [bool]($rig -and $rig.Keys['tier.measured'] -eq '1')
-    $pc.ShaderHeap = Get-ShaderHeap $darner $gpu
+    $pc.ShaderHeap = $shaderHeap
     [pscustomobject]$pc
 }
 
@@ -2678,14 +2784,14 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
       <Setter Property="Padding" Value="20,16"/>
     </Style>
     <Style x:Key="Nav" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="#CBD4E6"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Margin" Value="10,1.5"/><Setter Property="GroupName" Value="nav"/>
+      <Setter Property="Foreground" Value="#CBD4E6"/><Setter Property="FontSize" Value="12"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="10,0.5"/><Setter Property="GroupName" Value="nav"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="10" Height="33">
+        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="10" Height="29">
           <Grid>
-            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="2,7,0,7" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
-            <StackPanel Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
-              <TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Width="25" Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
+            <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Margin="2,6,0,6" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource Accent}" Visibility="Collapsed"/>
+            <StackPanel Orientation="Horizontal" Margin="13,0,0,0" VerticalAlignment="Center">
+              <TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe MDL2 Assets" FontSize="13" Width="24" Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
               <ContentPresenter VerticalAlignment="Center"/>
             </StackPanel>
           </Grid>
@@ -2705,22 +2811,27 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
+    <Style x:Key="NavGroup" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="8.8"/><Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#A4B2CC"/><Setter Property="Margin" Value="16,7,12,2"/>
+    </Style>
     <Style x:Key="Tab" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="#C4CEE0"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="2,0"/><Setter Property="GroupName" Value="tabs"/>
+      <Setter Property="Foreground" Value="#C4CEE0"/><Setter Property="FontSize" Value="10.8"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="1,0"/><Setter Property="GroupName" Value="tabs"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Border x:Name="pill" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="14" Padding="14,6">
+        <Border x:Name="pill" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="14" Padding="11,6">
           <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
         </Border>
         <ControlTemplate.Triggers>
           <Trigger Property="IsMouseOver" Value="True">
-            <Setter TargetName="pill" Property="Background" Value="#1AFFFFFF"/>
+            <Setter TargetName="pill" Property="Background" Value="#18FFFFFF"/>
             <Setter Property="Foreground" Value="White"/>
           </Trigger>
           <Trigger Property="IsChecked" Value="True">
-            <Setter TargetName="pill" Property="Background" Value="#30FFFFFF"/>
-            <Setter TargetName="pill" Property="BorderBrush" Value="#5EFFFFFF"/>
+            <Setter TargetName="pill" Property="Background" Value="Transparent"/>
+            <Setter TargetName="pill" Property="BorderBrush" Value="Transparent"/>
             <Setter Property="Foreground" Value="White"/>
+            <Setter Property="FontWeight" Value="Bold"/>
           </Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
@@ -3022,7 +3133,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
   <Border x:Name="Root" Width="1180" Height="720" CornerRadius="0" Background="#080A11" BorderThickness="0" RenderTransformOrigin="0.5,0.5">
     <Border.RenderTransform><ScaleTransform x:Name="RootScale" ScaleX="1" ScaleY="1"/></Border.RenderTransform>
     <Grid>
-      <Grid.Clip><RectangleGeometry Rect="0,0,1180,720"/></Grid.Clip>
+      <Grid.Clip><RectangleGeometry x:Name="RootClip" Rect="0,0,1180,720"/></Grid.Clip>
 
       <!-- Layer 0: Full-bleed living media backdrop (unified GPU parallax stage for 60 FPS video + artwork) -->
       <Grid x:Name="BackdropHost" IsHitTestVisible="False">
@@ -3127,39 +3238,42 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
               <!-- Clean GTA VI Launcher Brand Header -->
-              <Grid x:Name="DragSide" Background="Transparent" Margin="16,18,16,12">
+              <Grid x:Name="DragSide" Background="Transparent" Margin="16,13,16,6">
                 <Image x:Name="Logo" Height="1" Visibility="Collapsed"/>
                 <TextBlock x:Name="LogoText" Visibility="Collapsed"/>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <Border Width="40" Height="40" CornerRadius="12" Background="{StaticResource Accent}" BorderBrush="#88FFFFFF" BorderThickness="1">
+                  <Border Width="38" Height="38" CornerRadius="11" Background="{StaticResource Accent}" BorderBrush="#88FFFFFF" BorderThickness="1">
                     <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="14" ShadowDepth="0" Opacity="0.4"/></Border.Effect>
                     <Grid>
-                      <Border CornerRadius="11" Height="19" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.7" IsHitTestVisible="False"/>
-                      <TextBlock Text="VI" FontSize="17" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      <Border CornerRadius="10" Height="18" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.7" IsHitTestVisible="False"/>
+                      <TextBlock Text="VI" FontSize="16" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Grid>
                   </Border>
-                  <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="GTA VI" FontSize="19" FontWeight="Bold" Foreground="White" LineHeight="20"/>
-                    <TextBlock Text="L A U N C H E R" FontSize="9" FontWeight="Bold" Foreground="#A8B5CC" Margin="1,1,0,0"/>
+                  <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
+                    <TextBlock Text="GTA VI" FontSize="18" FontWeight="Bold" Foreground="White" LineHeight="19"/>
+                    <TextBlock Text="L A U N C H E R" FontSize="8.8" FontWeight="Bold" Foreground="#A8B5CC" Margin="1,1,0,0"/>
                   </StackPanel>
                 </StackPanel>
               </Grid>
 
-              <StackPanel Grid.Row="1" Margin="0,4,0,0">
+              <StackPanel Grid.Row="1" Margin="0,2,0,0">
+                <TextBlock Uid="nav.grp.play" Style="{StaticResource NavGroup}" Margin="16,2,12,2"/>
                 <RadioButton x:Name="NavHome" Style="{StaticResource Nav}" Tag="&#xE80F;" Uid="nav.home"/>
+                <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE7F4;" Uid="nav.settings"/>
                 <RadioButton x:Name="NavAuto" Style="{StaticResource Nav}" Tag="&#xE945;" Uid="nav.auto"/>
-                <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Uid="nav.settings"/>
+                <TextBlock Uid="nav.grp.mods" Style="{StaticResource NavGroup}"/>
                 <RadioButton x:Name="NavWorkshop" Style="{StaticResource Nav}" Tag="&#xE7B8;" Uid="nav.workshop"/>
                 <RadioButton x:Name="NavEngines" Style="{StaticResource Nav}" Tag="&#xE950;" Uid="nav.engines"/>
-                <RadioButton x:Name="NavNews" Style="{StaticResource Nav}" Tag="&#xE789;" Uid="nav.news"/>
                 <RadioButton x:Name="NavGallery" Style="{StaticResource Nav}" Tag="&#xEB9F;" Uid="nav.gallery"/>
+                <RadioButton x:Name="NavNews" Style="{StaticResource Nav}" Tag="&#xE789;" Uid="nav.news"/>
+                <TextBlock Uid="nav.grp.sys" Style="{StaticResource NavGroup}"/>
                 <RadioButton x:Name="NavStats" Style="{StaticResource Nav}" Tag="&#xE9D2;" Uid="nav.stats"/>
-                <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F8;" Uid="nav.system"/>
+                <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE713;" Uid="nav.system"/>
               </StackPanel>
 
-              <StackPanel Grid.Row="2" Margin="14,10,14,0">
-                <Rectangle Height="1" Fill="#22FFFFFF" Margin="2,0,2,14"/>
-                <TextBlock Uid="side.library" FontSize="10" FontWeight="Bold" Foreground="#8E9AB4" Margin="4,0,0,9"/>
+              <StackPanel Grid.Row="2" Margin="14,6,14,0">
+                <Rectangle Height="1" Fill="#22FFFFFF" Margin="2,0,2,10"/>
+                <TextBlock Uid="side.library" FontSize="9.5" FontWeight="Bold" Foreground="#8E9AB4" Margin="4,0,0,7"/>
                 <Border x:Name="GameTile" Background="#24FFFFFF" BorderBrush="#36FFFFFF" BorderThickness="1" CornerRadius="13" Padding="8" Cursor="Hand" RenderTransformOrigin="0.5,0.5">
                   <Border.RenderTransform><TransformGroup><ScaleTransform ScaleX="1" ScaleY="1"/><TranslateTransform X="0" Y="0"/></TransformGroup></Border.RenderTransform>
                   <StackPanel Orientation="Horizontal">
@@ -3211,35 +3325,41 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           <!-- Floating Liquid Glass Top Bar -->
           <Grid x:Name="DragTop" Background="Transparent" Margin="20,14,16,0">
             <Grid.RenderTransform><TranslateTransform x:Name="TopBarSlide" Y="0"/></Grid.RenderTransform>
-            <!-- Segmented Liquid Glass Nav Capsule -->
+            <!-- Segmented Liquid Glass Nav Capsule with smooth sliding indicator -->
             <Border HorizontalAlignment="Left" VerticalAlignment="Center" Height="38" CornerRadius="19" Padding="4" Background="#960B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
-              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <RadioButton x:Name="TabHome" Style="{StaticResource Tab}" Uid="tab.home"/>
-                <RadioButton x:Name="TabWorkshop" Style="{StaticResource Tab}" Uid="tab.workshop"/>
-                <RadioButton x:Name="TabEngines" Style="{StaticResource Tab}" Uid="tab.engines"/>
-                <RadioButton x:Name="TabNews" Style="{StaticResource Tab}" Uid="tab.news"/>
-                <RadioButton x:Name="TabGallery" Style="{StaticResource Tab}" Uid="tab.gallery"/>
-                <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
-              </StackPanel>
+              <Grid x:Name="TopTabsGrid">
+                <Border x:Name="TabActivePill" HorizontalAlignment="Left" VerticalAlignment="Stretch" Width="0" CornerRadius="14" Background="#34FFFFFF" BorderBrush="#66FFFFFF" BorderThickness="1" IsHitTestVisible="False" Opacity="0">
+                  <Border.RenderTransform><TranslateTransform x:Name="TabPillX" X="0"/></Border.RenderTransform>
+                </Border>
+                <StackPanel x:Name="TopTabsPanel" Orientation="Horizontal" VerticalAlignment="Center">
+                  <RadioButton x:Name="TabHome" Style="{StaticResource Tab}" Uid="tab.home"/>
+                  <RadioButton x:Name="TabWorkshop" Style="{StaticResource Tab}" Uid="tab.workshop"/>
+                  <RadioButton x:Name="TabEngines" Style="{StaticResource Tab}" Uid="tab.engines"/>
+                  <RadioButton x:Name="TabSettings" Style="{StaticResource Tab}" Uid="tab.settings"/>
+                  <RadioButton x:Name="TabGallery" Style="{StaticResource Tab}" Uid="tab.gallery"/>
+                  <RadioButton x:Name="TabNews" Style="{StaticResource Tab}" Uid="tab.news"/>
+                </StackPanel>
+              </Grid>
             </Border>
 
-            <!-- Action Capsule (Cinema, Preview Launch, Scene, Audio + Volume Slider, Theme Folder, Data Folder, Bell, Min, Close) -->
+            <!-- Action Capsule (Cinema, Preview Launch, Scene, Audio + Volume Slider, Theme Folder, Data Folder, Bell, Min, Fullscreen, Close) -->
             <Border HorizontalAlignment="Right" VerticalAlignment="Center" Height="38" CornerRadius="19" Padding="6,0" Background="#960B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1">
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="TopCinema" Style="{StaticResource Icon}" Content="&#xE740;"/>
                 <Button x:Name="TopPreview" Style="{StaticResource Icon}" Content="&#xE714;"/>
                 <Button x:Name="TopScene" Style="{StaticResource Icon}" Content="&#xE8B9;"/>
                 <Button x:Name="TopAudio" Style="{StaticResource Icon}" Content="&#xE767;"/>
-                <Slider x:Name="AudioSlider" Style="{StaticResource GlassSlider}" Width="66" Minimum="0" Maximum="100" Value="30" Margin="0,0,6,0"/>
+                <Slider x:Name="AudioSlider" Style="{StaticResource GlassSlider}" Width="62" Minimum="0" Maximum="100" Value="30" Margin="0,0,4,0"/>
                 <Button x:Name="TopTheme" Style="{StaticResource Icon}" Content="&#xEB9F;"/>
-                <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="4,0"/>
+                <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="3,0"/>
                 <Button x:Name="TopFolder" Style="{StaticResource Icon}" Content="&#xED25;"/>
                 <Grid>
                   <Button x:Name="TopBell" Style="{StaticResource Icon}" Content="&#xEA8F;"/>
                   <Border x:Name="BellDot" Width="7" Height="7" CornerRadius="4" Background="#FF5E7E" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,7,0" IsHitTestVisible="False" Visibility="Collapsed"/>
                 </Grid>
-                <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="4,0"/>
+                <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="3,0"/>
                 <Button x:Name="TopMin" Style="{StaticResource Icon}" Content="&#xE921;" FontSize="10"/>
+                <Button x:Name="TopFullscreen" Style="{StaticResource Icon}" Content="&#xE922;" FontSize="10"/>
                 <Button x:Name="TopClose" Style="{StaticResource IconClose}" Content="&#xE8BB;" FontSize="10"/>
               </StackPanel>
             </Border>
@@ -3324,6 +3444,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 </Border>
                 <StackPanel Orientation="Horizontal">
                   <Grid Width="264" Height="54">
+                    <Border x:Name="PlayAura" Margin="-4" CornerRadius="30" Background="{StaticResource Accent}" Opacity="0.22" IsHitTestVisible="False">
+                      <Border.Effect><BlurEffect Radius="18" RenderingBias="Performance"/></Border.Effect>
+                    </Border>
                     <Button x:Name="PlayButton" Style="{StaticResource Primary}" Width="264" Height="54">
                       <StackPanel Orientation="Horizontal">
                         <TextBlock x:Name="PlayGlyph" Text="&#xE768;" FontFamily="Segoe MDL2 Assets" FontSize="16" VerticalAlignment="Center" Margin="0,0,12,0" Foreground="White"/>
@@ -3376,6 +3499,15 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                       <TextBlock x:Name="HeroSaveMission" Grid.Column="1" FontSize="10" Foreground="#9FB0CC" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                     </Grid>
                   </StackPanel>
+                </Border>
+                <Border x:Name="CrashBanner" Visibility="Collapsed" CornerRadius="12" Padding="11,7" Margin="0,8,0,0" Background="#CC28101C" BorderBrush="#88FB7185" BorderThickness="1" MaxWidth="448" HorizontalAlignment="Left">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="#FB7185" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBlock x:Name="CrashBannerText" Grid.Column="1" FontSize="10.8" FontWeight="SemiBold" Foreground="#FFE4E8" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Button x:Name="CrashVerifyBtn" Grid.Column="2" Style="{StaticResource Ghost}" Uid="home.crash_btn_verify" Padding="9,3.5" FontSize="10.5" Margin="8,0,5,0"/>
+                    <Button x:Name="CrashSupportBtn" Grid.Column="3" Style="{StaticResource Ghost}" Uid="home.crash_btn_support" Padding="9,3.5" FontSize="10.5" Margin="0"/>
+                  </Grid>
                 </Border>
                 <Border CornerRadius="12" Padding="12,7" Margin="0,8,0,0" Background="#860B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" MaxWidth="448" HorizontalAlignment="Left">
                   <StackPanel>
@@ -3758,6 +3890,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                           <Button x:Name="OpenHome" Style="{StaticResource Ghost}" Uid="sys.open_home" Margin="0,0,8,8"/>
                           <Button x:Name="OpenSettingsFile" Style="{StaticResource Ghost}" Uid="sys.open_settings" Margin="0,0,8,8"/>
                           <Button x:Name="ClearShaders" Style="{StaticResource Ghost}" Uid="sys.clear_shaders" Margin="0,0,8,8"/>
+                          <Button x:Name="ClearDstorageBtn" Style="{StaticResource Ghost}" Uid="sys.clear_dstorage" Margin="0,0,8,8"/>
                           <Button x:Name="ExportSupportBtn" Style="{StaticResource Ghost}" Uid="sys.export_support" Margin="0,0,8,8"/>
                           <Button x:Name="BackupSavesBtn" Style="{StaticResource Ghost}" Uid="sys.backup_saves" Margin="0,0,8,8"/>
                           <Button x:Name="DefenderExclBtn" Style="{StaticResource Ghost}" Uid="sys.defender_excl" Margin="0,0,8,8"/>
@@ -3795,7 +3928,16 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                   <StackPanel>
                     <TextBlock Uid="ws.title" Style="{StaticResource Caption}"/>
                     <TextBlock Uid="ws.sub" FontSize="12" Foreground="#DCE3F0" TextWrapping="Wrap" Margin="0,0,0,6"/>
-                    <TextBlock x:Name="WsStatsText" FontSize="11" FontWeight="SemiBold" Foreground="#86EFAC" Margin="0,0,0,8"/>
+                    <Grid Margin="0,0,0,8">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock x:Name="WsStatsText" FontSize="11" FontWeight="SemiBold" Foreground="#86EFAC" VerticalAlignment="Center"/>
+                      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Uid="ws.preset.label" FontSize="10.5" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <Button x:Name="WsPresetSolo" Style="{StaticResource Ghost}" Uid="ws.preset.solo" Padding="9,3.5" FontSize="10.5" Margin="0,0,5,0"/>
+                        <Button x:Name="WsPresetRestore" Style="{StaticResource Primary}" Padding="9,3.5" FontSize="10.5" Margin="0,0,5,0" Visibility="Collapsed"/>
+                        <Button x:Name="WsPresetAll" Style="{StaticResource Ghost}" Uid="ws.preset.all" Padding="9,3.5" FontSize="10.5" Margin="0"/>
+                      </StackPanel>
+                    </Grid>
                     <Grid Margin="0,0,0,8">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                       <Grid>
@@ -5482,6 +5624,10 @@ function Start-ReelSyncTimer {
                     Update-ReelDotHighlight $sub
                     if ($sub -lt $script:ThemeScenes.Count) {
                         Apply-SceneMood $script:ThemeScenes[$sub].Name
+                        if (-not $script:ScenePosters.ContainsKey($sub)) {
+                            $lb = Load-Bitmap $script:ThemeScenes[$sub].Poster
+                            if ($lb) { $script:ScenePosters[$sub] = $lb }
+                        }
                         if ($script:ScenePosters.ContainsKey($sub)) { Set-FrostedRefraction $script:ScenePosters[$sub] }
                     }
                     Start-ReelProgressAnim $frac $step
@@ -6417,17 +6563,74 @@ function Start-HeroMedia {
     if ($cardArt) { $ui.GameCardArt.Source = Load-Bitmap $cardArt.FullName }
     $script:ThemeScenes = @(Get-ThemeScenes)
     $script:ScenePosters = @{}
-    for ($i = 0; $i -lt $script:ThemeScenes.Count; $i++) {
-        $bmp = Load-Bitmap $script:ThemeScenes[$i].Poster
-        if ($bmp) { $script:ScenePosters[$i] = $bmp }
-    }
     $savedIdx = if ($null -ne $script:State.themeScene) { [int]$script:State.themeScene } else { 0 }
+    if ($script:ThemeScenes.Count) {
+        $nSc = $script:ThemeScenes.Count
+        $curIdx = (($savedIdx % $nSc) + $nSc) % $nSc
+        # Lazy poster load: decode only active scene (and reel start frame) before showing window.
+        foreach ($pi in @($curIdx, $(if ($curIdx -eq 0 -and $nSc -gt 1) { 1 } else { -1 }))) {
+            if ($pi -ge 0 -and $pi -lt $nSc -and -not $script:ScenePosters.ContainsKey($pi)) {
+                $bmp = Load-Bitmap $script:ThemeScenes[$pi].Poster
+                if ($bmp) { $script:ScenePosters[$pi] = $bmp }
+            }
+        }
+    }
     if ($script:ThemeScenes.Count -and -not $ui.GameCardArt.Source) {
-        $ui.GameCardArt.Source = if ($script:ScenePosters.ContainsKey(0)) { $script:ScenePosters[0] } else { Load-Bitmap $script:ThemeScenes[0].Poster }
+        $artIdx = if ($script:ScenePosters.ContainsKey(0)) { 0 } elseif ($script:ScenePosters.ContainsKey(1)) { 1 } else { 0 }
+        $ui.GameCardArt.Source = if ($script:ScenePosters.ContainsKey($artIdx)) { $script:ScenePosters[$artIdx] } else { Load-Bitmap $script:ThemeScenes[0].Poster }
     }
     Set-HeroScene $savedIdx
     Start-HeroAudio
     Init-LiquidPhysics
+}
+
+function Set-PlayAuraRunning([bool]$on) {
+    if (-not $ui.PlayAura) { return }
+    if ($Snapshot -or -not $on) {
+        try { $ui.PlayAura.BeginAnimation([Windows.UIElement]::OpacityProperty, $null) } catch { }
+        $ui.PlayAura.Opacity = if ($on) { 0.34 } else { 0.14 }
+        return
+    }
+    try {
+        $a = New-Object Windows.Media.Animation.DoubleAnimation
+        $a.From = 0.18; $a.To = 0.56
+        $a.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(2400))
+        $a.AutoReverse = $true
+        $a.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+        $ease = New-Object Windows.Media.Animation.SineEase
+        $ease.EasingMode = [Windows.Media.Animation.EasingMode]::EaseInOut
+        $a.EasingFunction = $ease
+        [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 30)
+        $ui.PlayAura.BeginAnimation([Windows.UIElement]::OpacityProperty, $a)
+    } catch { $ui.PlayAura.Opacity = 0.30 }
+}
+
+$script:VisualsIdle = $false
+function Set-VisualsIdle([bool]$idle) {
+    if ($Snapshot -or $script:VisualsIdle -eq $idle) { return }
+    $script:VisualsIdle = $idle
+    if ($idle) {
+        try { if ($ui.HeroVideo.Visibility -eq 'Visible') { $ui.HeroVideo.Pause() } } catch { }
+        if ($script:GifTimer) { try { $script:GifTimer.Stop() } catch { } }
+        Stop-ReelSyncTimer
+        if ($script:ParallaxActive -and $script:RenderHandler) {
+            $script:ParallaxActive = $false
+            try { [Windows.Media.CompositionTarget]::remove_Rendering($script:RenderHandler) } catch { }
+        }
+        if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Stop() } catch { } }
+        Stop-HeroKenBurns
+        Set-PlayAuraRunning $false
+    } elseif (-not $script:HeroPaused -and -not $script:Running) {
+        if ($script:ThemeScenes.Count) {
+            $sc = $script:ThemeScenes[$script:SceneIndex]
+            if ($sc.Kind -eq 'video' -and $ui.HeroVideo.Visibility -eq 'Visible') { try { $ui.HeroVideo.Play() } catch { } }
+            elseif ($sc.Kind -eq 'gif' -and $script:GifTimer) { try { $script:GifTimer.Start() } catch { } }
+            elseif ($sc.Kind -eq 'image' -or $ui.HeroVideo.Visibility -ne 'Visible') { Start-HeroKenBurns }
+            if ($script:SceneIndex -eq 0 -and $sc.Name -eq 'bg-00-auto-reel') { Start-ReelSyncTimer }
+        }
+        if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Start() } catch { } }
+        Set-PlayAuraRunning ([bool]($script:GameExe -and $script:DarnerExe))
+    }
 }
 
 function Set-HeroPaused([bool]$paused) {
@@ -6442,9 +6645,11 @@ function Set-HeroPaused([bool]$paused) {
         }
         if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Stop() } catch { } }
         Stop-HeroKenBurns
+        Set-PlayAuraRunning $false
         if ($script:MusicPlayer) { try { $script:MusicPlayer.Pause() } catch { } }
         Set-EqRunning $false
     } else {
+        $script:VisualsIdle = $false
         if ($script:ThemeScenes.Count) {
             $sc = $script:ThemeScenes[$script:SceneIndex]
             if ($sc.Kind -eq 'video' -and $ui.HeroVideo.Visibility -eq 'Visible') { try { $ui.HeroVideo.Play() } catch { } }
@@ -6453,6 +6658,7 @@ function Set-HeroPaused([bool]$paused) {
             if ($script:SceneIndex -eq 0 -and $sc.Name -eq 'bg-00-auto-reel') { Start-ReelSyncTimer }
         }
         if ($script:ShimmerTimer) { try { $script:ShimmerTimer.Start() } catch { } }
+        Set-PlayAuraRunning ([bool]($script:GameExe -and $script:DarnerExe -and -not $script:Running))
         if ($script:MusicPlayer -and -not [bool]$script:State.audioMuted -and (Get-AudioVolumePct) -gt 0) { try { $script:MusicPlayer.Play() } catch { } }
         Update-AudioButton
     }
@@ -6481,11 +6687,104 @@ function Stop-HeroMedia {
 # ---------------------------------------------------------------------------------------------------------------
 $script:Pages = [ordered]@{ home = 'PageHome'; auto = 'PageAuto'; settings = 'PageSettings'; workshop = 'PageWorkshop'; engines = 'PageEngines'; news = 'PageNews'; gallery = 'PageGallery'; stats = 'PageStats'; system = 'PageSystem' }
 $script:NavFor = @{ home = 'NavHome'; auto = 'NavAuto'; settings = 'NavSettings'; workshop = 'NavWorkshop'; engines = 'NavEngines'; news = 'NavNews'; gallery = 'NavGallery'; stats = 'NavStats'; system = 'NavSystem' }
-$script:TabFor = @{ home = 'TabHome'; workshop = 'TabWorkshop'; engines = 'TabEngines'; news = 'TabNews'; gallery = 'TabGallery'; settings = 'TabSettings' }
+$script:TabFor = @{ home = 'TabHome'; workshop = 'TabWorkshop'; engines = 'TabEngines'; settings = 'TabSettings'; gallery = 'TabGallery'; news = 'TabNews' }
 $script:Switching = $false
 $script:Building = $false
 $script:Page = 'home'
 $script:Running = $null
+$script:IsFullscreen = $false
+$script:SkipCardStagger = $false
+$script:PlaytimeCache = $null
+$script:SaveProgressCache = $null
+
+function Invoke-CardStagger($panel, [int]$maxCards = 8) {
+    if ($Snapshot -or $script:SkipCardStagger -or -not $panel) { return }
+    $count = [math]::Min($maxCards, $panel.Children.Count)
+    if ($count -le 0) { return }
+    $ease = New-CubicEase 'EaseOut'
+    for ($ci = 0; $ci -lt $count; $ci++) {
+        $el = $panel.Children[$ci]
+        if (-not ($el -is [Windows.UIElement])) { continue }
+        try {
+            $tt = New-Object Windows.Media.TranslateTransform 0, 10
+            $el.RenderTransform = $tt
+            $el.Opacity = 0.0
+            $delay = [TimeSpan]::FromMilliseconds($ci * 24)
+            $ao = New-Anim 1.0 190 $ease 0.0
+            $ao.BeginTime = $delay
+            $ay = New-Anim 0.0 210 $ease 10.0
+            $ay.BeginTime = $delay
+            $el.BeginAnimation([Windows.UIElement]::OpacityProperty, $ao)
+            $tt.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $ay)
+        } catch { $el.Opacity = 1.0 }
+    }
+}
+
+function Move-TabIndicator([string]$page, [switch]$Instant) {
+    if (-not $ui.TabActivePill -or -not $ui.TopTabsGrid -or -not $ui.TabPillX) { return }
+    $tabEl = if ($page -and $script:TabFor.ContainsKey($page)) { $ui[$script:TabFor[$page]] } else { $null }
+    if (-not $tabEl) {
+        if ($Instant -or $Snapshot) {
+            $ui.TabActivePill.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $ui.TabActivePill.Opacity = 0.0
+        } else {
+            try { $ui.TabActivePill.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0.0 150 (New-CubicEase 'EaseOut'))) } catch { $ui.TabActivePill.Opacity = 0.0 }
+        }
+        return
+    }
+    if ($tabEl.ActualWidth -le 0) {
+        $pCopy = $page
+        try { [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Loaded, [Action]{ Move-TabIndicator $pCopy -Instant }.GetNewClosure()) } catch { }
+        return
+    }
+    try {
+        $pt = $tabEl.TransformToAncestor($ui.TopTabsGrid).Transform((New-Object Windows.Point(0, 0)))
+        $tx = [double]$pt.X
+        $tw = [double]$tabEl.ActualWidth
+        if ($Instant -or $Snapshot -or $ui.TabActivePill.Opacity -lt 0.1 -or $ui.TabActivePill.Width -le 1) {
+            $ui.TabPillX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null)
+            $ui.TabActivePill.BeginAnimation([Windows.FrameworkElement]::WidthProperty, $null)
+            $ui.TabActivePill.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+            $ui.TabPillX.X = $tx
+            $ui.TabActivePill.Width = $tw
+            $ui.TabActivePill.Opacity = 1.0
+        } else {
+            $ease = New-CubicEase 'EaseOut'
+            $ui.TabPillX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, (New-Anim $tx 200 $ease))
+            $ui.TabActivePill.BeginAnimation([Windows.FrameworkElement]::WidthProperty, (New-Anim $tw 200 $ease))
+            $ui.TabActivePill.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 1.0 150 $ease))
+        }
+    } catch { }
+}
+
+function Set-WindowFullscreen([bool]$full, [switch]$Save) {
+    if ($Snapshot) { return }
+    $script:IsFullscreen = $full
+    $wa = [Windows.SystemParameters]::WorkArea
+    $w = if ($full) { Get-FullscreenCanvasWidth $wa.Width $wa.Height } else { 1180 }
+    if ($ui.Root) { $ui.Root.Width = $w; $ui.Root.Height = 720 }
+    if ($ui.RootClip) { $ui.RootClip.Rect = New-Object Windows.Rect(0, 0, $w, 720) }
+    if ($ui.Hero) { $ui.Hero.Width = $w; $ui.Hero.Height = 720 }
+    foreach ($b in @($ui.SidebarBlur, $ui.SidebarBlurB)) { if ($b) { $b.Width = $w } }
+    foreach ($b in @($ui.CardRunBlur, $ui.CardRunBlurB)) { if ($b) { $b.Width = $w; [Windows.Controls.Canvas]::SetLeft($b, -($w - 444)) } }
+    foreach ($b in @($ui.CardFgBlur, $ui.CardFgBlurB)) { if ($b) { $b.Width = $w; [Windows.Controls.Canvas]::SetLeft($b, -($w - 228)) } }
+    if ($full) {
+        $win.Left = $wa.Left; $win.Top = $wa.Top
+        $win.Width = $wa.Width; $win.Height = $wa.Height
+    } else {
+        $fit = [math]::Min(1.0, [math]::Min(($wa.Width - 40) / 1180, ($wa.Height - 40) / 720))
+        $win.Width = 1180 * $fit; $win.Height = 720 * $fit
+        $win.Left = $wa.Left + (($wa.Width - $win.Width) / 2.0)
+        $win.Top = $wa.Top + (($wa.Height - $win.Height) / 2.0)
+    }
+    if ($ui.TopFullscreen) {
+        $ui.TopFullscreen.Content = if ($full) { [string][char]0xE923 } else { [string][char]0xE922 }
+        $ui.TopFullscreen.ToolTip = if ($full) { T 'top.windowed' } else { T 'top.fullscreen' }
+    }
+    if ($Save) { $script:State.fullscreen = $full; Save-State }
+    $curPage = $script:Page
+    try { [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Loaded, [Action]{ Move-TabIndicator $curPage -Instant }.GetNewClosure()) } catch { }
+}
 
 function Show-Page([string]$page) {
     if ($script:Switching -or -not $page) { return }
@@ -6494,6 +6793,7 @@ function Show-Page([string]$page) {
         foreach ($k in $script:Pages.Keys) { $ui[$script:Pages[$k]].Visibility = if ($k -eq $page) { 'Visible' } else { 'Collapsed' } }
         $ui[$script:NavFor[$page]].IsChecked = $true
         foreach ($k in $script:TabFor.Keys) { $ui[$script:TabFor[$k]].IsChecked = ($k -eq $page) }
+        Move-TabIndicator $page
         $targetVeil = if ($page -eq 'home') { 0.0 } else { 1.0 }
         $pgEl = $ui[$script:Pages[$page]]
         $pgTr = if ($pgEl.RenderTransform -is [Windows.Media.TranslateTransform]) { $pgEl.RenderTransform } else { $null }
@@ -6571,13 +6871,23 @@ function Update-Home {
     if ($script:Pc.Disk) { $parts += T 'home.info_free' $script:Pc.Disk.FreeGB }
     if ($script:GameExe) { $parts += (Split-Path $script:GameExe -Parent) } else { $parts += T 'home.info_nogame' }
     $ui.HomeInfo.Text = [string]::Join('   |   ', $parts)
-    # Steam-style Playtime, Save Completion % & Last Session Strip
+    # Steam-style Playtime, Save Completion % & Last Session Strip (cached for instant UI refreshes)
     if ($ui.HeroPlaytime) {
-        $totSec = Get-TotalPlaytimeSeconds (Get-RunLogs)
+        $runLogs = @(Get-RunLogs)
+        $ptKey = "$($runLogs.Count)|" + $(if ($runLogs.Count) { "$($runLogs[0].Name)|$($runLogs[0].Length)" } else { '' })
+        if (-not $script:PlaytimeCache -or $script:PlaytimeCache.Key -ne $ptKey) {
+            $script:PlaytimeCache = @{ Key = $ptKey; Sec = (Get-TotalPlaytimeSeconds $runLogs) }
+        }
+        $totSec = [double]$script:PlaytimeCache.Sec
         $ui.HeroPlaytime.Text = if ($totSec -lt 60) { T 'home.playtime_zero' } elseif ($totSec -lt 3600) { T 'home.playtime_m' ([int][math]::Round($totSec / 60)) } else { T 'home.playtime_h' ($totSec / 3600.0) }
     }
     if ($ui.HeroSavePct) {
-        $sp = Read-SaveProgress (Get-DataDir).Path
+        $dPath = (Get-DataDir).Path
+        $nowUtc = [DateTime]::UtcNow
+        if (-not $script:SaveProgressCache -or $script:SaveProgressCache.Path -ne $dPath -or ($nowUtc - $script:SaveProgressCache.At).TotalSeconds -gt 20) {
+            $script:SaveProgressCache = @{ Path = $dPath; At = $nowUtc; Data = (Read-SaveProgress $dPath) }
+        }
+        $sp = $script:SaveProgressCache.Data
         if ($sp.Found) {
             $ui.HeroSavePct.Text = T 'home.save_pct' $sp.Percent
             if ($ui.HeroSaveLink) { $ui.HeroSaveLink.ToolTip = T 'home.save_mission_tip' $sp.Name }
@@ -6620,6 +6930,16 @@ function Update-Home {
             $ui.OnboardStep2.Foreground = Get-Brush $(if ($eOk) { '#6EE7B7' } else { '#FFFFFF' })
         }
     }
+    if ($ui.CrashBanner) {
+        $diag = Get-CrashDiagnosis $script:LastAnalysis $modsHome
+        if ($diag.Crashed -and -not $script:Running) {
+            $ui.CrashBannerText.Text = T $diag.Key
+            $ui.CrashBanner.Visibility = 'Visible'
+        } else {
+            $ui.CrashBanner.Visibility = 'Collapsed'
+        }
+    }
+    Set-PlayAuraRunning ([bool]($script:GameExe -and $script:DarnerExe -and -not $script:Running -and -not $script:HeroPaused -and -not $script:VisualsIdle))
     if (-not $script:Running -and -not $script:StatusHeld) {
         $lastCrashed = [bool]($script:LastAnalysis -and $script:LastAnalysis.Ended -eq 'crashed')
         $ui.HomeStatus.Text = if (-not $script:GameExe) { T 'home.status_nogame' } elseif (-not $script:DarnerExe) { Get-NoDarnerText } elseif ($lastCrashed) { T 'home.status_crashed' } elseif ($script:State.auto) { T 'home.status_auto' } else { T 'home.status_manual' }
@@ -7252,6 +7572,7 @@ function Update-Gallery {
         $card.Add_MouseLeave({ param($s, $e) $s.BorderBrush = Get-Brush '#32FFFFFF' })
         [void]$ui.GalleryGrid.Children.Add($card)
     }
+    Invoke-CardStagger $ui.GalleryGrid 8
 }
 
 function New-Badge([string]$text, [string]$bgHex, [string]$fgHex, [string]$borderHex = '#28FFFFFF') {
@@ -7330,6 +7651,15 @@ function Update-Workshop {
         if ($s0.Enabled) { $totalOn++ }
     }
     if ($ui.WsStatsText) { $ui.WsStatsText.Text = T 'ws.stats' $totalOn $totalInst $mods.Count }
+    if ($ui.WsPresetRestore) {
+        $savedPreset = @($script:State.savedModPreset | Where-Object { $_ })
+        if ($savedPreset.Count -gt 0) {
+            $ui.WsPresetRestore.Content = T 'ws.preset.restore' $savedPreset.Count
+            $ui.WsPresetRestore.Visibility = 'Visible'
+        } else {
+            $ui.WsPresetRestore.Visibility = 'Collapsed'
+        }
+    }
     if ($ui.WsUpdateAll) {
         if ($outdatedMods.Count -gt 0) {
             $ui.WsUpdateAll.Content = T 'ws.btn.update_all' $outdatedMods.Count
@@ -7482,6 +7812,8 @@ function Update-Workshop {
         $empty = New-Text (T 'ws.empty') 12 '#94A3B8'
         $empty.Margin = '4,12,0,0'
         [void]$ui.WsList.Children.Add($empty)
+    } elseif (-not $q) {
+        Invoke-CardStagger $ui.WsList 8
     }
 }
 
@@ -7633,6 +7965,7 @@ function Update-Engines {
         $card.Child = $grid
         [void]$ui.EngList.Children.Add($card)
     }
+    Invoke-CardStagger $ui.EngList 8
 }
 
 function Read-NewsCache {
@@ -7940,6 +8273,8 @@ function Update-News {
         $empty = New-Text (T 'news.empty') 12 '#94A3B8'
         $empty.Margin = '4,12,0,0'
         [void]$ui.NewsList.Children.Add($empty)
+    } else {
+        Invoke-CardStagger $ui.NewsList 8
     }
     Update-NewsBadge
 }
@@ -7968,16 +8303,18 @@ function Update-All {
     if ($ui.TopPreview) { $ui.TopPreview.ToolTip = T 'home.preview_tip' }
     if ($ui.TopTheme) { $ui.TopTheme.ToolTip = T 'home.theme_tip' }
     if ($ui.TopFolder) { $ui.TopFolder.ToolTip = T 'home.folder_tip' }
+    if ($ui.TopFullscreen) { $ui.TopFullscreen.ToolTip = if ($script:IsFullscreen) { T 'top.windowed' } else { T 'top.fullscreen' } }
     if ($ui.HeroProfilePill) { $ui.HeroProfilePill.ToolTip = T 'home.profile_tip' }
+    Move-TabIndicator $script:Page -Instant
     Sync-EcosystemNotifications
     Update-SceneTooltip
     Update-AudioButton
 }
 
-function Update-Pc {
+function Update-Pc([switch]$ForceHardware) {
     Set-Busy (T 'busy.detect')
     try {
-        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe -ForceHardware:$ForceHardware
         $script:PreloadKey = $null
         Start-GameSize
     } finally { Set-Busy '' }
@@ -8170,7 +8507,18 @@ function Select-File([string]$filter, [string]$start) {
 # ---------------------------------------------------------------------------------------------------------------
 foreach ($k in $script:NavFor.Keys) { $ui[$script:NavFor[$k]].Add_Checked({ param($s, $e) Show-Page ($script:NavFor.Keys | Where-Object { $script:NavFor[$_] -eq $s.Name } | Select-Object -First 1) }) }
 foreach ($k in $script:TabFor.Keys) { $ui[$script:TabFor[$k]].Add_Checked({ param($s, $e) Show-Page ($script:TabFor.Keys | Where-Object { $script:TabFor[$_] -eq $s.Name } | Select-Object -First 1) }) }
-foreach ($n in 'DragTop', 'DragSide') { $ui[$n].Add_MouseLeftButtonDown({ param($s, $e) if ($ui.AudioSlider -and $ui.AudioSlider.IsMouseOver) { return }; if ($e.ButtonState -eq 'Pressed') { try { $win.DragMove() } catch { } } }) }
+foreach ($n in 'DragTop', 'DragSide') {
+    $ui[$n].Add_MouseLeftButtonDown({
+        param($s, $e)
+        if ($ui.AudioSlider -and $ui.AudioSlider.IsMouseOver) { return }
+        if ($e.ClickCount -eq 2 -and $s.Name -eq 'DragTop') {
+            Invoke-Safe { Set-WindowFullscreen (-not $script:IsFullscreen) -Save }
+            $e.Handled = $true
+            return
+        }
+        if ($e.ButtonState -eq 'Pressed' -and -not $script:IsFullscreen) { try { $win.DragMove() } catch { } }
+    })
+}
 if ($ui.TopCinema) { $ui.TopCinema.Add_Click({ Invoke-Safe { Set-CinemaMode (-not $script:CinemaMode) } }) }
 if ($ui.CinemaExitLayer) { $ui.CinemaExitLayer.Add_MouseLeftButtonUp({ Invoke-Safe { Set-CinemaMode $false } }) }
 if ($ui.IntroOverlay) { $ui.IntroOverlay.Add_MouseLeftButtonUp({ Invoke-Safe { Dismiss-IntroOverlay } }) }
@@ -8198,12 +8546,36 @@ $win.Add_PreviewKeyDown({
     param($s, $e)
     Invoke-Safe {
         $inTextBox = ($e.OriginalSource -is [Windows.Controls.TextBox]) -or ([Windows.Input.Keyboard]::FocusedElement -is [Windows.Controls.TextBox])
+        if ($e.Key -eq 'F11' -and -not $script:Launching) {
+            Set-WindowFullscreen (-not $script:IsFullscreen) -Save
+            $e.Handled = $true
+            return
+        }
+        if ($e.Key -eq 'F' -and (([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Control) -ne 0)) {
+            if ($script:Page -ne 'workshop') { Show-Page 'workshop' }
+            if ($ui.WsSearch) { [void]$ui.WsSearch.Focus(); $ui.WsSearch.SelectAll() }
+            $e.Handled = $true
+            return
+        }
+        if ($e.Key -eq 'F5' -and -not $inTextBox -and -not $script:Launching) {
+            if ($script:Page -eq 'workshop') { Update-Workshop }
+            elseif ($script:Page -eq 'engines') { Update-Engines }
+            elseif ($script:Page -eq 'news') { Start-NewsCheck -Force }
+            elseif ($script:Page -eq 'gallery') { Update-Gallery }
+            elseif ($script:Page -eq 'stats') { Update-Stats }
+            elseif ($script:Page -eq 'system') { Update-Pc -ForceHardware; Update-All }
+            else { Update-All }
+            $e.Handled = $true
+            return
+        }
         if ($e.Key -eq 'Escape') {
             if ($ui.GalleryLightbox -and $ui.GalleryLightbox.Visibility -eq 'Visible') { Close-GalleryLightbox; $e.Handled = $true; return }
             if ($script:TourActive) { Close-GuidedTour -ReturnHome; $e.Handled = $true; return }
             if ($script:CinemaMode) { Set-CinemaMode $false; $e.Handled = $true; return }
             if (-not $script:IntroDone -and $ui.IntroOverlay -and $ui.IntroOverlay.Visibility -eq 'Visible') { Dismiss-IntroOverlay; $e.Handled = $true; return }
             if ($script:Launching -and $script:LaunchIsPreview) { Cancel-LaunchPreview; $e.Handled = $true; return }
+            if ($ui.UpdateToast -and $ui.UpdateToast.Visibility -eq 'Visible') { Hide-UpdateToast; $e.Handled = $true; return }
+            if ($ui.ActionToast -and $ui.ActionToast.Visibility -eq 'Visible') { $ui.ActionToast.Visibility = 'Collapsed'; $e.Handled = $true; return }
             return
         }
         if ($ui.GalleryLightbox -and $ui.GalleryLightbox.Visibility -eq 'Visible') {
@@ -8303,6 +8675,7 @@ if ($ui.UpdateToastEngine) { $ui.UpdateToastEngine.Add_Click({ Invoke-Safe { Sta
 if ($ui.UpdateToastLater) { $ui.UpdateToastLater.Add_Click({ Hide-UpdateToast }) }
 if ($ui.UpdateToastClose) { $ui.UpdateToastClose.Add_Click({ Hide-UpdateToast }) }
 $ui.TopMin.Add_Click({ $win.WindowState = 'Minimized' })
+if ($ui.TopFullscreen) { $ui.TopFullscreen.Add_Click({ Invoke-Safe { Set-WindowFullscreen (-not $script:IsFullscreen) -Save } }) }
 $ui.TopClose.Add_Click({ $win.Close() })
 $ui.GameTile.Add_MouseLeftButtonUp({ Show-Page 'system' })
 $ui.CardRun.Add_MouseLeftButtonUp({ Show-Page 'stats' })
@@ -8421,7 +8794,7 @@ $ui.EndLeftover.Add_Click({
         }
     }
 })
-$ui.RefreshPc.Add_Click({ Invoke-Safe { Update-Pc; Update-All } })
+$ui.RefreshPc.Add_Click({ Invoke-Safe { Update-Pc -ForceHardware; Update-All } })
 $ui.OpenHome.Add_Click({ Open-Path $vhome })
 $ui.OpenSettingsFile.Add_Click({ if (Test-Path -LiteralPath $settingsFile) { Start-Process notepad.exe -ArgumentList "`"$settingsFile`"" } })
 $ui.ClearShaders.Add_Click({
@@ -8436,31 +8809,56 @@ $ui.ClearShaders.Add_Click({
         }
     }
 })
-if ($ui.ExportSupportBtn) {
-    $ui.ExportSupportBtn.Add_Click({
+if ($ui.ClearDstorageBtn) {
+    $ui.ClearDstorageBtn.Add_Click({
         Invoke-Safe {
-            $desk = [Environment]::GetFolderPath('Desktop')
-            $outZip = Join-Path $desk ('GTA6-Support-' + (Get-Date -Format 'yyyyMMdd-HHmm') + '.zip')
-            $modsDir = $modsHome
-            $lines = @(
-                "GTA VI Liquid Glass Launcher - Support Diagnostic"
-                "Generated : $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
-                "GPU       : $($script:Pc.Gpu.Name) ($($script:Pc.Gpu.VramMB) MB, driver $($script:Pc.Gpu.Driver))"
-                "CPU / RAM : $($script:Pc.Cpu) | $([Math]::Round($script:Pc.RamGB, 1)) GB RAM ($($script:Pc.Threads) threads)"
-                "OS        : Windows build $($script:Pc.Build)"
-                "GameExe   : $($script:GameExe)"
-                "DarnerExe : $($script:DarnerExe)"
-                "Launcher  : $($script:Version.sha) ($($script:Version.uiBranch))"
-                "Profile   : $($script:Plan.Profile.console) | $($script:Plan.Profile.res) | DLSS=$($script:Plan.Profile.dlss) | FG=$($script:Plan.Profile.fg)x $($script:Plan.Profile.fgType) | RT=$($script:Plan.Profile.rt)"
-                ""
-                "Installed Mods:"
-            )
-            foreach ($im in @(Get-InstalledMods $modsDir)) {
-                $lines += ("  [{0}] {1} ({2})" -f $(if ($im.Enabled) { 'ON ' } else { 'OFF' }), $im.FileName, $im.Version)
+            if ($script:Running) { Show-Message (T 'verify.running_err') 'Warning'; return }
+            $dsDir = Get-DstorageCacheDir $cacheDir
+            if (-not $dsDir -or -not (Test-Path -LiteralPath $dsDir -PathType Container)) {
+                Show-ActionToast (T 'sys.clear_dstorage_empty') '' 4.0 '#38BDF8'
+                return
             }
-            $n = Export-SupportZip $outZip $logsDir $modsDir $repo ($lines -join "`r`n")
-            Show-ActionToast (T 'sys.export_support_ok' $n) '' 5.5 '#34D399'
-            Start-Process explorer.exe -ArgumentList "/select,`"$outZip`""
+            if ([Windows.MessageBox]::Show($win, (T 'sys.clear_dstorage_confirm' $dsDir), 'Launcher GTA VI', 'YesNo', 'Question') -eq 'Yes') {
+                Set-Busy (T 'busy.clear')
+                try { Remove-Item -LiteralPath $dsDir -Recurse -Force -ErrorAction SilentlyContinue } finally { Set-Busy '' }
+                Show-ActionToast (T 'sys.clear_dstorage_done') '' 4.5 '#34D399'
+            }
+        }
+    })
+}
+function Invoke-ExportSupportZipUi {
+    $desk = [Environment]::GetFolderPath('Desktop')
+    $outZip = Join-Path $desk ('GTA6-Support-' + (Get-Date -Format 'yyyyMMdd-HHmm') + '.zip')
+    $modsDir = $modsHome
+    $lines = @(
+        "GTA VI Liquid Glass Launcher - Support Diagnostic"
+        "Generated : $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
+        "GPU       : $($script:Pc.Gpu.Name) ($($script:Pc.Gpu.VramMB) MB, driver $($script:Pc.Gpu.Driver))"
+        "CPU / RAM : $($script:Pc.CpuName) | $([Math]::Round($script:Pc.RamGB, 1)) GB RAM ($($script:Pc.Threads) threads)"
+        "OS        : Windows build $($script:Pc.Build)"
+        "GameExe   : $($script:GameExe)"
+        "DarnerExe : $($script:DarnerExe)"
+        "Launcher  : $($script:Version.sha) ($($script:Version.uiBranch))"
+        "Profile   : $($script:Plan.Profile.console) | $($script:Plan.Profile.res) | DLSS=$($script:Plan.Profile.dlss) | FG=$($script:Plan.Profile.fg)x $($script:Plan.Profile.fgType) | RT=$($script:Plan.Profile.rt)"
+        ""
+        "Installed Mods:"
+    )
+    foreach ($im in @(Get-InstalledMods $modsDir)) {
+        $lines += ("  [{0}] {1} ({2})" -f $(if ($im.Enabled) { 'ON ' } else { 'OFF' }), $im.FileName, $im.Version)
+    }
+    $n = Export-SupportZip $outZip $logsDir $modsDir $repo ($lines -join "`r`n")
+    Show-ActionToast (T 'sys.export_support_ok' $n) '' 5.5 '#34D399'
+    Start-Process explorer.exe -ArgumentList "/select,`"$outZip`""
+}
+if ($ui.ExportSupportBtn) { $ui.ExportSupportBtn.Add_Click({ Invoke-Safe { Invoke-ExportSupportZipUi } }) }
+if ($ui.CrashSupportBtn) { $ui.CrashSupportBtn.Add_Click({ Invoke-Safe { Invoke-ExportSupportZipUi } }) }
+if ($ui.CrashVerifyBtn) {
+    $ui.CrashVerifyBtn.Add_Click({
+        Invoke-Safe {
+            Show-Page 'system'
+            $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+            $scan = Invoke-IntegrityScan $script:GameExe $script:DarnerExe $vhome $repo $script:Pc $modsHome
+            Update-VerifyUi $scan
         }
     })
 }
@@ -8525,8 +8923,57 @@ $ui.AutoUpdate.Add_Click({ $script:State.autoUpdate = [bool]$ui.AutoUpdate.IsChe
 $ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update 'launcher' } })
 if ($ui.UpdateEngineNow) { $ui.UpdateEngineNow.Add_Click({ Invoke-Safe { Start-Update 'engine' } }) }
 $ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
-if ($ui.WsSearch) { $ui.WsSearch.Add_TextChanged({ Invoke-Safe { Update-Workshop } }) }
-if ($ui.WsSearchClear) { $ui.WsSearchClear.Add_Click({ Invoke-Safe { $script:WsCategory = 'all'; if ($ui.WsSearch) { $ui.WsSearch.Text = '' } } }) }
+$script:WsSearchTimer = New-Object Windows.Threading.DispatcherTimer
+$script:WsSearchTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+$script:WsSearchTimer.Add_Tick({
+    $script:WsSearchTimer.Stop()
+    Invoke-Safe { $script:SkipCardStagger = $true; try { Update-Workshop } finally { $script:SkipCardStagger = $false } }
+})
+if ($ui.WsSearch) {
+    $ui.WsSearch.Add_TextChanged({
+        if ($ui.WsSearchHint) { $ui.WsSearchHint.Visibility = if ($ui.WsSearch.Text) { 'Collapsed' } else { 'Visible' } }
+        if ($ui.WsSearchClear) { $ui.WsSearchClear.Visibility = if ($ui.WsSearch.Text) { 'Visible' } else { 'Collapsed' } }
+        $script:WsSearchTimer.Stop(); $script:WsSearchTimer.Start()
+    })
+}
+if ($ui.WsSearchClear) {
+    $ui.WsSearchClear.Add_Click({
+        Invoke-Safe {
+            $script:WsSearchTimer.Stop()
+            $script:WsCategory = 'all'
+            if ($ui.WsSearch) { $ui.WsSearch.Text = '' }
+            $script:WsSearchTimer.Stop()
+            Update-Workshop
+        }
+    })
+}
+function Invoke-WsPresetUi([string]$mode) {
+    if ($script:Running) {
+        [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'Launcher GTA VI', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
+    $saved = @($script:State.savedModPreset | Where-Object { $_ })
+    $res = Invoke-WorkshopModPreset $mode $mods $modsHome $repo $vhome $saved
+    if ($mode -eq 'solo' -and $res.Captured.Count -gt 0) {
+        $script:State.savedModPreset = @($res.Captured)
+        Save-State
+    } elseif ($mode -eq 'restore' -and $res.Changed -gt 0) {
+        $script:State.savedModPreset = @()
+        Save-State
+    }
+    $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+    Update-All
+    if ($res.Changed -gt 0) {
+        $tk = if ($mode -eq 'solo') { 'ws.preset.solo_done' } elseif ($mode -eq 'restore') { 'ws.preset.restore_done' } else { 'ws.preset.all_done' }
+        Show-ActionToast (T $tk $res.Changed) '' 4.2 '#34D399'
+    } else {
+        Show-ActionToast (T 'ws.preset.none') '' 3.2 '#94A3B8'
+    }
+}
+if ($ui.WsPresetSolo) { $ui.WsPresetSolo.Add_Click({ Invoke-Safe { Invoke-WsPresetUi 'solo' } }) }
+if ($ui.WsPresetRestore) { $ui.WsPresetRestore.Add_Click({ Invoke-Safe { Invoke-WsPresetUi 'restore' } }) }
+if ($ui.WsPresetAll) { $ui.WsPresetAll.Add_Click({ Invoke-Safe { Invoke-WsPresetUi 'all' } }) }
 if ($ui.WsUpdateAll) {
     $ui.WsUpdateAll.Add_Click({ param($s, $e) Invoke-Safe {
         $list = @($s.Tag)
@@ -8747,6 +9194,14 @@ $win.Add_Closing({
     Stop-HeroMedia
     Stop-DiscordPresence
 })
+$win.Add_Deactivated({ if (-not $Snapshot -and -not $script:Launching -and -not $script:Running) { Set-VisualsIdle $true } })
+$win.Add_Activated({ if (-not $Snapshot -and -not $script:Running -and $win.WindowState -ne 'Minimized') { Set-VisualsIdle $false } })
+$win.Add_StateChanged({
+    if ($Snapshot) { return }
+    if ($win.WindowState -eq 'Minimized') { Set-HeroPaused $true }
+    elseif (-not $script:Running) { Set-HeroPaused $false }
+})
+if (-not $Snapshot -and [bool]$script:State.fullscreen) { Set-WindowFullscreen $true }
 
 $script:Started = $false
 $win.Add_ContentRendered({
@@ -8787,8 +9242,11 @@ $win.Add_ContentRendered({
         }
         Sync-EcosystemNotifications
         Start-NewsCheck
-        Sync-DiscordPresence
-        Update-DiscordUi
+        # Defer Discord NamedPipe handshake slightly so startup animations render with zero stall.
+        $drTimer = New-Object Windows.Threading.DispatcherTimer
+        $drTimer.Interval = [TimeSpan]::FromMilliseconds(350)
+        $drTimer.Add_Tick({ param($s, $e) $s.Stop(); try { Sync-DiscordPresence; Update-DiscordUi } catch { } })
+        $drTimer.Start()
     } catch {
         Set-Busy ''
         if ($Snapshot) {

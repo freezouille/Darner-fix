@@ -1470,16 +1470,18 @@ Describe 'F1 restarts through the launcher' {
         (Format-TrackLabel 'music-02-love-is-a-long-road.mp3') | Should Be 'Love Is A Long Road'
         (Format-TrackLabel 'music-03-hot-together.mp3') | Should Be 'Hot Together'
         (Format-TrackLabel 'music-04-flower-in-a-hurricane.mp3') | Should Be 'Flower in a Hurricane'
+        (Format-TrackLabel 'music-05-rhyno.mp3') | Should Be 'RHYNO'
+        (Format-TrackLabel 'music-06-burn-this-shit-down.mp3') | Should Be 'Burn This Shit Down'
         $oldRepoT = $repo; $oldVhT = $vhome
         $tRoot = Join-Path $tmpRoot 'theme-order'
         New-Item -ItemType Directory -Force (Join-Path $tRoot 'theme') | Out-Null
-        foreach ($mf in @('music-04-flower-in-a-hurricane.mp3','music-gta6-drop.mp3','music-02-love-is-a-long-road.mp3','music-03-hot-together.mp3','sfx-launch-drop.mp3','custom-vice.mp3')) {
+        foreach ($mf in @('music-06-burn-this-shit-down.mp3','music-04-flower-in-a-hurricane.mp3','music-gta6-drop.mp3','music-05-rhyno.mp3','music-02-love-is-a-long-road.mp3','music-03-hot-together.mp3','sfx-launch-drop.mp3','music-02-love-is-a-long-road.mp3.pending','custom-vice.mp3')) {
             [IO.File]::WriteAllText((Join-Path $tRoot "theme\$mf"), 'mp3')
         }
         $repo = $tRoot; $vhome = (Join-Path $tmpRoot 'empty-vh')
         $trk = @(Get-ThemeTracks)
         $repo = $oldRepoT; $vhome = $oldVhT
-        (($trk | ForEach-Object Name) -join ',') | Should Be 'music-gta6-drop.mp3,music-02-love-is-a-long-road.mp3,music-03-hot-together.mp3,music-04-flower-in-a-hurricane.mp3,custom-vice.mp3'
+        (($trk | ForEach-Object Name) -join ',') | Should Be 'music-gta6-drop.mp3,music-02-love-is-a-long-road.mp3,music-03-hot-together.mp3,music-04-flower-in-a-hurricane.mp3,music-05-rhyno.mp3,music-06-burn-this-shit-down.mp3,custom-vice.mp3'
         (Get-SceneMood 'bg-09-vice-highway').Label | Should Be 'Vice Highway'
         (Get-SceneMood 'bg-10-everglades').Label | Should Be 'Everglades'
         (Get-SceneMood 'bg-11-vice-sign').Label | Should Be 'Vice Sign'

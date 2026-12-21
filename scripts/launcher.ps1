@@ -3406,9 +3406,30 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                           <Border.RenderTransform><ScaleTransform x:Name="EqScale3" ScaleY="0.60"/></Border.RenderTransform>
                         </Border>
                       </StackPanel>
-                      <TextBlock x:Name="NowPlayingText" Text="GTA VI - Drop" MaxWidth="148" TextTrimming="CharacterEllipsis" FontSize="10.5" FontWeight="SemiBold" Foreground="#E4ECF8" VerticalAlignment="Center"/>
+                      <TextBlock x:Name="NowPlayingText" Text="GTA VI - Drop" MaxWidth="134" TextTrimming="CharacterEllipsis" FontSize="10.5" FontWeight="SemiBold" Foreground="#E4ECF8" VerticalAlignment="Center"/>
                     </StackPanel>
-                    <Button x:Name="BtnNextTrack" Style="{StaticResource Icon}" Width="22" Height="22" Margin="4,0,-4,0" Content="&#xE893;" FontSize="9.5" Visibility="Collapsed"/>
+                    <Button x:Name="BtnNextTrack" Style="{StaticResource Icon}" Width="22" Height="22" Margin="4,0,2,0" Content="&#xE893;" FontSize="9.5" Visibility="Collapsed"/>
+                    <Button x:Name="BtnSaveTrack" Height="22" Margin="2,0,-2,0" Padding="7,0" Cursor="Hand" Visibility="Collapsed" FocusVisualStyle="{x:Null}">
+                      <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                          <Border x:Name="bd" CornerRadius="11" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                          </Border>
+                          <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                              <Setter TargetName="bd" Property="Opacity" Value="0.90"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                              <Setter TargetName="bd" Property="Opacity" Value="0.72"/>
+                            </Trigger>
+                          </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                      </Button.Template>
+                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="SaveTrackIcon" Text="&#xE8A4;" FontFamily="Segoe MDL2 Assets" FontSize="9.5" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                        <TextBlock x:Name="SaveTrackText" Text="Enregistrer" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                      </StackPanel>
+                    </Button>
                   </StackPanel>
                   <Border x:Name="ReelProgressTrack" Height="2" CornerRadius="1" Background="#22FFFFFF" Margin="0,4,0,0">
                     <Border x:Name="ReelProgressFill" Height="2" CornerRadius="1" HorizontalAlignment="Stretch" RenderTransformOrigin="0,0.5" Background="{StaticResource Accent}">
@@ -5834,6 +5855,8 @@ function Format-TrackLabel([string]$fileName) {
         'music-02-love-is-a-long-road.mp3'   { return 'Love Is A Long Road' }
         'music-03-hot-together.mp3'          { return 'Hot Together' }
         'music-04-flower-in-a-hurricane.mp3' { return 'Flower in a Hurricane' }
+        'music-05-rhyno.mp3'                 { return 'RHYNO' }
+        'music-06-burn-this-shit-down.mp3'   { return 'Burn This Shit Down' }
         default {
             $base = [IO.Path]::GetFileNameWithoutExtension($fileName)
             $clean = ($base -replace '^music-\d*-?', '' -replace '^music-', '')
@@ -5849,7 +5872,7 @@ function Get-ThemeTracks {
         Where-Object { $_.Extension.ToLowerInvariant() -in '.mp3', '.wav', '.m4a' -and $_.Name -notlike 'sfx-*' } | Sort-Object Name)
     if (-not $raw.Count) { return @() }
     $ordered = @()
-    $shippedOrder = @('music-gta6-drop.mp3', 'music-02-love-is-a-long-road.mp3', 'music-03-hot-together.mp3', 'music-04-flower-in-a-hurricane.mp3')
+    $shippedOrder = @('music-gta6-drop.mp3', 'music-02-love-is-a-long-road.mp3', 'music-03-hot-together.mp3', 'music-04-flower-in-a-hurricane.mp3', 'music-05-rhyno.mp3', 'music-06-burn-this-shit-down.mp3')
     foreach ($sn in $shippedOrder) {
         $hit = $raw | Where-Object { $_.Name -ieq $sn } | Select-Object -First 1
         if ($hit) { $ordered += $hit }
@@ -5883,15 +5906,23 @@ function Switch-HeroTrack([int]$delta = 1) {
     $nextIdx = (($curIdx + $delta) % $tracks.Count + $tracks.Count) % $tracks.Count
     $next = $tracks[$nextIdx]
     $script:MusicTrack = $next
-    $script:State.musicTrack = $next.Name
     if ([bool]$script:State.audioMuted -or (Get-AudioVolumePct) -le 0) {
         $script:State.audioMuted = $false
         if ((Get-AudioVolumePct) -le 0) { $script:State.audioVolume = 30 }
+        Save-State
     }
-    Save-State
-    Start-HeroAudio
+    Start-HeroAudio -KeepCurrent
     $lbl = Format-TrackLabel $next.Name
     Show-ActionToast (T 'home.track_switched' $lbl ($nextIdx + 1) $tracks.Count) '' 3.4 '#FF6B95'
+}
+
+function Save-HeroTrack {
+    if (-not $script:MusicTrack) { return }
+    $script:State.musicTrack = $script:MusicTrack.Name
+    Save-State
+    Update-AudioButton
+    $lbl = Format-TrackLabel $script:MusicTrack.Name
+    Show-ActionToast (T 'home.track_saved_toast' $lbl) '' 3.4 '#34D399'
 }
 
 function Set-EqRunning([bool]$on) {
@@ -5960,6 +5991,32 @@ function Update-AudioButton {
             $ui.BtnNextTrack.Visibility = 'Collapsed'
         }
     }
+    if ($ui.BtnSaveTrack) {
+        if ($tracks.Count -gt 1) {
+            $savedName = if ($script:State -and $script:State.musicTrack) { [string]$script:State.musicTrack } else { $tracks[0].Name }
+            $isSaved = ($script:MusicTrack.Name -ieq $savedName)
+            $ui.BtnSaveTrack.Visibility = 'Visible'
+            if ($isSaved) {
+                $ui.SaveTrackIcon.Text = [string][char]0xE73E
+                $ui.SaveTrackText.Text = T 'home.track_saved_btn'
+                $ui.BtnSaveTrack.Background = $bc.ConvertFrom('#30FF6B95')
+                $ui.BtnSaveTrack.BorderBrush = $bc.ConvertFrom('#77FF6B95')
+                $ui.SaveTrackIcon.Foreground = $bc.ConvertFrom('#FF8FA3')
+                $ui.SaveTrackText.Foreground = $bc.ConvertFrom('#FFD6E2')
+                $ui.BtnSaveTrack.ToolTip = T 'home.save_track_saved_tip' $label
+            } else {
+                $ui.SaveTrackIcon.Text = [string][char]0xE8A4
+                $ui.SaveTrackText.Text = T 'home.save_track_btn'
+                $ui.BtnSaveTrack.Background = $bc.ConvertFrom('#24FFFFFF')
+                $ui.BtnSaveTrack.BorderBrush = $bc.ConvertFrom('#52FFFFFF')
+                $ui.SaveTrackIcon.Foreground = $bc.ConvertFrom('#FFFFFF')
+                $ui.SaveTrackText.Foreground = $bc.ConvertFrom('#F4F7FC')
+                $ui.BtnSaveTrack.ToolTip = T 'home.save_track_tip' $label
+            }
+        } else {
+            $ui.BtnSaveTrack.Visibility = 'Collapsed'
+        }
+    }
     if ($muted) {
         $ui.TopAudio.Content = [string][char]0xE74F
         $ui.TopAudio.Opacity = 0.62
@@ -5975,8 +6032,21 @@ function Update-AudioButton {
     }
 }
 
-function Start-HeroAudio {
-    $script:MusicTrack = Get-ThemeAudio
+function Start-HeroAudio([switch]$KeepCurrent) {
+    if (-not $KeepCurrent) {
+        $tDir = Get-ThemeDir
+        if (Test-Path -LiteralPath $tDir -PathType Container) {
+            foreach ($pf in @(Get-ChildItem -LiteralPath $tDir -Filter '*.pending' -File -ErrorAction SilentlyContinue)) {
+                $targetName = $pf.Name -replace '\.pending$', ''
+                if ($targetName -match '\.(mp3|wav|m4a)$') {
+                    try { Move-Item -LiteralPath $pf.FullName -Destination (Join-Path $tDir $targetName) -Force } catch { }
+                }
+            }
+        }
+        $script:MusicTrack = Get-ThemeAudio
+    } elseif (-not $script:MusicTrack -or -not (Test-Path -LiteralPath $script:MusicTrack.FullName -PathType Leaf)) {
+        $script:MusicTrack = Get-ThemeAudio
+    }
     Update-AudioButton
     if ($Snapshot -or -not $script:MusicTrack) { return }
     try {
@@ -6024,7 +6094,7 @@ function Set-AudioVolume([int]$pct) {
 }
 
 function Toggle-HeroAudio {
-    $fresh = Get-ThemeAudio
+    $fresh = if ($script:MusicTrack -and (Test-Path -LiteralPath $script:MusicTrack.FullName -PathType Leaf)) { $script:MusicTrack } else { Get-ThemeAudio }
     if (-not $fresh) {
         $dir = Join-Path $repo 'theme'
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
@@ -6046,7 +6116,7 @@ function Toggle-HeroAudio {
     }
     Save-State
     if ($reopen -or -not $script:MusicPlayer) {
-        Start-HeroAudio
+        Start-HeroAudio -KeepCurrent
     } else {
         try {
             $script:MusicPlayer.Volume = (Get-AudioVolumePct) / 100.0
@@ -8722,6 +8792,7 @@ if ($ui.EqPill) {
     $ui.EqPill.Add_MouseWheel({ param($s, $e) Invoke-Safe { Switch-HeroTrack $(if ($e.Delta -lt 0) { 1 } else { -1 }); $e.Handled = $true } })
 }
 if ($ui.BtnNextTrack) { $ui.BtnNextTrack.Add_Click({ Invoke-Safe { Switch-HeroTrack 1 } }) }
+if ($ui.BtnSaveTrack) { $ui.BtnSaveTrack.Add_Click({ Invoke-Safe { Save-HeroTrack } }) }
 $ui.TopTheme.Add_Click({
     $d = Get-ThemeDir
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force $d | Out-Null }

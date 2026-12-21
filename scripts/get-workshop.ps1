@@ -497,7 +497,7 @@ try {
             $root = Get-SingleNestedRoot $extDir
             $srcMods = Join-Path $root 'mods'
             $copyFrom = if (Test-Path -LiteralPath $srcMods) { $srcMods } else { $root }
-            $preserveData = @('homestead-owned.tsv', 'homestead-settings.tsv', 'homestead-ledger.tsv')
+            $preserveData = @('homestead-owned.tsv', 'homestead-settings.tsv', 'homestead-ledger.tsv', 'zombiemode.ini')
             foreach ($f in Get-ChildItem -LiteralPath $copyFrom -Recurse -File) {
                 if ($f.Name -match '(?i)^(ViceHook\.dll|install\.bat|install\.cmd|README.*)$') { continue }
                 if (($preserveData -contains $f.Name.ToLowerInvariant()) -and (Test-Path -LiteralPath (Join-Path $modsDir $f.FullName.Substring($copyFrom.Length).TrimStart('\')))) { continue }

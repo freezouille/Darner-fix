@@ -928,6 +928,10 @@ function Get-ModPresetShortMap {
         'discord-rpc'           = 'dr'
         'modmee-editor'         = 'me'
         'real-car-logos'        = 'rc'
+        'leonida-undead'        = 'lu'
+        'vicehustling'          = 'hu'
+        'extended-shops'        = 'es'
+        'vicenet'               = 'vn'
     }
 }
 

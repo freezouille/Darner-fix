@@ -3766,8 +3766,12 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                     <TextBlock x:Name="WsStatsText" FontSize="11" FontWeight="SemiBold" Foreground="#86EFAC" Margin="0,0,0,8"/>
                     <Grid Margin="0,0,0,8">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                      <TextBox x:Name="WsSearch" Padding="10,7" FontSize="12"/>
-                      <TextBlock x:Name="WsSearchHint" Uid="ws.search_hint" FontSize="11.5" Foreground="#7A87A0" IsHitTestVisible="False" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                      <Grid>
+                        <TextBox x:Name="WsSearch" Padding="32,7,34,7" FontSize="12"/>
+                        <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="#8898B6" IsHitTestVisible="False" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="11,0,0,0"/>
+                        <TextBlock x:Name="WsSearchHint" Uid="ws.search_hint" FontSize="11.5" Foreground="#7A87A0" IsHitTestVisible="False" VerticalAlignment="Center" Margin="34,0,34,0"/>
+                        <Button x:Name="WsSearchClear" Style="{StaticResource Icon}" Content="&#xE8BB;" FontSize="9.5" Width="26" Height="26" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,4,0" Visibility="Collapsed"/>
+                      </Grid>
                       <Button x:Name="WsUpdateAll" Grid.Column="1" Style="{StaticResource Primary}" Margin="8,0,0,0" Visibility="Collapsed"/>
                       <Button x:Name="WsOpenModsDir" Grid.Column="2" Style="{StaticResource Ghost}" Uid="ws.btn.open_dir" Margin="8,0,0,0"/>
                     </Grid>
@@ -7254,12 +7258,18 @@ function Update-Workshop {
     if (-not $ui.WsList) { return }
     $isFr = ([string]$script:LangTag -like 'fr*')
     if ($ui.WsSearchHint) { $ui.WsSearchHint.Visibility = if ($ui.WsSearch.Text) { 'Collapsed' } else { 'Visible' } }
+    if ($ui.WsSearchClear) { $ui.WsSearchClear.Visibility = if ($ui.WsSearch.Text) { 'Visible' } else { 'Collapsed' } }
 
     # Category filter pills (including Installed quick filter)
     $ui.WsFilterRow.Children.Clear()
     foreach ($cat in @('all', 'installed', 'core', 'world', 'phone', 'visual', 'gameplay', 'tools')) {
         $p = New-Pill (T "ws.cat.$cat") 'wsCat' $cat ($script:WsCategory -eq $cat)
-        $p.Add_Click({ param($s, $e) Invoke-Safe { $script:WsCategory = [string]$s.Tag; Update-Workshop } })
+        $p.Add_Click({ param($s, $e) Invoke-Safe {
+            $pickedCat = [string]$s.Tag
+            $script:WsCategory = $pickedCat
+            if ($pickedCat -eq 'all' -and $ui.WsSearch -and $ui.WsSearch.Text) { $ui.WsSearch.Text = '' }
+            else { Update-Workshop }
+        } })
         [void]$ui.WsFilterRow.Children.Add($p)
     }
 
@@ -8455,6 +8465,7 @@ $ui.UpdateNow.Add_Click({ Invoke-Safe { Start-Update 'launcher' } })
 if ($ui.UpdateEngineNow) { $ui.UpdateEngineNow.Add_Click({ Invoke-Safe { Start-Update 'engine' } }) }
 $ui.BetaChannel.Add_Click({ Invoke-Safe { Set-Channel ([bool]$ui.BetaChannel.IsChecked) } })
 if ($ui.WsSearch) { $ui.WsSearch.Add_TextChanged({ Invoke-Safe { Update-Workshop } }) }
+if ($ui.WsSearchClear) { $ui.WsSearchClear.Add_Click({ Invoke-Safe { $script:WsCategory = 'all'; if ($ui.WsSearch) { $ui.WsSearch.Text = '' } } }) }
 if ($ui.WsUpdateAll) {
     $ui.WsUpdateAll.Add_Click({ param($s, $e) Invoke-Safe {
         $list = @($s.Tag)

@@ -213,18 +213,20 @@ Describe 'Sync-DesktopShortcut migration for existing and new standalone install
             $h2 = (Get-Sha256 $f2).ToLowerInvariant()
             $h3 = ('a' * 64)
             $mp = [pscustomobject]@{
-                version = 2
+                version = 3
                 files = @(
                     [pscustomobject]@{ name = 'music-05-rhyno.mp3'; size = (Get-Item $f1).Length; sha256 = $h1; path = 'theme/music-05-rhyno.mp3' },
                     [pscustomobject]@{ name = 'bg-00-auto-reel.mp4'; size = (Get-Item $f2).Length; sha256 = $h2; parts = @('theme/bg-00-auto-reel.mp4.part1') },
-                    [pscustomobject]@{ name = 'music-06-burn-this-shit-down.mp3'; size = 1234; sha256 = $h3; path = 'theme/music-06-burn-this-shit-down.mp3' },
+                    [pscustomobject]@{ name = 'fonts/BebasNeue-Regular.ttf'; size = 1234; sha256 = $h3; path = 'theme/fonts/BebasNeue-Regular.ttf' },
+                    [pscustomobject]@{ name = 'mods/vicetwice.jpg'; size = 567; sha256 = $h3; path = 'theme/mods/vicetwice.jpg' },
+                    [pscustomobject]@{ name = 'scripts/evil.ps1'; size = 100; sha256 = $h3; path = 'theme/scripts/evil.ps1' },
                     [pscustomobject]@{ name = '../evil.exe'; size = 100; sha256 = $h3; path = 'theme/../evil.exe' }
                 )
             }
             $miss = Get-MissingMediaFiles $d $mp
-            $miss.Items.Count | Should Be 1
-            $miss.Items[0].name | Should Be 'music-06-burn-this-shit-down.mp3'
-            $miss.Bytes | Should Be 1234
+            $miss.Items.Count | Should Be 2
+            (($miss.Items | ForEach-Object name) -join ',') | Should Be 'fonts/BebasNeue-Regular.ttf,mods/vicetwice.jpg'
+            $miss.Bytes | Should Be 1801
         } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

@@ -443,10 +443,11 @@ function Get-MissingMediaFiles([string]$to, $mp) {
         $name = [string]$entry.name
         $sha = ([string]$entry.sha256).ToLowerInvariant()
         $sz = [int64]$entry.size
-        if ($name -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$' -or $name -match '\.\.') { continue }
+        if ($name -notmatch '^(?:(?:fonts|mods)/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$' -or $name -match '\.\.') { continue }
         if ($sha -notmatch '^[0-9a-f]{64}$' -or $sz -le 0) { continue }
+        $relFs = $name -replace '/', '\'
         $ok = $false
-        foreach ($cand in @((Join-Path $themeDir $name), (Join-Path $themeDir "$name.pending"))) {
+        foreach ($cand in @((Join-Path $themeDir $relFs), (Join-Path $themeDir "$relFs.pending"))) {
             if (Test-Path -LiteralPath $cand -PathType Leaf) {
                 $ci = Get-Item -LiteralPath $cand -ErrorAction SilentlyContinue
                 if ($ci -and $ci.Length -eq $sz -and ((Get-Sha256 $cand).ToLowerInvariant() -eq $sha)) {
@@ -503,20 +504,23 @@ function Sync-MediaPack([string]$to, [string]$tmp, $cat, $mp, $miss) {
         $wantSha = ([string]$entry.sha256).ToLowerInvariant()
         $wantSize = [int64]$entry.size
         Write-Host ("Media {0}/{1}: {2} ({3:N1} MB)" -f ($i + 1), $total, $name, ($wantSize / 1MB))
-        $staged = Join-Path $work $name
+        $relFs = $name -replace '/', '\'
+        $staged = Join-Path $work $relFs
+        $stParent = Split-Path $staged -Parent
+        if ($stParent) { New-Item -ItemType Directory -Force $stParent | Out-Null }
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
         $parts = @(if ($entry.parts) { $entry.parts } elseif ($entry.path) { [string]$entry.path })
         if (-not $parts.Count) { throw "invalid media entry (no path/parts): $name" }
         if ($parts.Count -eq 1) {
             $rel = [string]$parts[0]
-            if ($rel -notmatch '^theme/[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$' -or $rel -match '\.\.') { throw "unsafe media path: $rel" }
+            if ($rel -notmatch '^theme/(?:(?:fonts|mods)/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$' -or $rel -match '\.\.') { throw "unsafe media path: $rel" }
             Save-MediaPart "$($cat.baseUrl)/$rel" $staged $cat.allowedHost
         } else {
             $outStream = [IO.File]::Create($staged)
             try {
                 for ($pi = 0; $pi -lt $parts.Count; $pi++) {
                     $rel = [string]$parts[$pi]
-                    if ($rel -notmatch '^theme/[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$' -or $rel -match '\.\.') { throw "unsafe media part path: $rel" }
+                    if ($rel -notmatch '^theme/(?:(?:fonts|mods)/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$' -or $rel -match '\.\.') { throw "unsafe media part path: $rel" }
                     $partTmp = Join-Path $work ("part-$i-$pi.bin")
                     Save-MediaPart "$($cat.baseUrl)/$rel" $partTmp $cat.allowedHost
                     $inStream = [IO.File]::OpenRead($partTmp)
@@ -535,7 +539,9 @@ function Sync-MediaPack([string]$to, [string]$tmp, $cat, $mp, $miss) {
             Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
             throw "media SHA-256 mismatch for $name"
         }
-        $dst = Join-Path $themeDir $name
+        $dst = Join-Path $themeDir $relFs
+        $dstParent = Split-Path $dst -Parent
+        if ($dstParent) { New-Item -ItemType Directory -Force $dstParent | Out-Null }
         $pendDst = "$dst.pending"
         try {
             Copy-Item -LiteralPath $staged -Destination $dst -Force

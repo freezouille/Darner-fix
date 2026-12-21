@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-PowerPlanName', 'Format-SceneLabel', 'Format-TrackLabel', 'Get-ThemeDir', 'Get-ThemeTracks', 'Get-SceneMood', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-ModPresetShortMap', 'Get-PresetCrc4', 'Export-ModPresetCode', 'Import-ModPresetCode', 'Get-PowerPlanName', 'Format-SceneLabel', 'Format-TrackLabel', 'Get-ThemeDir', 'Get-ThemeTracks', 'Get-SceneMood', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1487,6 +1487,19 @@ Describe 'F1 restarts through the launcher' {
         (Get-SceneMood 'bg-11-vice-sign').Label | Should Be 'Vice Sign'
         (Get-SceneMood 'bg-12-pink-smoke').Label | Should Be 'Pink Smoke'
         (Get-SceneMood 'bg-13-rooftop-jump').Label | Should Be 'Rooftop Jump'
+
+        # VICE HUB mod pack preset code export/import + CRC4 corruption check
+        $allMods = @(Get-WorkshopCatalog 'mod' '' $repoRoot)
+        $pCode = Export-ModPresetCode @('vicetwice', 'dws', 'homestead', 'dws')
+        ($pCode -match '^VH1-dw\.hs\.vt-[0-9A-F]{4}$') | Should Be $true
+        $decOk = Import-ModPresetCode $pCode $allMods
+        $decOk.Ok | Should Be $true
+        $decOk.Mods.Count | Should Be 3
+        $badCrc = $pCode.Substring(0, $pCode.Length - 1) + $(if ($pCode.EndsWith('0')) { '1' } else { '0' })
+        $decBad = Import-ModPresetCode $badCrc $allMods
+        $decBad.Ok | Should Be $false
+        $decBad.Reason | Should Be 'crc'
+        (Import-ModPresetCode 'not-a-code' $allMods).Ok | Should Be $false
 
         # 5. Every static T '...' and Uid="..." key in launcher.ps1 exists in both FR and EN locales
         $lSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\launcher.ps1') -Raw -Encoding UTF8

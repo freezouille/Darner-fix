@@ -892,6 +892,97 @@ function Invoke-WorkshopModPreset([string]$mode, $mods, [string]$modsDir, [strin
     @{ Changed = $changed; Captured = @() }
 }
 
+function Get-ModPresetShortMap {
+    @{
+        'vicehook'              = 'vh'
+        'vise'                  = 'vs'
+        'phone-kit'             = 'pk'
+        'app-dock'              = 'ad'
+        'fastermp'              = 'fp'
+        'vi-mp'                 = 'vm'
+        'vicetwice'             = 'vt'
+        'native-first-person'   = 'nf'
+        'vi-emotes'             = 've'
+        'spiderman-webshooters' = 'sm'
+        'brians-boatworks'      = 'bb'
+        'native-quit'           = 'nq'
+        'native-transmission'   = 'nt'
+        'vehicle-care'          = 'vc'
+        'bank-heist-mod'        = 'bh'
+        'sorry-officer'         = 'so'
+        'help-me'               = 'he'
+        'leonida-map-tracker'   = 'lm'
+        'fight-club-vi'         = 'fc'
+        'tamed-pets'            = 'tp'
+        'vice-hud-meters'       = 'hm'
+        'homestead'             = 'hs'
+        'vice-living'           = 'vl'
+        'leonida-account'       = 'la'
+        'dws'                   = 'dw'
+        'samesky'               = 'ss'
+        'kerosene'              = 'ke'
+        'ofhorse'               = 'oh'
+        'jfcontrols'            = 'jf'
+        'dualsense-ps5'         = 'ds'
+        'loronso-vise-mods'     = 'lv'
+        'discord-rpc'           = 'dr'
+        'modmee-editor'         = 'me'
+        'real-car-logos'        = 'rc'
+    }
+}
+
+function Get-PresetCrc4([string]$payload) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::ASCII.GetBytes($payload)
+        $hash = $sha.ComputeHash($bytes)
+        ('{0:X2}{1:X2}' -f $hash[0], $hash[1])
+    } finally { $sha.Dispose() }
+}
+
+function Export-ModPresetCode([string[]]$modIds) {
+    $map = Get-ModPresetShortMap
+    $toks = New-Object Collections.Generic.List[string]
+    $seen = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in @($modIds)) {
+        $k = ([string]$id).Trim().ToLowerInvariant()
+        if (-not $k -or -not $seen.Add($k)) { continue }
+        $t = if ($map.ContainsKey($k)) { $map[$k] } else { $k }
+        if ($t -match '^[a-z0-9_-]{1,40}$') { $toks.Add($t) }
+    }
+    if (-not $toks.Count) { return '' }
+    $sorted = @($toks | Sort-Object)
+    $payload = $sorted -join '.'
+    $crc = Get-PresetCrc4 $payload
+    "VH1-$payload-$crc"
+}
+
+function Import-ModPresetCode([string]$code, $catalogMods) {
+    $clean = ([string]$code).Trim()
+    if ($clean -notmatch '(?i)^VH1-([a-z0-9._-]+)-([0-9a-f]{4})$') {
+        return @{ Ok = $false; Reason = 'format'; Mods = @(); Unknown = @(); Code = '' }
+    }
+    $payload = $Matches[1].ToLowerInvariant()
+    $wantCrc = $Matches[2].ToUpperInvariant()
+    if ((Get-PresetCrc4 $payload) -ne $wantCrc) {
+        return @{ Ok = $false; Reason = 'crc'; Mods = @(); Unknown = @(); Code = '' }
+    }
+    $rev = @{}
+    foreach ($kv in (Get-ModPresetShortMap).GetEnumerator()) { $rev[$kv.Value] = $kv.Key }
+    $byId = @{}
+    foreach ($m in @($catalogMods)) { if ($m -and $m.id) { $byId[([string]$m.id).ToLowerInvariant()] = $m } }
+    $found = New-Object Collections.Generic.List[object]
+    $unknown = New-Object Collections.Generic.List[string]
+    $seen = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($tok in ($payload -split '\.')) {
+        if (-not $tok) { continue }
+        $id = if ($rev.ContainsKey($tok)) { $rev[$tok] } else { $tok }
+        if (-not $seen.Add($id)) { continue }
+        if ($byId.ContainsKey($id)) { $found.Add($byId[$id]) } else { $unknown.Add($id) }
+    }
+    @{ Ok = ($found.Count -gt 0); Reason = $(if ($found.Count -gt 0) { 'ok' } else { 'empty' }); Mods = @($found.ToArray()); Unknown = @($unknown.ToArray()); Code = "VH1-$payload-$wantCrc" }
+}
+
 function Get-PowerPlanName {
     try {
         $psKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes'
@@ -2734,7 +2825,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
-        Title="Launcher GTA VI" WindowStyle="None" Background="#080A11"
+        Title="VICE HUB | GTA VI" WindowStyle="None" Background="#080A11"
         ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen" Width="1180" Height="720"
         FontFamily="Segoe UI" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
   <shell:WindowChrome.WindowChrome>
@@ -3237,21 +3328,52 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
             <Grid>
               <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
-              <!-- Clean GTA VI Launcher Brand Header -->
+              <!-- VICE HUB Brand Header -->
               <Grid x:Name="DragSide" Background="Transparent" Margin="16,13,16,6">
                 <Image x:Name="Logo" Height="1" Visibility="Collapsed"/>
                 <TextBlock x:Name="LogoText" Visibility="Collapsed"/>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <Border Width="38" Height="38" CornerRadius="11" Background="{StaticResource Accent}" BorderBrush="#88FFFFFF" BorderThickness="1">
-                    <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="14" ShadowDepth="0" Opacity="0.4"/></Border.Effect>
+                  <Border Width="40" Height="40" CornerRadius="12" Background="{StaticResource Accent}" BorderThickness="1.4">
+                    <Border.BorderBrush>
+                      <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#FFAE6B" Offset="0"/>
+                        <GradientStop Color="#FF5C93" Offset="0.5"/>
+                        <GradientStop Color="#C084FC" Offset="1"/>
+                      </LinearGradientBrush>
+                    </Border.BorderBrush>
+                    <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="16" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
                     <Grid>
-                      <Border CornerRadius="10" Height="18" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.7" IsHitTestVisible="False"/>
-                      <TextBlock Text="VI" FontSize="16" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      <Border CornerRadius="10.5" Height="19" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.72" IsHitTestVisible="False"/>
+                      <Canvas Width="26" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+                        <Path Data="M 3.5,3.2 L 9.5,16.8 L 15.5,3.2" Stroke="White" StrokeThickness="2.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                        <Path Data="M 21,3.2 L 21,16.8" Stroke="White" StrokeThickness="2.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Ellipse Canvas.Left="19" Canvas.Top="1.2" Width="4" Height="4" Fill="#FFE08A"/>
+                      </Canvas>
                     </Grid>
                   </Border>
                   <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="GTA VI" FontSize="18" FontWeight="Bold" Foreground="White" LineHeight="19"/>
-                    <TextBlock Text="L A U N C H E R" FontSize="8.8" FontWeight="Bold" Foreground="#A8B5CC" Margin="1,1,0,0"/>
+                    <TextBlock x:Name="BrandTitle" Text="VICE HUB" FontSize="23" FontWeight="Bold" LineHeight="22" Margin="0,-1,0,0">
+                      <TextBlock.Foreground>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.3">
+                          <GradientStop Color="#FFFFFF" Offset="0"/>
+                          <GradientStop Color="#FFD4E5" Offset="0.52"/>
+                          <GradientStop Color="#FFC48C" Offset="1"/>
+                        </LinearGradientBrush>
+                      </TextBlock.Foreground>
+                      <TextBlock.Effect>
+                        <DropShadowEffect Color="#FF3D8A" BlurRadius="10" ShadowDepth="0" Opacity="0.82"/>
+                      </TextBlock.Effect>
+                    </TextBlock>
+                    <Border Height="2" Width="62" HorizontalAlignment="Left" CornerRadius="1" Margin="0,1,0,2">
+                      <Border.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                          <GradientStop Color="#FF4D8D" Offset="0"/>
+                          <GradientStop Color="#FFA25B" Offset="0.55"/>
+                          <GradientStop Color="#C084FC" Offset="1"/>
+                        </LinearGradientBrush>
+                      </Border.Background>
+                    </Border>
+                    <TextBlock Text="GTA VI  &#xB7;  v2.6" FontSize="8.8" FontWeight="SemiBold" Foreground="#B4C2DA" Margin="0,0,0,0"/>
                   </StackPanel>
                 </StackPanel>
               </Grid>
@@ -3373,16 +3495,23 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
               <!-- Editorial Hero Title Top-Left (tucked cleanly left of artwork center) -->
               <StackPanel x:Name="HeroTitleBlock" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="24,18,0,0">
                 <StackPanel.RenderTransform><TranslateTransform x:Name="HeroTitleSlide" Y="0"/></StackPanel.RenderTransform>
-                <Border HorizontalAlignment="Left" CornerRadius="11" Padding="10,4.5" Background="#800B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,0,10">
+                <Border HorizontalAlignment="Left" CornerRadius="11" Padding="10,4.5" Background="#860B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,0,10">
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse Width="6" Height="6" Fill="#34D399" Margin="0,0,7,0"/>
-                    <TextBlock Text="XBOX SERIES ON PC  |  DARNER" FontSize="9.5" FontWeight="Bold" Foreground="#E4EBF8"/>
+                    <TextBlock Text="VICE HUB  |  XBOX SERIES ON PC" FontSize="9.5" FontWeight="Bold" Foreground="#E4EBF8"/>
                   </StackPanel>
                 </Border>
-                <TextBlock Text="L A U N C H E R" FontSize="10.5" FontWeight="Bold" Foreground="#DCE4F4" Margin="2,0,0,-4"/>
-                <TextBlock Text="GTA VI" FontSize="44" FontWeight="ExtraBold" Foreground="White">
+                <TextBlock Text="G R A N D   T H E F T   A U T O" FontSize="10" FontWeight="Bold" Foreground="#E4ECF8" Margin="2,0,0,-4"/>
+                <TextBlock x:Name="HeroMainTitle" Text="GTA VI" FontSize="66" LineHeight="62" FontWeight="Bold" Margin="0,2,0,0">
+                  <TextBlock.Foreground>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                      <GradientStop Color="#FFFFFF" Offset="0.1"/>
+                      <GradientStop Color="#FFE3EE" Offset="0.72"/>
+                      <GradientStop Color="#FFBDD4" Offset="1"/>
+                    </LinearGradientBrush>
+                  </TextBlock.Foreground>
                   <TextBlock.Effect>
-                    <DropShadowEffect Color="#000000" BlurRadius="20" ShadowDepth="3" Opacity="0.72"/>
+                    <DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="4" Opacity="0.78"/>
                   </TextBlock.Effect>
                 </TextBlock>
               </StackPanel>
@@ -3957,7 +4086,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         <TextBlock Uid="ws.preset.label" FontSize="10.5" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
                         <Button x:Name="WsPresetSolo" Style="{StaticResource Ghost}" Uid="ws.preset.solo" Padding="9,3.5" FontSize="10.5" Margin="0,0,5,0"/>
                         <Button x:Name="WsPresetRestore" Style="{StaticResource Primary}" Padding="9,3.5" FontSize="10.5" Margin="0,0,5,0" Visibility="Collapsed"/>
-                        <Button x:Name="WsPresetAll" Style="{StaticResource Ghost}" Uid="ws.preset.all" Padding="9,3.5" FontSize="10.5" Margin="0"/>
+                        <Button x:Name="WsPresetAll" Style="{StaticResource Ghost}" Uid="ws.preset.all" Padding="9,3.5" FontSize="10.5" Margin="0,0,8,0"/>
+                        <Rectangle Width="1" Height="15" Fill="#30FFFFFF" Margin="0,0,8,0"/>
+                        <Button x:Name="WsPresetShare" Style="{StaticResource Ghost}" Uid="ws.share.btn" Padding="9,3.5" FontSize="10.5" Margin="0,0,5,0"/>
+                        <Button x:Name="WsPresetImport" Style="{StaticResource Ghost}" Uid="ws.import.btn" Padding="9,3.5" FontSize="10.5" Margin="0"/>
                       </StackPanel>
                     </Grid>
                     <Grid Margin="0,0,0,8">
@@ -3981,6 +4113,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                     </Border>
                   </StackPanel>
                 </Border>
+                <StackPanel x:Name="WsFeaturedSection" Margin="0,4,0,6" Visibility="Collapsed">
+                  <TextBlock Uid="ws.featured.title" Style="{StaticResource Caption}" Margin="4,0,0,8"/>
+                  <UniformGrid x:Name="WsFeaturedGrid" Columns="4"/>
+                </StackPanel>
                 <StackPanel x:Name="WsList"/>
               </StackPanel>
             </ScrollViewer>
@@ -4156,6 +4292,39 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
         </Border>
       </Grid>
 
+      <!-- Layer 3.3: Mod Pack Preset Import Modal -->
+      <Grid x:Name="PresetModal" Visibility="Collapsed" Background="#C805070E">
+        <Border HorizontalAlignment="Center" VerticalAlignment="Center" Width="540" CornerRadius="20" Padding="22,18" Background="#F60E1424" BorderBrush="{StaticResource GlassRimStrong}" BorderThickness="1">
+          <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="38" ShadowDepth="8" Opacity="0.72"/></Border.Effect>
+          <StackPanel>
+            <Grid Margin="0,0,0,8">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <TextBlock Uid="ws.import.title" FontSize="16" FontWeight="Bold" Foreground="White" VerticalAlignment="Center"/>
+              <Button x:Name="PresetModalClose" Grid.Column="1" Style="{StaticResource IconClose}" Content="&#xE8BB;" FontSize="10.5" Width="28" Height="28"/>
+            </Grid>
+            <TextBlock Uid="ws.import.sub" FontSize="11.5" Foreground="#B8C4DA" TextWrapping="Wrap" Margin="0,0,0,12"/>
+            <Grid Margin="0,0,0,10">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Grid>
+                <TextBox x:Name="PresetCodeBox" FontFamily="Consolas" FontSize="12.5" Padding="11,8"/>
+                <TextBlock x:Name="PresetCodeHint" Uid="ws.import.placeholder" FontSize="11.5" Foreground="#7A87A0" IsHitTestVisible="False" VerticalAlignment="Center" Margin="12,0,0,0"/>
+              </Grid>
+              <Button x:Name="PresetPasteBtn" Grid.Column="1" Style="{StaticResource Ghost}" Uid="ws.import.paste" Padding="12,7" FontSize="11.5" Margin="8,0,0,0"/>
+            </Grid>
+            <TextBlock x:Name="PresetPreviewStatus" FontSize="11.5" FontWeight="SemiBold" Foreground="#9FB0CC" TextWrapping="Wrap" Margin="2,0,0,8"/>
+            <Border x:Name="PresetPreviewBox" Visibility="Collapsed" CornerRadius="12" Padding="10,8" Background="#7A0A0E1A" BorderBrush="#2AFFFFFF" BorderThickness="1" MaxHeight="200" Margin="0,0,0,14">
+              <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="PresetPreviewList"/>
+              </ScrollViewer>
+            </Border>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+              <Button x:Name="PresetCancelBtn" Style="{StaticResource Ghost}" Uid="ws.import.cancel" Padding="13,7" FontSize="11.5" Margin="0,0,8,0"/>
+              <Button x:Name="PresetApplyBtn" Style="{StaticResource Primary}" Uid="ws.import.apply" Padding="16,7" FontSize="12" IsEnabled="False"/>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
+
       <!-- Layer 3: Full-Window Cinematic Liquid Glass Launch Sequence Overlay -->
       <Grid x:Name="LaunchOverlay" Visibility="Collapsed" Opacity="0">
         <Image x:Name="LaunchBlur" Margin="-28" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality">
@@ -4210,7 +4379,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           </Grid>
           <StackPanel x:Name="LaunchTextBlock" HorizontalAlignment="Center" Margin="0,24,0,0">
             <StackPanel.RenderTransform><TranslateTransform x:Name="LaunchTextY" Y="14"/></StackPanel.RenderTransform>
-            <TextBlock Uid="launch.title" FontSize="26" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center"/>
+            <TextBlock x:Name="LaunchTitle" Uid="launch.title" FontSize="30" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center"/>
             <Border CornerRadius="11" Padding="14,5" Margin="0,10,0,0" Background="#5A0B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" HorizontalAlignment="Center">
               <TextBlock x:Name="LaunchProfile" FontSize="11.5" FontWeight="SemiBold" Foreground="#E4ECF8" HorizontalAlignment="Center"/>
             </Border>
@@ -4274,15 +4443,46 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
         </Ellipse>
         <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
           <StackPanel.RenderTransform><ScaleTransform x:Name="IntroScale" ScaleX="0.82" ScaleY="0.82"/></StackPanel.RenderTransform>
-          <Border Width="92" Height="92" CornerRadius="24" Background="{StaticResource Accent}" BorderBrush="#BBFFFFFF" BorderThickness="1.5" HorizontalAlignment="Center">
-            <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="34" ShadowDepth="0" Opacity="0.7"/></Border.Effect>
+          <Border Width="92" Height="92" CornerRadius="24" Background="{StaticResource Accent}" BorderThickness="1.8" HorizontalAlignment="Center">
+            <Border.BorderBrush>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFAE6B" Offset="0"/>
+                <GradientStop Color="#FF5C93" Offset="0.5"/>
+                <GradientStop Color="#C084FC" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.BorderBrush>
+            <Border.Effect><DropShadowEffect Color="#F43F7A" BlurRadius="34" ShadowDepth="0" Opacity="0.72"/></Border.Effect>
             <Grid>
               <Border CornerRadius="22" Height="42" VerticalAlignment="Top" Background="{StaticResource PlayGloss}" Opacity="0.72" IsHitTestVisible="False"/>
-              <TextBlock Text="VI" FontSize="40" FontWeight="ExtraBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              <Canvas Width="60" Height="46" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+                <Path Data="M 8,7 L 22,39 L 36,7" Stroke="White" StrokeThickness="6.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                <Path Data="M 49,7 L 49,39" Stroke="White" StrokeThickness="6.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                <Ellipse Canvas.Left="44.5" Canvas.Top="2.5" Width="9" Height="9" Fill="#FFE08A"/>
+              </Canvas>
             </Grid>
           </Border>
-          <TextBlock Text="G T A   V I" FontSize="18" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" Margin="0,16,0,0"/>
-          <TextBlock Text="L A U N C H E R" FontSize="9.5" FontWeight="Bold" Foreground="#98A6C0" HorizontalAlignment="Center" Margin="0,3,0,0"/>
+          <TextBlock x:Name="IntroBrandTitle" Text="VICE HUB" FontSize="36" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,14,0,0">
+            <TextBlock.Foreground>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.3">
+                <GradientStop Color="#FFFFFF" Offset="0"/>
+                <GradientStop Color="#FFD4E5" Offset="0.52"/>
+                <GradientStop Color="#FFC48C" Offset="1"/>
+              </LinearGradientBrush>
+            </TextBlock.Foreground>
+            <TextBlock.Effect>
+              <DropShadowEffect Color="#FF3D8A" BlurRadius="14" ShadowDepth="0" Opacity="0.82"/>
+            </TextBlock.Effect>
+          </TextBlock>
+          <Border Height="2.5" Width="88" HorizontalAlignment="Center" CornerRadius="1.2" Margin="0,2,0,4">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                <GradientStop Color="#FF4D8D" Offset="0"/>
+                <GradientStop Color="#FFA25B" Offset="0.55"/>
+                <GradientStop Color="#C084FC" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.Background>
+          </Border>
+          <TextBlock Text="GTA VI  &#xB7;  v2.6" FontSize="10" FontWeight="SemiBold" Foreground="#B4C2DA" HorizontalAlignment="Center" Margin="0,1,0,0"/>
         </StackPanel>
       </Grid>
     </Grid>
@@ -4315,10 +4515,50 @@ foreach ($n in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
 $bc = New-Object Windows.Media.BrushConverter
 function Get-Brush([string]$c) { $bc.ConvertFromString($c) }
 
+$script:FontDisplay = $null
+$script:FontUi = $null
+function Invoke-ApplyPendingThemeFiles {
+    $dirs = @()
+    if ($vhome) { $dirs += (Join-Path $vhome 'theme') }
+    if ($repo)  { $dirs += (Join-Path $repo 'theme') }
+    foreach ($td in ($dirs | Select-Object -Unique)) {
+        if (-not $td -or -not (Test-Path -LiteralPath $td -PathType Container)) { continue }
+        foreach ($pf in @(Get-ChildItem -LiteralPath $td -Recurse -Filter '*.pending' -File -ErrorAction SilentlyContinue)) {
+            $dst = $pf.FullName -replace '\.pending$', ''
+            if ($dst -ne $pf.FullName) {
+                try { Move-Item -LiteralPath $pf.FullName -Destination $dst -Force } catch { }
+            }
+        }
+    }
+}
+Invoke-ApplyPendingThemeFiles
+function Init-CustomFonts {
+    $candidates = @()
+    if ($vhome) { $candidates += (Join-Path $vhome 'theme\fonts') }
+    if ($repo)  { $candidates += (Join-Path $repo 'theme\fonts') }
+    $fDir = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -First 1
+    if (-not $fDir) { return }
+    try {
+        $uriStr = ([Uri]($fDir.TrimEnd('\') + '\')).AbsoluteUri
+        $baseUri = New-Object Uri $uriStr
+        if (Test-Path -LiteralPath (Join-Path $fDir 'Poppins-Regular.ttf') -PathType Leaf) {
+            $script:FontUi = New-Object Windows.Media.FontFamily ($baseUri, './#Poppins')
+            $win.FontFamily = $script:FontUi
+        }
+        if (Test-Path -LiteralPath (Join-Path $fDir 'BebasNeue-Regular.ttf') -PathType Leaf) {
+            $script:FontDisplay = New-Object Windows.Media.FontFamily ($baseUri, './#Bebas Neue')
+            foreach ($elName in @('BrandTitle', 'HeroMainTitle', 'IntroBrandTitle', 'LaunchTitle')) {
+                if ($ui[$elName]) { $ui[$elName].FontFamily = $script:FontDisplay }
+            }
+        }
+    } catch { }
+}
+Init-CustomFonts
+
 # ---------------------------------------------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------------------------------------------
-function Show-Message([string]$text, [string]$icon = 'Information') { [void][Windows.MessageBox]::Show($win, $text, 'Launcher GTA VI', 'OK', $icon) }
+function Show-Message([string]$text, [string]$icon = 'Information') { [void][Windows.MessageBox]::Show($win, $text, 'VICE HUB', 'OK', $icon) }
 
 function Invoke-Safe([scriptblock]$Block) {
     try { & $Block } catch { Set-Busy ''; Show-Message (T 'common.error' $_.Exception.Message) 'Warning' }
@@ -4634,7 +4874,7 @@ function Watch-Install {
         elseif (-not $failed) { Show-UpdateToast 'done' ($notes -join ' ') }
     }
     if ($failed -and $after) {
-        if ([Windows.MessageBox]::Show($win, (($notes -join "`n`n") + "`n`n" + (T 'install.start_anyway')), 'Launcher GTA VI', 'YesNo', 'Warning') -eq 'Yes') { Start-Game -NoAsk }
+        if ([Windows.MessageBox]::Show($win, (($notes -join "`n`n") + "`n`n" + (T 'install.start_anyway')), 'VICE HUB', 'YesNo', 'Warning') -eq 'Yes') { Start-Game -NoAsk }
     } elseif ($failed -and -not $script:InstallFailed.ContainsKey('update')) { Show-Message ($notes -join "`n`n") 'Warning' }
     elseif ($after) { Start-Game -NoAsk }
 }
@@ -5111,7 +5351,9 @@ function Get-UpdateNote([switch]$Always) {
 }
 
 function Test-LauncherChanged {
-    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'catalogs') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Get-ThemeDir) -File -ErrorAction SilentlyContinue) |
+    $themeDirs = @((Get-ThemeDir), (Join-Path $repo 'theme')) | Select-Object -Unique
+    $themeFiles = @(foreach ($td in $themeDirs) { Get-ChildItem -LiteralPath $td -Recurse -File -ErrorAction SilentlyContinue })
+    @(@(Get-Item -LiteralPath $launcherPath) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'locales\launcher') -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'catalogs') -File -ErrorAction SilentlyContinue) + $themeFiles |
         Where-Object { $_.LastWriteTime -gt $launchedAt }).Count -gt 0
 }
 
@@ -7767,11 +8009,80 @@ function Show-ActionToast([string]$msg, [string]$targetPage = '', [double]$secon
     $script:ActionToastTimer.Start()
 }
 
+$script:ModThumbCache = @{}
+function Get-ModThumbnailBitmap([string]$modId) {
+    if (-not $modId) { return $null }
+    if ($script:ModThumbCache.ContainsKey($modId)) { return $script:ModThumbCache[$modId] }
+    $bmp = $null
+    foreach ($base in @((Get-ThemeDir), (Join-Path $repo 'theme'))) {
+        foreach ($ext in @('jpg', 'png')) {
+            $p = Join-Path $base "mods\$modId.$ext"
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                try {
+                    $bi = New-Object Windows.Media.Imaging.BitmapImage
+                    $bi.BeginInit()
+                    $bi.UriSource = New-Object Uri $p
+                    $bi.DecodePixelWidth = 360
+                    $bi.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+                    $bi.EndInit()
+                    $bi.Freeze()
+                    $bmp = $bi
+                    break
+                } catch { }
+            }
+        }
+        if ($bmp) { break }
+    }
+    $script:ModThumbCache[$modId] = $bmp
+    $bmp
+}
+
+function New-ModVisualTile([string]$modId, [string]$category) {
+    $bmp = Get-ModThumbnailBitmap $modId
+    if ($bmp) {
+        $wrap = New-Object Windows.Controls.Border
+        $wrap.Width = 84; $wrap.Height = 50; $wrap.CornerRadius = '9'
+        $wrap.Margin = '0,0,12,0'; $wrap.VerticalAlignment = 'Center'
+        $wrap.BorderBrush = Get-Brush '#40FFFFFF'; $wrap.BorderThickness = '1'
+        $wrap.ClipToBounds = $true
+        $img = New-Object Windows.Controls.Image
+        $img.Source = $bmp; $img.Stretch = 'UniformToFill'
+        [Windows.Media.RenderOptions]::SetBitmapScalingMode($img, [Windows.Media.BitmapScalingMode]::HighQuality)
+        $rect = New-Object Windows.Media.RectangleGeometry
+        $rect.Rect = New-Object Windows.Rect (0, 0, 82, 48)
+        $rect.RadiusX = 8; $rect.RadiusY = 8
+        $img.Clip = $rect
+        $wrap.Child = $img
+        return $wrap
+    }
+    $catSpec = switch ($category) {
+        'core'     { @{ Bg = '#3A6366F1'; Rim = '#66818CF8'; Fg = '#C7D2FE'; Glyph = [char]0xE950 } }
+        'world'    { @{ Bg = '#3410B981'; Rim = '#5534D399'; Fg = '#A7F3D0'; Glyph = [char]0xE80F } }
+        'phone'    { @{ Bg = '#3406B6D4'; Rim = '#5522D3EE'; Fg = '#A5F3FC'; Glyph = [char]0xE8EA } }
+        'visual'   { @{ Bg = '#38F43F7A'; Rim = '#66FF6B95'; Fg = '#FBCFE8'; Glyph = [char]0xE790 } }
+        'gameplay' { @{ Bg = '#38F59E0B'; Rim = '#66FBBF24'; Fg = '#FDE68A'; Glyph = [char]0xE7FC } }
+        default    { @{ Bg = '#343B82F6'; Rim = '#5560A5FA'; Fg = '#BFDBFE'; Glyph = [char]0xE90F } }
+    }
+    $tile = New-Object Windows.Controls.Border
+    $tile.Width = 46; $tile.Height = 46; $tile.CornerRadius = '11'
+    $tile.Margin = '0,0,12,0'; $tile.VerticalAlignment = 'Center'
+    $tile.Background = Get-Brush $catSpec.Bg
+    $tile.BorderBrush = Get-Brush $catSpec.Rim; $tile.BorderThickness = '1'
+    $ic = New-Object Windows.Controls.TextBlock
+    $ic.Text = [string]$catSpec.Glyph; $ic.FontFamily = New-Object Windows.Media.FontFamily 'Segoe MDL2 Assets'
+    $ic.FontSize = 18; $ic.Foreground = Get-Brush $catSpec.Fg
+    $ic.HorizontalAlignment = 'Center'; $ic.VerticalAlignment = 'Center'
+    $tile.Child = $ic
+    $tile
+}
+
 function Update-Workshop {
     if (-not $ui.WsList) { return }
     $isFr = ([string]$script:LangTag -like 'fr*')
     if ($ui.WsSearchHint) { $ui.WsSearchHint.Visibility = if ($ui.WsSearch.Text) { 'Collapsed' } else { 'Visible' } }
     if ($ui.WsSearchClear) { $ui.WsSearchClear.Visibility = if ($ui.WsSearch.Text) { 'Visible' } else { 'Collapsed' } }
+    if ($ui.WsPresetShare) { $ui.WsPresetShare.ToolTip = T 'ws.share.tip' }
+    if ($ui.WsPresetImport) { $ui.WsPresetImport.ToolTip = T 'ws.import.tip' }
 
     # Category filter pills (including Installed quick filter)
     $ui.WsFilterRow.Children.Clear()
@@ -7831,6 +8142,103 @@ function Update-Workshop {
         }
     }
 
+    # Visual Featured Storefront Strip (shown on default 'all' view with no search filter)
+    if ($ui.WsFeaturedSection -and $ui.WsFeaturedGrid) {
+        $ui.WsFeaturedGrid.Children.Clear()
+        $showFeat = ($script:WsCategory -eq 'all' -and -not $q)
+        if ($showFeat) {
+            $featSpecs = @(
+                @{ Id = 'vicetwice';             TagKey = 'ws.featured.tag.vicetwice'; SubKey = 'ws.featured.sub.vicetwice'; Title = 'ViceTwice Co-op'; Accent = '#C838BDF8' },
+                @{ Id = 'dws';                   TagKey = 'ws.featured.tag.dws';       SubKey = 'ws.featured.sub.dws';       Title = 'Neige & Saisons'; Accent = '#C8F43F7A' },
+                @{ Id = 'spiderman-webshooters'; TagKey = 'ws.featured.tag.spiderman'; SubKey = 'ws.featured.sub.spiderman'; Title = 'Spider-Man';      Accent = '#C8F59E0B' },
+                @{ Id = 'homestead';             TagKey = 'ws.featured.tag.homestead'; SubKey = 'ws.featured.sub.homestead'; Title = 'Homestead';       Accent = '#C810B981' }
+            )
+            $featAdded = 0
+            foreach ($fs in $featSpecs) {
+                $fm = $mods | Where-Object { $_.id -eq $fs.Id } | Select-Object -First 1
+                if (-not $fm) { continue }
+                $fst = $states[$fm.id]
+                $fbmp = Get-ModThumbnailBitmap $fm.id
+                $fCard = New-Object Windows.Controls.Border
+                $fCard.CornerRadius = '13'; $fCard.Margin = $(if ($featAdded -eq 3) { '0,0,0,4' } else { '0,0,8,4' })
+                $fCard.Background = Get-Brush '#98101626'
+                $fCard.BorderBrush = Get-Brush $(if ($fst.Enabled) { '#77FF6B95' } else { '#32FFFFFF' })
+                $fCard.BorderThickness = '1'; $fCard.ClipToBounds = $true
+
+                $fStack = New-Object Windows.Controls.StackPanel
+                $artGrid = New-Object Windows.Controls.Grid
+                $artGrid.Height = 84
+                if ($fbmp) {
+                    $fImg = New-Object Windows.Controls.Image
+                    $fImg.Source = $fbmp; $fImg.Stretch = 'UniformToFill'
+                    [Windows.Media.RenderOptions]::SetBitmapScalingMode($fImg, [Windows.Media.BitmapScalingMode]::HighQuality)
+                    [void]$artGrid.Children.Add($fImg)
+                }
+                $scrim = New-Object Windows.Shapes.Rectangle
+                $sg = New-Object Windows.Media.LinearGradientBrush
+                $sg.StartPoint = New-Object Windows.Point (0, 0); $sg.EndPoint = New-Object Windows.Point (0, 1)
+                $sg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#28080B14'), 0.0)))
+                $sg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.ColorConverter]::ConvertFromString('#E80E1422'), 1.0)))
+                $scrim.Fill = $sg
+                [void]$artGrid.Children.Add($scrim)
+
+                $tagPill = New-Object Windows.Controls.Border
+                $tagPill.CornerRadius = '6'; $tagPill.Padding = '6,2'; $tagPill.Margin = '7,7,0,0'
+                $tagPill.HorizontalAlignment = 'Left'; $tagPill.VerticalAlignment = 'Top'
+                $tagPill.Background = Get-Brush $fs.Accent
+                $tagPill.Child = New-Text (T $fs.TagKey) 8.5 '#FFFFFF' -Bold
+                [void]$artGrid.Children.Add($tagPill)
+
+                $stPill = New-Object Windows.Controls.Border
+                $stPill.CornerRadius = '6'; $stPill.Padding = '6,2'; $stPill.Margin = '0,7,7,0'
+                $stPill.HorizontalAlignment = 'Right'; $stPill.VerticalAlignment = 'Top'
+                $stPill.Background = Get-Brush $(if ($fst.Enabled) { '#D810B981' } else { '#B80B0F1A' })
+                $stTxt = if ($fst.Enabled) { T 'ws.badge.on' } else { "$($fm.sizeMB) Mo" }
+                $stPill.Child = New-Text $stTxt 8.5 '#FFFFFF' -Bold
+                [void]$artGrid.Children.Add($stPill)
+                [void]$fStack.Children.Add($artGrid)
+
+                $fBody = New-Object Windows.Controls.StackPanel
+                $fBody.Margin = '10,6,10,9'
+                $fTit = New-Text $(if ($isFr) { $fs.Title } else { ([string]$fm.name -replace '\s*\(.*$', '') }) 12 '#FFFFFF' -Bold
+                $fTit.TextTrimming = 'CharacterEllipsis'
+                [void]$fBody.Children.Add($fTit)
+                $fSub = New-Text (T $fs.SubKey) 10 '#B4C0D6'
+                $fSub.TextTrimming = 'CharacterEllipsis'; $fSub.Margin = '0,2,0,7'
+                [void]$fBody.Children.Add($fSub)
+
+                $fqid = "ws:mod:$($fm.id)"
+                $fBusy = ($script:Install -and $script:Install.Id -eq $fqid) -or $script:InstallQueue.Contains($fqid)
+                $fBtn = New-Object Windows.Controls.Button
+                $fBtn.Style = $win.FindResource($(if ($fst.Enabled) { 'Ghost' } else { 'Primary' }))
+                $fBtn.Padding = '8,4'; $fBtn.FontSize = 10.5; $fBtn.HorizontalAlignment = 'Stretch'
+                $fBtn.IsEnabled = -not $fBusy
+                $fBtn.Tag = @{ Mod = $fm; State = $fst }
+                $fBtn.Content = if ($fBusy) { T 'install.working' } elseif ($fst.Enabled) { T 'ws.badge.on' } elseif ($fst.Installed -and $fst.CanToggle) { T 'ws.badge.on' } else { T 'ws.btn.install' ([int]$fm.sizeMB) }
+                $fBtn.Add_Click({ param($s, $e) Invoke-Safe {
+                    $info = $s.Tag; $m0 = $info.Mod; $st0 = $info.State
+                    if ($st0.Installed -and $st0.CanToggle -and -not $st0.Enabled) {
+                        [void](Set-WorkshopModEnabled $m0 $modsHome $repo $vhome $true)
+                        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+                        Update-All
+                    } elseif (-not $st0.Installed) {
+                        [void](Start-WorkshopInstall 'mod' $m0)
+                    } else {
+                        if ($ui.WsSearch) { $ui.WsSearch.Text = ([string]$m0.name -replace '\s*\(.*$', '') }
+                    }
+                } })
+                [void]$fBody.Children.Add($fBtn)
+                [void]$fStack.Children.Add($fBody)
+                $fCard.Child = $fStack
+                [void]$ui.WsFeaturedGrid.Children.Add($fCard)
+                $featAdded++
+            }
+            $ui.WsFeaturedSection.Visibility = if ($featAdded -gt 0) { 'Visible' } else { 'Collapsed' }
+        } else {
+            $ui.WsFeaturedSection.Visibility = 'Collapsed'
+        }
+    }
+
     $shown = 0
     foreach ($m in $mods) {
         $st = $states[$m.id]
@@ -7855,10 +8263,16 @@ function Update-Workshop {
         if ($st.Enabled) { $card.BorderBrush = Get-Brush '#48FF6B95' }
 
         $grid = New-Object Windows.Controls.Grid
+        $cIcon = New-Object Windows.Controls.ColumnDefinition; $cIcon.Width = 'Auto'; $grid.ColumnDefinitions.Add($cIcon)
         $grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
         $cRight = New-Object Windows.Controls.ColumnDefinition; $cRight.Width = 'Auto'; $grid.ColumnDefinitions.Add($cRight)
 
+        $visTile = New-ModVisualTile ([string]$m.id) ([string]$m.category)
+        [Windows.Controls.Grid]::SetColumn($visTile, 0)
+        [void]$grid.Children.Add($visTile)
+
         $left = New-Object Windows.Controls.StackPanel
+        [Windows.Controls.Grid]::SetColumn($left, 1)
         $hdr = New-Object Windows.Controls.WrapPanel
         [void]$hdr.Children.Add((New-Text ([string]$m.name) 13 '#FFFFFF' -Bold))
         [void]$hdr.Children.Add((New-Badge (T "ws.cat.$($m.category)") '#262B3A55' '#CBD5E1'))
@@ -7901,7 +8315,7 @@ function Update-Workshop {
 
         $right = New-Object Windows.Controls.StackPanel
         $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
-        [Windows.Controls.Grid]::SetColumn($right, 1)
+        [Windows.Controls.Grid]::SetColumn($right, 2)
 
         if ($st.Installed -and $m.toggleable -and $st.CanToggle) {
             $cb = New-Object Windows.Controls.CheckBox
@@ -8002,6 +8416,29 @@ function Start-ExternalEngine($eng, $st) {
     }
 }
 
+function New-EngineVisualTile([string]$engId) {
+    $spec = switch ($engId) {
+        'darner-liquid'    { @{ Bg = '#4CF43F7A'; Rim = '#88FF8A54'; Fg = '#FFE4EE'; Glyph = [char]0xE945 } }
+        'darner-official'  { @{ Bg = '#3A6366F1'; Rim = '#66818CF8'; Fg = '#C7D2FE'; Glyph = [char]0xE950 } }
+        'tequila'          { @{ Bg = '#3AF59E0B'; Rim = '#66FBBF24'; Fg = '#FDE68A'; Glyph = [char]0xE734 } }
+        'vodka'            { @{ Bg = '#3A06B6D4'; Rim = '#6622D3EE'; Fg = '#A5F3FC'; Glyph = [char]0xEC4A } }
+        'vodka-rdna'       { @{ Bg = '#3AEF4444'; Rim = '#66F87171'; Fg = '#FECACA'; Glyph = [char]0xE945 } }
+        'vodka-legacy'     { @{ Bg = '#3A8B5CF6'; Rim = '#66A78BFA'; Fg = '#DDD6FE'; Glyph = [char]0xEA18 } }
+        default            { @{ Bg = '#3410B981'; Rim = '#5534D399'; Fg = '#A7F3D0'; Glyph = [char]0xE74E } }
+    }
+    $tile = New-Object Windows.Controls.Border
+    $tile.Width = 46; $tile.Height = 46; $tile.CornerRadius = '12'
+    $tile.Margin = '0,0,13,0'; $tile.VerticalAlignment = 'Center'
+    $tile.Background = Get-Brush $spec.Bg
+    $tile.BorderBrush = Get-Brush $spec.Rim; $tile.BorderThickness = '1'
+    $ic = New-Object Windows.Controls.TextBlock
+    $ic.Text = [string]$spec.Glyph; $ic.FontFamily = New-Object Windows.Media.FontFamily 'Segoe MDL2 Assets'
+    $ic.FontSize = 19; $ic.Foreground = Get-Brush $spec.Fg
+    $ic.HorizontalAlignment = 'Center'; $ic.VerticalAlignment = 'Center'
+    $tile.Child = $ic
+    $tile
+}
+
 function Update-Engines {
     if (-not $ui.EngList) { return }
     $isFr = ([string]$script:LangTag -like 'fr*')
@@ -8058,10 +8495,16 @@ function Update-Engines {
         if ($isRec) { $card.BorderBrush = Get-Brush '#77FF6B95' }
 
         $grid = New-Object Windows.Controls.Grid
+        $cIcon = New-Object Windows.Controls.ColumnDefinition; $cIcon.Width = 'Auto'; $grid.ColumnDefinitions.Add($cIcon)
         $grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
         $cRight = New-Object Windows.Controls.ColumnDefinition; $cRight.Width = 'Auto'; $grid.ColumnDefinitions.Add($cRight)
 
+        $eTile = New-EngineVisualTile ([string]$eng.id)
+        [Windows.Controls.Grid]::SetColumn($eTile, 0)
+        [void]$grid.Children.Add($eTile)
+
         $left = New-Object Windows.Controls.StackPanel
+        [Windows.Controls.Grid]::SetColumn($left, 1)
         $hdr = New-Object Windows.Controls.WrapPanel
         [void]$hdr.Children.Add((New-Text ([string]$eng.name) 13.5 '#FFFFFF' -Bold))
         if ($isRec) { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.rec') '#44F43F7A' '#FFD1DC' '#88FF6B95')) }
@@ -8090,7 +8533,7 @@ function Update-Engines {
 
         $right = New-Object Windows.Controls.StackPanel
         $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
-        [Windows.Controls.Grid]::SetColumn($right, 1)
+        [Windows.Controls.Grid]::SetColumn($right, 2)
 
         if ($st.Installed) {
             $launchBtn = New-Object Windows.Controls.Button
@@ -8357,10 +8800,16 @@ function Update-News {
         if ($isEng) { $card.BorderBrush = Get-Brush '#44FF6B95' }
 
         $grid = New-Object Windows.Controls.Grid
+        $cIcon = New-Object Windows.Controls.ColumnDefinition; $cIcon.Width = 'Auto'; $grid.ColumnDefinitions.Add($cIcon)
         $grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
         $cRight = New-Object Windows.Controls.ColumnDefinition; $cRight.Width = 'Auto'; $grid.ColumnDefinitions.Add($cRight)
 
+        $eTile = New-EngineVisualTile ([string]$eng.id)
+        [Windows.Controls.Grid]::SetColumn($eTile, 0)
+        [void]$grid.Children.Add($eTile)
+
         $left = New-Object Windows.Controls.StackPanel
+        [Windows.Controls.Grid]::SetColumn($left, 1)
         $hdr = New-Object Windows.Controls.WrapPanel
         $kindBg = if ($isEng) { '#40F43F7A' } else { '#300EA5E9' }
         $kindFg = if ($isEng) { '#FFD1DC' } else { '#BAE6FD' }
@@ -8729,6 +9178,7 @@ $win.Add_PreviewKeyDown({
             return
         }
         if ($e.Key -eq 'Escape') {
+            if ($ui.PresetModal -and $ui.PresetModal.Visibility -eq 'Visible') { Close-PresetModal; $e.Handled = $true; return }
             if ($ui.GalleryLightbox -and $ui.GalleryLightbox.Visibility -eq 'Visible') { Close-GalleryLightbox; $e.Handled = $true; return }
             if ($script:TourActive) { Close-GuidedTour -ReturnHome; $e.Handled = $true; return }
             if ($script:CinemaMode) { Set-CinemaMode $false; $e.Handled = $true; return }
@@ -9144,6 +9594,139 @@ function Invoke-WsPresetUi([string]$mode) {
 if ($ui.WsPresetSolo) { $ui.WsPresetSolo.Add_Click({ Invoke-Safe { Invoke-WsPresetUi 'solo' } }) }
 if ($ui.WsPresetRestore) { $ui.WsPresetRestore.Add_Click({ Invoke-Safe { Invoke-WsPresetUi 'restore' } }) }
 if ($ui.WsPresetAll) { $ui.WsPresetAll.Add_Click({ Invoke-Safe { Invoke-WsPresetUi 'all' } }) }
+
+$script:ParsedImportPreset = $null
+function Close-PresetModal {
+    if ($ui.PresetModal) { $ui.PresetModal.Visibility = 'Collapsed' }
+    $script:ParsedImportPreset = $null
+}
+function Update-PresetPreview {
+    if (-not $ui.PresetCodeBox) { return }
+    $txt = ([string]$ui.PresetCodeBox.Text).Trim()
+    if ($ui.PresetCodeHint) { $ui.PresetCodeHint.Visibility = if ($txt) { 'Collapsed' } else { 'Visible' } }
+    $ui.PresetPreviewList.Children.Clear()
+    $script:ParsedImportPreset = $null
+    $ui.PresetApplyBtn.IsEnabled = $false
+    if (-not $txt) {
+        $ui.PresetPreviewStatus.Text = ''
+        $ui.PresetPreviewBox.Visibility = 'Collapsed'
+        return
+    }
+    $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
+    $parsed = Import-ModPresetCode $txt $mods
+    if (-not $parsed.Ok) {
+        $ui.PresetPreviewStatus.Foreground = Get-Brush '#FCA5A5'
+        $ui.PresetPreviewStatus.Text = if ($parsed.Reason -eq 'crc') { T 'ws.import.bad_crc' } else { T 'ws.import.bad_code' }
+        $ui.PresetPreviewBox.Visibility = 'Collapsed'
+        return
+    }
+    $instMap = Get-WorkshopInstalledMap $vhome
+    $readyCount = 0; $dlCount = 0
+    foreach ($m in $parsed.Mods) {
+        $st = Get-WorkshopModState $m $modsHome $repo $vhome $instMap
+        if ($st.Installed) { $readyCount++ } else { $dlCount++ }
+        $row = New-Object Windows.Controls.Grid
+        $row.Margin = '0,3,0,3'
+        $row.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        $cR = New-Object Windows.Controls.ColumnDefinition; $cR.Width = 'Auto'; $row.ColumnDefinitions.Add($cR)
+        $nm = New-Text ([string]$m.name) 11.5 '#F4F7FC' -Bold
+        $nm.TextTrimming = 'CharacterEllipsis'; $nm.VerticalAlignment = 'Center'
+        [void]$row.Children.Add($nm)
+        $badge = if ($st.Installed) {
+            New-Badge (T 'ws.import.badge_ready') '#2A10B981' '#6EE7B7' '#5534D399'
+        } else {
+            New-Badge (T 'ws.import.badge_dl' ([int]$m.sizeMB)) '#3438BDF8' '#BAE6FD' '#5538BDF8'
+        }
+        [Windows.Controls.Grid]::SetColumn($badge, 1)
+        [void]$row.Children.Add($badge)
+        [void]$ui.PresetPreviewList.Children.Add($row)
+    }
+    $ui.PresetPreviewStatus.Foreground = Get-Brush '#6EE7B7'
+    $ui.PresetPreviewStatus.Text = T 'ws.import.preview_ready' $parsed.Mods.Count $readyCount $dlCount
+    $ui.PresetPreviewBox.Visibility = 'Visible'
+    $script:ParsedImportPreset = $parsed
+    $ui.PresetApplyBtn.IsEnabled = $true
+}
+function Open-PresetModal([string]$prefill = '') {
+    if (-not $ui.PresetModal) { return }
+    $ui.PresetCodeBox.Text = $prefill
+    $ui.PresetModal.Visibility = 'Visible'
+    Update-PresetPreview
+    try { [void]$ui.PresetCodeBox.Focus() } catch { }
+}
+if ($ui.WsPresetShare) {
+    $ui.WsPresetShare.Add_Click({ Invoke-Safe {
+        $mods = @(Get-WorkshopCatalog 'mod' $vhome $repo)
+        $instMap = Get-WorkshopInstalledMap $vhome
+        $activeIds = @()
+        foreach ($m in $mods) {
+            if ($m.category -eq 'core') { continue }
+            $st = Get-WorkshopModState $m $modsHome $repo $vhome $instMap
+            if ($st.Enabled) { $activeIds += [string]$m.id }
+        }
+        if (-not $activeIds.Count) {
+            Show-ActionToast (T 'ws.share.empty') '' 3.6 '#F59E0B'
+            return
+        }
+        $code = Export-ModPresetCode $activeIds
+        [Windows.Clipboard]::SetText($code)
+        Show-ActionToast (T 'ws.share.copied' $code $activeIds.Count) '' 5.0 '#34D399'
+    } })
+}
+if ($ui.WsPresetImport) {
+    $ui.WsPresetImport.Add_Click({ Invoke-Safe {
+        $clip = ''
+        try {
+            $rawClip = [Windows.Clipboard]::GetText()
+            if ($rawClip -and $rawClip.Trim() -match '(?i)^VH1-[a-z0-9._-]+-[0-9a-f]{4}$') { $clip = $rawClip.Trim() }
+        } catch { }
+        Open-PresetModal $clip
+    } })
+}
+if ($ui.PresetCodeBox) { $ui.PresetCodeBox.Add_TextChanged({ Invoke-Safe { Update-PresetPreview } }) }
+if ($ui.PresetPasteBtn) {
+    $ui.PresetPasteBtn.Add_Click({ Invoke-Safe {
+        try { $ui.PresetCodeBox.Text = ([Windows.Clipboard]::GetText()).Trim() } catch { }
+    } })
+}
+if ($ui.PresetCancelBtn) { $ui.PresetCancelBtn.Add_Click({ Close-PresetModal }) }
+if ($ui.PresetModalClose) { $ui.PresetModalClose.Add_Click({ Close-PresetModal }) }
+if ($ui.PresetApplyBtn) {
+    $ui.PresetApplyBtn.Add_Click({ Invoke-Safe {
+        if ($script:Running) {
+            [Windows.MessageBox]::Show($win, (T 'mod.running_err'), 'VICE HUB', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $parsed = $script:ParsedImportPreset
+        if (-not $parsed -or -not $parsed.Ok) { return }
+        $instMap = Get-WorkshopInstalledMap $vhome
+        $enabledNow = 0; $queued = 0
+        $enabledFiles = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($m in $parsed.Mods) {
+            $st = Get-WorkshopModState $m $modsHome $repo $vhome $instMap
+            if ($st.Installed) {
+                if ($st.CanToggle -and -not $st.Enabled) {
+                    $conflict = $false
+                    if ($m.conflictsWith) {
+                        foreach ($cf in @($m.conflictsWith)) { if ($enabledFiles.Contains([string]$cf)) { $conflict = $true; break } }
+                    }
+                    if (-not $conflict -and (Set-WorkshopModEnabled $m $modsHome $repo $vhome $true)) {
+                        $enabledNow++
+                        if ($m.primaryFile) { [void]$enabledFiles.Add((Split-Path ([string]$m.primaryFile) -Leaf)) }
+                    }
+                } elseif ($st.Enabled -and $m.primaryFile) {
+                    [void]$enabledFiles.Add((Split-Path ([string]$m.primaryFile) -Leaf))
+                }
+            } else {
+                if (Start-WorkshopInstall 'mod' $m) { $queued++ }
+            }
+        }
+        Close-PresetModal
+        $script:Pc = Get-Pc $script:GameExe $script:DarnerExe
+        Update-All
+        Show-ActionToast (T 'ws.import.applied' $enabledNow $queued) 'workshop' 4.5 '#34D399'
+    } })
+}
 if ($ui.WsUpdateAll) {
     $ui.WsUpdateAll.Add_Click({ param($s, $e) Invoke-Safe {
         $list = @($s.Tag)
@@ -9478,6 +10061,18 @@ function Save-Snapshots([string]$dir) {
     $fsT = [IO.File]::Create((Join-Path $full "launcher-$($script:LangTag)-tour.png"))
     try { $encT.Save($fsT) } finally { $fsT.Dispose() }
     Close-GuidedTour
+    # Also capture the Import Pack Modal on top of Workshop with a live decoded sample code.
+    Show-Page 'workshop'
+    $demoCode = Export-ModPresetCode @('vicetwice', 'dws', 'homestead', 'spiderman-webshooters')
+    Open-PresetModal $demoCode
+    Update-Screen
+    $bmpP = New-Object Windows.Media.Imaging.RenderTargetBitmap 1180, 720, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+    $bmpP.Render($ui.Root)
+    $encP = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $encP.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmpP))
+    $fsP = [IO.File]::Create((Join-Path $full "launcher-$($script:LangTag)-preset.png"))
+    try { $encP.Save($fsP) } finally { $fsP.Dispose() }
+    Close-PresetModal
     Show-Page 'home'
 }
 

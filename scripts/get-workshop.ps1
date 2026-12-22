@@ -658,11 +658,21 @@ try {
                     Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
                 }
             }
-            # Run ViceLiving's phone-apps installer against RunnerDir if present
-            $instPs1 = Get-ChildItem -LiteralPath $root -Recurse -Filter 'install.ps1' | Select-Object -First 1
-            if ($instPs1) {
-                Write-Output 'Installing Vice Living phone apps into VISE phone-kit...'
-                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instPs1.FullName -Runner $RunnerDir -Into mods 2>&1 | Out-Null
+            # Install Vice Living v1.16+ native VISE phone bridge directly (no interactive install.ps1 Read-Host)
+            $vlLink = Get-ChildItem -LiteralPath $root -Recurse -Filter 'ViceLivingLink.asi' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($vlLink) {
+                New-Item -ItemType Directory -Force -Path (Join-Path $RunnerDir 'plugins') | Out-Null
+                Copy-Item -LiteralPath $vlLink.FullName -Destination (Join-Path $RunnerDir 'plugins\ViceLivingLink.asi') -Force
+            }
+            $vlLuau = Get-ChildItem -LiteralPath $root -Recurse -Filter 'vice_living_phone.luau' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($vlLuau) {
+                New-Item -ItemType Directory -Force -Path (Join-Path $RunnerDir 'scripts') | Out-Null
+                Copy-Item -LiteralPath $vlLuau.FullName -Destination (Join-Path $RunnerDir 'scripts\vice_living_phone.luau') -Force
+            }
+            $oldKitApps = Join-Path $RunnerDir 'scripts\phone_kit\apps'
+            if ($vlLink -and $vlLuau -and (Test-Path -LiteralPath $oldKitApps -PathType Container)) {
+                Get-ChildItem -LiteralPath $oldKitApps -Directory -Filter 'living-*' -ErrorAction SilentlyContinue |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
             }
             Save-InstalledRecord -BaseDir $To -Kind 'mod' -Id $Id -Version $tag -Path (Join-Path $modsDir 'ViceLiving.asi')
         }

@@ -1079,7 +1079,11 @@ function Sync-WorkshopModsToEngine($eng, [string]$engineDir, [string]$modsSource
     $curFiles = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
     $preserveRe = '(?i)(\.(ini|toml|tsv|sav|db|sqlite|sqlite3|env)$|^(garage\.txt|config\.json)$)'
     $skipRe = '(?i)(\.disabled$|\.bak($|\.)|\.log$|\.before-|desktop\.ini$)'
-    $copyIfChanged = {
+    $launcherScriptRe = '(?i)\.(ps1|psm1|psd1|cs|cmd|bat)$'
+    $robo = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+    $hasRobo = Test-Path -LiteralPath $robo -PathType Leaf
+
+    $copyTracked = {
         param([string]$srcFile, [string]$relDst, [string]$bucket)
         $dstFile = Join-Path $rtDir $relDst
         $fileName = [IO.Path]::GetFileName($relDst)
@@ -1094,9 +1098,37 @@ function Sync-WorkshopModsToEngine($eng, [string]$engineDir, [string]$modsSource
         if ($needCopy) {
             $dp = Split-Path $dstFile -Parent
             if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
-            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+            [IO.File]::Copy($srcFile, $dstFile, $true)
         }
         if ($bucket -eq 'mods') { $res.ModsSynced++ } else { $res.ViseSynced++ }
+    }
+
+    $mirrorSubDir = {
+        param([string]$srcSub, [string]$dstSub, [string[]]$extraExcludeDirs, [string[]]$extraExcludeFiles)
+        if (-not (Test-Path -LiteralPath $srcSub -PathType Container)) { return }
+        if ($hasRobo) {
+            $rArgs = @($srcSub, $dstSub, '/E', '/XO', '/R:1', '/W:0', '/MT:8', '/NFL', '/NDL', '/NJH', '/NJS', '/NC', '/NS', '/NP',
+                '/XD', 'disabled', 'removed')
+            if ($extraExcludeDirs) { $rArgs += $extraExcludeDirs }
+            $rArgs += @('/XF', '*.disabled', '*.bak', '*.bak.*', '*.log', '*.before-*', 'desktop.ini')
+            if ($extraExcludeFiles) { $rArgs += $extraExcludeFiles }
+            # Preserve existing user config/save files in destination when syncing updates
+            if (Test-Path -LiteralPath $dstSub -PathType Container) {
+                $rArgs += @('*.ini', '*.toml', '*.tsv', '*.sav', '*.db', '*.sqlite', '*.sqlite3', '*.env', 'garage.txt', 'config.json')
+            }
+            & $robo @rArgs 2>&1 | Out-Null
+            return
+        }
+        $base = $srcSub.TrimEnd('\')
+        foreach ($f in @(Get-ChildItem -LiteralPath $base -Recurse -File -ErrorAction SilentlyContinue)) {
+            $rel = $f.FullName.Substring($base.Length).TrimStart('\')
+            if ($rel -match '(?i)(^|\\)(disabled|removed|tests)(\\|$)' -or $f.Name -match $skipRe) { continue }
+            $dstFile = Join-Path $dstSub $rel
+            if (($f.Name -match $preserveRe) -and (Test-Path -LiteralPath $dstFile -PathType Leaf)) { continue }
+            $dp = Split-Path $dstFile -Parent
+            if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
+            [IO.File]::Copy($f.FullName, $dstFile, $true)
+        }
     }
 
     # 1. Mirror active ViceHook / DLL mods into target engine mods\ (Darner Officiel already shares %LOCALAPPDATA%\darner\mods\)
@@ -1104,36 +1136,51 @@ function Sync-WorkshopModsToEngine($eng, [string]$engineDir, [string]$modsSource
         $dstModsRoot = Join-Path $rtDir 'mods'
         $sameMods = ([IO.Path]::GetFullPath($modsSourceDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($dstModsRoot).TrimEnd('\'))
         if (-not $sameMods) {
-            $srcBase = $modsSourceDir.TrimEnd('\')
-            foreach ($f in @(Get-ChildItem -LiteralPath $srcBase -Recurse -File -ErrorAction SilentlyContinue)) {
-                $rel = $f.FullName.Substring($srcBase.Length).TrimStart('\')
-                if ($rel -match '(?i)(^|\\)(disabled|removed)(\\|$)' -or $f.Name -match $skipRe) { continue }
-                & $copyIfChanged $f.FullName ("mods\$rel") 'mods'
+            foreach ($f in @(Get-ChildItem -LiteralPath $modsSourceDir -File -ErrorAction SilentlyContinue)) {
+                if ($f.Name -match $skipRe) { continue }
+                & $copyTracked $f.FullName ("mods\$($f.Name)") 'mods'
+            }
+            foreach ($sd in @(Get-ChildItem -LiteralPath $modsSourceDir -Directory -ErrorAction SilentlyContinue)) {
+                if ($sd.Name -match '(?i)^(disabled|removed)$') { continue }
+                & $mirrorSubDir $sd.FullName (Join-Path $dstModsRoot $sd.Name) $null $null
+                $res.ModsSynced++
             }
         }
     }
 
-    # 2. Mirror VISE runtime & active plugins/scripts if VISE is installed in VICE HUB
+    # 2. Mirror VISE runtime & active plugins/scripts (strictly excluding VICE HUB's own .ps1/.cs/tests files!)
     if ($viseSourceDir -and (Test-Path -LiteralPath (Join-Path $viseSourceDir 'vise_core.dll') -PathType Leaf)) {
         $sameVise = ([IO.Path]::GetFullPath($viseSourceDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($rtDir).TrimEnd('\'))
         if (-not $sameVise) {
             foreach ($rf in @('vise_core.dll', 'xinput1_4.dll', 'vise-bundle.json', 'vise.ini')) {
                 $sp = Join-Path $viseSourceDir $rf
-                if (Test-Path -LiteralPath $sp -PathType Leaf) { & $copyIfChanged $sp $rf 'vise' }
+                if (Test-Path -LiteralPath $sp -PathType Leaf) { & $copyTracked $sp $rf 'vise' }
             }
-            foreach ($sub in @('profiles', 'plugins', 'scripts')) {
+            $profSrc = Join-Path $viseSourceDir 'profiles'
+            if (Test-Path -LiteralPath $profSrc -PathType Container) {
+                & $mirrorSubDir $profSrc (Join-Path $rtDir 'profiles') $null $null
+            }
+            foreach ($sub in @('plugins', 'scripts')) {
                 $subSrc = Join-Path $viseSourceDir $sub
                 if (-not (Test-Path -LiteralPath $subSrc -PathType Container)) { continue }
-                foreach ($f in @(Get-ChildItem -LiteralPath $subSrc -Recurse -File -ErrorAction SilentlyContinue)) {
-                    $rel = $f.FullName.Substring($subSrc.Length).TrimStart('\')
-                    if ($rel -match '(?i)(^|\\)(disabled|removed)(\\|$)' -or $f.Name -match $skipRe) { continue }
-                    & $copyIfChanged $f.FullName ("$sub\$rel") 'vise'
+                $isScripts = ($sub -eq 'scripts')
+                foreach ($f in @(Get-ChildItem -LiteralPath $subSrc -File -ErrorAction SilentlyContinue)) {
+                    if ($f.Name -match $skipRe) { continue }
+                    if ($isScripts -and $f.Name -match $launcherScriptRe) { continue }
+                    & $copyTracked $f.FullName ("$sub\$($f.Name)") 'vise'
+                }
+                foreach ($sd in @(Get-ChildItem -LiteralPath $subSrc -Directory -ErrorAction SilentlyContinue)) {
+                    if ($sd.Name -match '(?i)^(disabled|removed)$') { continue }
+                    if ($isScripts -and $sd.Name -ieq 'tests') { continue }
+                    $exF = if ($isScripts) { @('*.ps1', '*.psm1', '*.psd1', '*.cs', '*.cmd', '*.bat') } else { $null }
+                    & $mirrorSubDir $sd.FullName (Join-Path (Join-Path $rtDir $sub) $sd.Name) $null $exF
+                    $res.ViseSynced++
                 }
             }
         }
     }
 
-    # 3. Cleanly remove files previously synced by VICE HUB that were toggled OFF or removed
+    # 3. Cleanly remove tracked mod entry files previously synced by VICE HUB that were toggled OFF or removed
     foreach ($oldRel in $prevFiles) {
         if (-not $curFiles.Contains($oldRel)) {
             $oldFull = Join-Path $rtDir $oldRel

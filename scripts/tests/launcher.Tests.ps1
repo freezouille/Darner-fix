@@ -1512,6 +1512,9 @@ Describe 'F1 restarts through the launcher' {
         Set-Content "$srcVise\vise_core.dll" 'vise-core' -Encoding ASCII
         Set-Content "$srcVise\plugins\vicetwice.asi" 'vt-bytes' -Encoding ASCII
         Set-Content "$srcVise\scripts\drug_dealer.luau" 'vh-luau' -Encoding ASCII
+        Set-Content "$srcVise\scripts\launcher.ps1" 'must-not-leak' -Encoding ASCII
+        New-Item -ItemType Directory -Force -Path "$srcVise\scripts\tests" | Out-Null
+        Set-Content "$srcVise\scripts\tests\launcher.Tests.ps1" 'must-not-leak' -Encoding ASCII
         Set-Content "$engLmb\bin\larp.exe" 'fake-exe' -Encoding ASCII
         Set-Content "$engLmb\bin\mods\ZombieMode.ini" 'language=fr' -Encoding ASCII
         Set-Content "$srcMods\ZombieMode.ini" 'language=en' -Encoding ASCII
@@ -1527,6 +1530,8 @@ Describe 'F1 restarts through the launcher' {
         (Test-Path "$engLmb\bin\vise_core.dll") | Should Be $true
         (Test-Path "$engLmb\bin\plugins\vicetwice.asi") | Should Be $true
         (Test-Path "$engLmb\bin\scripts\drug_dealer.luau") | Should Be $true
+        (Test-Path "$engLmb\bin\scripts\launcher.ps1") | Should Be $false
+        (Test-Path "$engLmb\bin\scripts\tests\launcher.Tests.ps1") | Should Be $false
         ((Get-Content "$engLmb\bin\mods\ZombieMode.ini" -Raw).Trim()) | Should Be 'language=fr'
         # Toggle mod OFF in source -> next sync removes it cleanly from target engine!
         Move-Item "$srcMods\DynamicWeatherSeasons.asi" "$srcMods\DynamicWeatherSeasons.asi.disabled" -Force

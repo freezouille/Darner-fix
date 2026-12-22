@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-21",
+  "updated": "2026-12-22",
   "engines": [
     {
       "id": "darner-liquid",
@@ -10,8 +10,8 @@
       "minVramMB": 10000,
       "recommendedFor": "RTX 12-16+ Go VRAM (DLSS Qualité, RT Matériel, RR, FG 2x, Online F1 + 36 PRs)",
       "recommendedForEn": "RTX 12-16+ GB VRAM (DLSS Quality, Hardware RT, RR, FG 2x, F1 Online + 36 PRs)",
-      "summaryFr": "Build maison optimisée (v2026.12.22-opti8, base Darner main + VODKA 0.7.5) : priorités threads +3,4 % FPS (#1177), miroirs & maquillage (#1168), téléphone lisible sans RT (#1160), fix crash spawn trainer, menu Online F1 (#1174), GPU upload heaps (#1169), pause FG Alt-Tab (#1171) et vitres RR.",
-      "summaryEn": "Curated Darner build (v2026.12.22-opti8, Darner main + VODKA 0.7.5): +3.4% FPS thread priority cap (#1177), mirror makeup fix (#1168), indoor phone readability with RT off (#1160), trainer spawn crash fix, full F1 Online menu (#1174), GPU upload heaps (#1169), and RR/FG fixes.",
+      "summaryFr": "Build maison optimisée (v2026.12.22-opti9, base Darner v2026.12.22.01) : +14 % FPS NVIDIA (5 passes éclairage/ombres + root constants), -0,7 Go VRAM (compactage auto), Reverse ReBAR, eau AMD 64-lane, pause FG Alt-Tab (#1171), F3 multithread (#1176) et Online F1 (#1174).",
+      "summaryEn": "Curated Darner build (v2026.12.22-opti9, Darner v2026.12.22.01 base): +14% NVIDIA FPS (5 faster lighting/shadow passes + root constants), -0.7 GB VRAM (auto heap compaction), Reverse ReBAR, AMD 64-lane water fix, FG Alt-Tab pause (#1171), threaded F3 (#1176), and F1 Online (#1174).",
       "provider": "github",
       "repo": "freezouille/Darner-fix",
       "releaseTag": "latest-liquid",
@@ -21,7 +21,7 @@
       "launchMode": "liquid-native",
       "url": "https://github.com/freezouille/Darner-fix/releases/tag/latest-liquid",
       "feedUrl": "https://github.com/freezouille/Darner-fix/releases.atom",
-      "sizeMB": 50
+      "sizeMB": 43
     },
     {
       "id": "darner-official",
@@ -98,16 +98,16 @@
       "recommendedForEn": "NVIDIA RTX 8-16 GB / DDR4 rigs (high-FPS 1080p/1440p)",
       "summaryFr": "Moteur Windows D3D12 très rapide avec son launcher dédié, pré-compilation des shaders et excellente tenue sur cartes 8-12 Go VRAM.",
       "summaryEn": "High-performance Windows D3D12 runtime with desktop launcher, shader precompile, and strong 8-12 GB VRAM scaling.",
-      "provider": "github",
-      "repo": "skuza-oss/vodka",
+      "provider": "gtahub",
+      "repo": "github/skuza-oss--vodka",
       "releaseTag": "latest",
       "assetPattern": "^vodka-win64\\.zip$",
       "installType": "engine-zip",
       "launchExe": "vodka-launcher.exe",
       "fallbackExe": "vodka.exe",
       "launchMode": "gui-launcher",
-      "url": "https://github.com/skuza-oss/vodka/releases",
-      "feedUrl": "https://github.com/skuza-oss/vodka/releases.atom",
+      "url": "https://git.gtahub.st/github/skuza-oss--vodka/releases",
+      "feedUrl": "https://git.gtahub.st/github/skuza-oss--vodka/releases.rss",
       "sizeMB": 25
     },
     {
@@ -120,17 +120,17 @@
       "recommendedForEn": "AMD Radeon RX 6000 / 7000 / 9000 (RDNA 2/3/4 + FSR 3.1/4)",
       "summaryFr": "Moteur VODKA adapté spécialement pour les cartes AMD Radeon (correctifs graphiques RDNA, binaire Zen 5 auto, shaders dédiés).",
       "summaryEn": "VODKA fork tuned for AMD Radeon GPUs (RDNA fixes, automatic Zen 5 binary, dedicated shaders).",
-      "provider": "github",
-      "repo": "VGLALALA/vodka-rdna",
+      "provider": "gtahub",
+      "repo": "github/VGLALALA--vodka-rdna",
       "releaseTag": "latest",
       "assetPattern": "^vodka-rdna-win64\\.zip$",
       "installType": "engine-zip",
       "launchExe": "vodka-launcher.exe",
       "fallbackExe": "vodka.exe",
       "launchMode": "gui-launcher",
-      "url": "https://github.com/VGLALALA/vodka-rdna/releases",
-      "feedUrl": "https://github.com/VGLALALA/vodka-rdna/releases.atom",
-      "sizeMB": 22
+      "url": "https://git.gtahub.st/github/VGLALALA--vodka-rdna/releases",
+      "feedUrl": "https://git.gtahub.st/github/VGLALALA--vodka-rdna/releases.rss",
+      "sizeMB": 25
     },
     {
       "id": "vodka-legacy",

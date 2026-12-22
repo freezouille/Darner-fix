@@ -14,7 +14,7 @@ $wanted = 'Get-IntOr', 'Get-RtxGeneration','Test-DlssPossible', 'Get-AutoProfile
     'Get-ExtraSwitches', 'Get-PreloadKey', 'Get-Packs', 'Get-Workers', 'Get-TextureRoom', 'Get-RunEnvironment', 'Get-Plan', 'Format-Command',
     'Save-NamedConfig', 'Use-NamedConfig', 'Remove-NamedConfig', 'Get-BuiltinPresets', 'Get-RunAnalysis', 'Format-Num', 'Format-Analysis', 'Update-FromRun', 'ConvertTo-Double', 'Get-Median', 'ConvertFrom-NvProfileStatus', 'Get-NvHeapMB',
     'ConvertFrom-MenuItems', 'Test-MenuRows', 'Read-RestartWord', 'Get-ShaderCacheParts', 'Get-ProfileRows', 'Get-Channel',
-    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-ModPresetShortMap', 'Get-PresetCrc4', 'Export-ModPresetCode', 'Import-ModPresetCode', 'Get-PowerPlanName', 'Format-SceneLabel', 'Format-TrackLabel', 'Get-ThemeDir', 'Get-ThemeTracks', 'Get-SceneMood', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
+    'Test-File', 'Find-Dlss5', 'Find-Sdl3', 'Get-DarnerModsDir', 'Get-FeaturedMods', 'Find-Homestead', 'Find-SameSky', 'Get-InstalledMods', 'Set-ModEnabled', 'Find-WorkshopToolFile', 'Resolve-WorkshopModPaths', 'Get-WorkshopModState', 'Set-WorkshopModEnabled', 'Get-EngineRuntimeDir', 'Resolve-EngineDirectExe', 'Test-EngineReadyForDirectLaunch', 'Sync-WorkshopModsToEngine', 'Get-FullscreenCanvasWidth', 'Get-DstorageCacheDir', 'Get-CrashDiagnosis', 'Invoke-WorkshopModPreset', 'Get-ModPresetShortMap', 'Get-PresetCrc4', 'Export-ModPresetCode', 'Import-ModPresetCode', 'Get-PowerPlanName', 'Format-SceneLabel', 'Format-TrackLabel', 'Get-ThemeDir', 'Get-ThemeTracks', 'Get-SceneMood', 'Test-GameFolder', 'Test-GameRpfPack', 'Get-RecommendedEngineId', 'Get-WorkshopCatalog', 'Normalize-VersionTag', 'Get-LatestFeedEntry', 'Get-LatestFeedVersion', 'Test-WorkshopItemHasUpdate', 'Parse-UpdateCheckLine', 'Export-SupportZip', 'Get-GuidedTourSteps', 'Find-Darner', 'Get-RunLogs'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -1500,6 +1500,39 @@ Describe 'F1 restarts through the launcher' {
         $decBad.Ok | Should Be $false
         $decBad.Reason | Should Be 'crc'
         (Import-ModPresetCode 'not-a-code' $allMods).Ok | Should Be $false
+
+        # Multi-engine unified Hub: Sync-WorkshopModsToEngine + bin/ resolution + preserve .ini + clean removal
+        $syncRoot = Join-Path $dir 'sync-test'
+        $srcMods  = Join-Path $syncRoot 'src-mods'
+        $srcVise  = Join-Path $syncRoot 'src-vise'
+        $engLmb   = Join-Path $syncRoot 'eng-lmb'
+        New-Item -ItemType Directory -Force -Path $srcMods, "$srcVise\plugins", "$srcVise\scripts", "$engLmb\bin\mods" | Out-Null
+        Set-Content "$srcMods\DynamicWeatherSeasons.asi" 'dws-bytes' -Encoding ASCII
+        Set-Content "$srcMods\SameSky.asi.disabled" 'disabled-bytes' -Encoding ASCII
+        Set-Content "$srcVise\vise_core.dll" 'vise-core' -Encoding ASCII
+        Set-Content "$srcVise\plugins\vicetwice.asi" 'vt-bytes' -Encoding ASCII
+        Set-Content "$srcVise\scripts\drug_dealer.luau" 'vh-luau' -Encoding ASCII
+        Set-Content "$engLmb\bin\larp.exe" 'fake-exe' -Encoding ASCII
+        Set-Content "$engLmb\bin\mods\ZombieMode.ini" 'language=fr' -Encoding ASCII
+        Set-Content "$srcMods\ZombieMode.ini" 'language=en' -Encoding ASCII
+        $lmbObj = [pscustomobject]@{ id = 'larp-more-better'; category = 'engine'; installType = 'engine-zip'; launchMode = 'gui-launcher'; fallbackExe = 'larp.exe' }
+        (Get-EngineRuntimeDir $lmbObj $engLmb) | Should Be "$engLmb\bin"
+        (Resolve-EngineDirectExe $lmbObj $engLmb) | Should Be "$engLmb\bin\larp.exe"
+        (Test-EngineReadyForDirectLaunch $lmbObj $engLmb) | Should Be $false
+        Set-Content "$engLmb\lmb.toml" '# ok' -Encoding ASCII
+        (Test-EngineReadyForDirectLaunch $lmbObj $engLmb) | Should Be $true
+        $sr1 = Sync-WorkshopModsToEngine $lmbObj $engLmb $srcMods $srcVise
+        (Test-Path "$engLmb\bin\mods\DynamicWeatherSeasons.asi") | Should Be $true
+        (Test-Path "$engLmb\bin\mods\SameSky.asi.disabled") | Should Be $false
+        (Test-Path "$engLmb\bin\vise_core.dll") | Should Be $true
+        (Test-Path "$engLmb\bin\plugins\vicetwice.asi") | Should Be $true
+        (Test-Path "$engLmb\bin\scripts\drug_dealer.luau") | Should Be $true
+        ((Get-Content "$engLmb\bin\mods\ZombieMode.ini" -Raw).Trim()) | Should Be 'language=fr'
+        # Toggle mod OFF in source -> next sync removes it cleanly from target engine!
+        Move-Item "$srcMods\DynamicWeatherSeasons.asi" "$srcMods\DynamicWeatherSeasons.asi.disabled" -Force
+        $sr2 = Sync-WorkshopModsToEngine $lmbObj $engLmb $srcMods $srcVise
+        (Test-Path "$engLmb\bin\mods\DynamicWeatherSeasons.asi") | Should Be $false
+        ($sr2.Removed -ge 1) | Should Be $true
 
         # 5. Every static T '...' and Uid="..." key in launcher.ps1 exists in both FR and EN locales
         $lSrc = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\launcher.ps1') -Raw -Encoding UTF8

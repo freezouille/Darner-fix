@@ -145,7 +145,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; musicTrack = ''; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @() }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; musicTrack = ''; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @(); activeEngine = 'darner-liquid' }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -1020,6 +1020,133 @@ function Get-EngineInstallState($eng, [string]$baseDir, [string]$runnerDir, $ins
         if (Test-Path -LiteralPath $fb -PathType Leaf) { $exe = $fb }
     }
     @{ Installed = (Test-Path -LiteralPath $exe -PathType Leaf); Exe = $exe; Dir = $dir; Version = $ver }
+}
+
+function Get-EngineRuntimeDir($eng, [string]$engineDir) {
+    if (-not $eng -or -not $engineDir) { return $engineDir }
+    if ([string]$eng.id -eq 'larp-more-better') {
+        $binDir = Join-Path $engineDir 'bin'
+        if (Test-Path -LiteralPath $binDir -PathType Container) { return $binDir }
+    }
+    $engineDir
+}
+
+function Resolve-EngineDirectExe($eng, [string]$engineDir) {
+    if (-not $eng -or -not $engineDir) { return '' }
+    $rtDir = Get-EngineRuntimeDir $eng $engineDir
+    $cands = @()
+    if ([string]$eng.id -eq 'larp-more-better') {
+        $cands += @((Join-Path $rtDir 'larp.exe'), (Join-Path $rtDir 'larp-znver5.exe'))
+    } elseif ($eng.fallbackExe) {
+        $cands += (Join-Path $rtDir ([string]$eng.fallbackExe))
+    } elseif ($eng.launchMode -eq 'darner-cli' -and $eng.launchExe) {
+        $cands += (Join-Path $rtDir ([string]$eng.launchExe))
+    }
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
+    }
+    ''
+}
+
+function Test-EngineReadyForDirectLaunch($eng, [string]$engineDir) {
+    if (-not $eng -or -not $engineDir) { return $false }
+    $direct = Resolve-EngineDirectExe $eng $engineDir
+    if (-not $direct) { return $false }
+    if ([string]$eng.launchMode -eq 'darner-cli') { return $true }
+    $rtDir = Get-EngineRuntimeDir $eng $engineDir
+    foreach ($marker in @('settings.ini', 'lmb.toml', 'launcher.json', 'D3D12', 'dlss', 'streamline', 'fsr')) {
+        if ((Test-Path -LiteralPath (Join-Path $engineDir $marker)) -or (Test-Path -LiteralPath (Join-Path $rtDir $marker))) {
+            return $true
+        }
+    }
+    $false
+}
+
+function Sync-WorkshopModsToEngine($eng, [string]$engineDir, [string]$modsSourceDir, [string]$viseSourceDir) {
+    $res = @{ ModsSynced = 0; ViseSynced = 0; Removed = 0; TargetDir = '' }
+    if (-not $eng -or [string]$eng.id -eq 'darner-liquid' -or [string]$eng.category -eq 'tool' -or [string]$eng.installType -eq 'linux-only') { return $res }
+    if (-not $engineDir -or -not (Test-Path -LiteralPath $engineDir -PathType Container)) { return $res }
+    $rtDir = Get-EngineRuntimeDir $eng $engineDir
+    $res.TargetDir = $rtDir
+    $manifestPath = Join-Path $rtDir '.vicehub-modsync.json'
+    $prevFiles = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try {
+            $oldObj = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            foreach ($p in @($oldObj.files)) { if ($p) { [void]$prevFiles.Add([string]$p) } }
+        } catch { }
+    }
+    $curFiles = New-Object Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+    $preserveRe = '(?i)(\.(ini|toml|tsv|sav|db|sqlite|sqlite3|env)$|^(garage\.txt|config\.json)$)'
+    $skipRe = '(?i)(\.disabled$|\.bak($|\.)|\.log$|\.before-|desktop\.ini$)'
+    $copyIfChanged = {
+        param([string]$srcFile, [string]$relDst, [string]$bucket)
+        $dstFile = Join-Path $rtDir $relDst
+        $fileName = [IO.Path]::GetFileName($relDst)
+        if (($fileName -match $preserveRe) -and (Test-Path -LiteralPath $dstFile -PathType Leaf)) { return }
+        [void]$curFiles.Add($relDst)
+        $needCopy = $true
+        if (Test-Path -LiteralPath $dstFile -PathType Leaf) {
+            $si = Get-Item -LiteralPath $srcFile -ErrorAction SilentlyContinue
+            $di = Get-Item -LiteralPath $dstFile -ErrorAction SilentlyContinue
+            if ($si -and $di -and $si.Length -eq $di.Length -and $si.LastWriteTimeUtc -eq $di.LastWriteTimeUtc) { $needCopy = $false }
+        }
+        if ($needCopy) {
+            $dp = Split-Path $dstFile -Parent
+            if ($dp) { New-Item -ItemType Directory -Force -Path $dp | Out-Null }
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        }
+        if ($bucket -eq 'mods') { $res.ModsSynced++ } else { $res.ViseSynced++ }
+    }
+
+    # 1. Mirror active ViceHook / DLL mods into target engine mods\ (Darner Officiel already shares %LOCALAPPDATA%\darner\mods\)
+    if ([string]$eng.id -ne 'darner-official' -and $modsSourceDir -and (Test-Path -LiteralPath $modsSourceDir -PathType Container)) {
+        $dstModsRoot = Join-Path $rtDir 'mods'
+        $sameMods = ([IO.Path]::GetFullPath($modsSourceDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($dstModsRoot).TrimEnd('\'))
+        if (-not $sameMods) {
+            $srcBase = $modsSourceDir.TrimEnd('\')
+            foreach ($f in @(Get-ChildItem -LiteralPath $srcBase -Recurse -File -ErrorAction SilentlyContinue)) {
+                $rel = $f.FullName.Substring($srcBase.Length).TrimStart('\')
+                if ($rel -match '(?i)(^|\\)(disabled|removed)(\\|$)' -or $f.Name -match $skipRe) { continue }
+                & $copyIfChanged $f.FullName ("mods\$rel") 'mods'
+            }
+        }
+    }
+
+    # 2. Mirror VISE runtime & active plugins/scripts if VISE is installed in VICE HUB
+    if ($viseSourceDir -and (Test-Path -LiteralPath (Join-Path $viseSourceDir 'vise_core.dll') -PathType Leaf)) {
+        $sameVise = ([IO.Path]::GetFullPath($viseSourceDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($rtDir).TrimEnd('\'))
+        if (-not $sameVise) {
+            foreach ($rf in @('vise_core.dll', 'xinput1_4.dll', 'vise-bundle.json', 'vise.ini')) {
+                $sp = Join-Path $viseSourceDir $rf
+                if (Test-Path -LiteralPath $sp -PathType Leaf) { & $copyIfChanged $sp $rf 'vise' }
+            }
+            foreach ($sub in @('profiles', 'plugins', 'scripts')) {
+                $subSrc = Join-Path $viseSourceDir $sub
+                if (-not (Test-Path -LiteralPath $subSrc -PathType Container)) { continue }
+                foreach ($f in @(Get-ChildItem -LiteralPath $subSrc -Recurse -File -ErrorAction SilentlyContinue)) {
+                    $rel = $f.FullName.Substring($subSrc.Length).TrimStart('\')
+                    if ($rel -match '(?i)(^|\\)(disabled|removed)(\\|$)' -or $f.Name -match $skipRe) { continue }
+                    & $copyIfChanged $f.FullName ("$sub\$rel") 'vise'
+                }
+            }
+        }
+    }
+
+    # 3. Cleanly remove files previously synced by VICE HUB that were toggled OFF or removed
+    foreach ($oldRel in $prevFiles) {
+        if (-not $curFiles.Contains($oldRel)) {
+            $oldFull = Join-Path $rtDir $oldRel
+            if (Test-Path -LiteralPath $oldFull -PathType Leaf) {
+                try { Remove-Item -LiteralPath $oldFull -Force; $res.Removed++ } catch { }
+            }
+        }
+    }
+    try {
+        $mJson = (@{ updatedAt = (Get-Date).ToUniversalTime().ToString('o'); files = @($curFiles | Sort-Object) } | ConvertTo-Json -Depth 3)
+        [IO.File]::WriteAllText($manifestPath, $mJson, [Text.UTF8Encoding]::new($false))
+    } catch { }
+    $res
 }
 
 function Normalize-VersionTag([string]$v) {
@@ -3629,15 +3756,24 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                     </StackPanel>
                   </StackPanel>
                 </Border>
-                <Border x:Name="HeroProfilePill" HorizontalAlignment="Left" CornerRadius="11" Padding="11,5" Background="#880B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,0,11" Cursor="Hand">
-                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Width="6" Height="6" Margin="0,0,8,0">
-                      <Ellipse.Fill><SolidColorBrush x:Name="HeroProfileDotBrush" Color="#FF6B95"/></Ellipse.Fill>
-                    </Ellipse>
-                    <TextBlock x:Name="HeroSummary" Text="Series X  |  1440p  |  DLSS  |  FG 2X" FontSize="11" FontWeight="SemiBold" Foreground="#EFF4FC"/>
-                    <TextBlock Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="9" Foreground="#A8B5CC" VerticalAlignment="Center" Margin="8,1,0,0"/>
-                  </StackPanel>
-                </Border>
+                <WrapPanel HorizontalAlignment="Left" Margin="0,0,0,11">
+                  <Border x:Name="HeroProfilePill" HorizontalAlignment="Left" CornerRadius="11" Padding="11,5" Background="#880B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Margin="0,0,7,0" Cursor="Hand">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                      <Ellipse Width="6" Height="6" Margin="0,0,8,0">
+                        <Ellipse.Fill><SolidColorBrush x:Name="HeroProfileDotBrush" Color="#FF6B95"/></Ellipse.Fill>
+                      </Ellipse>
+                      <TextBlock x:Name="HeroSummary" Text="Series X  |  1440p  |  DLSS  |  FG 2X" FontSize="11" FontWeight="SemiBold" Foreground="#EFF4FC"/>
+                      <TextBlock Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="9" Foreground="#A8B5CC" VerticalAlignment="Center" Margin="8,1,0,0"/>
+                    </StackPanel>
+                  </Border>
+                  <Border x:Name="HeroEnginePill" HorizontalAlignment="Left" CornerRadius="11" Padding="10,5" Background="#880B0F1A" BorderBrush="{StaticResource GlassRim}" BorderThickness="1" Cursor="Hand">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                      <TextBlock Text="&#xE950;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" Foreground="#38BDF8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                      <TextBlock x:Name="HeroEngineText" Text="Darner Liquid" FontSize="11" FontWeight="SemiBold" Foreground="#E4ECF8"/>
+                      <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8" Foreground="#A8B5CC" VerticalAlignment="Center" Margin="6,1,0,0"/>
+                    </StackPanel>
+                  </Border>
+                </WrapPanel>
                 <StackPanel Orientation="Horizontal">
                   <Grid Width="264" Height="54">
                     <Border x:Name="PlayAura" Margin="-4" CornerRadius="30" Background="{StaticResource Accent}" Opacity="0.22" IsHitTestVisible="False">
@@ -6993,7 +7129,9 @@ function Start-LaunchSequence([switch]$Preview) {
     if ($script:Launching) { return }
     if (-not $Preview) {
         if ($script:Running) { return }
-        if (-not $script:GameExe -or -not $script:DarnerExe -or $script:Install) { Start-Game; return }
+        $actEng = Get-ActiveEngineInfo
+        $needLocalDarner = (-not $actEng -or $actEng.Id -eq 'darner-liquid')
+        if (-not $script:GameExe -or ($needLocalDarner -and -not $script:DarnerExe) -or $script:Install) { Start-Game; return }
         if (@(Get-DarnerProcesses | Where-Object { $_.Kind -eq 'game' -and -not $_.LeftBehind }).Count) { Start-Game; return }
     }
     if ($Snapshot) {
@@ -7456,6 +7594,13 @@ function Update-Home {
         if ($p.fg -ge 2) { $tags += "FG $($p.fg)X" }
         if ($p.rt -ne 'off') { $tags += ('RT ' + (T "rt.$($p.rt)")) }
         $ui.HeroSummary.Text = $tags -join '  |  '
+    }
+    if ($ui.HeroEngineText) {
+        $actInfo = Get-ActiveEngineInfo
+        $ui.HeroEngineText.Text = if ($actInfo) { $actInfo.ShortName } else { 'Darner Liquid' }
+        if ($ui.HeroEnginePill) {
+            $ui.HeroEnginePill.ToolTip = if ($actInfo -and $actInfo.Id -ne 'darner-liquid') { T 'home.engine_tip_ext' $actInfo.ShortName } else { T 'home.engine_tip' }
+        }
     }
     $parts = @()
     if ($script:GameSizeGB) { $parts += T 'home.info_size' $script:GameSizeGB }
@@ -8580,18 +8725,77 @@ function Update-Workshop {
     }
 }
 
-function Start-ExternalEngine($eng, $st) {
+function Get-ActiveEngineInfo {
+    $engines = @(Get-WorkshopCatalog 'engine' $vhome $repo | Where-Object { $_.category -eq 'engine' -and $_.installType -ne 'linux-only' })
+    $instMap = Get-WorkshopInstalledMap $vhome
+    $wantId = if ($script:State -and $script:State.activeEngine) { [string]$script:State.activeEngine } else { 'darner-liquid' }
+    $pick = $engines | Where-Object { $_.id -eq $wantId } | Select-Object -First 1
+    if ($pick) {
+        $st = Get-EngineInstallState $pick $vhome $repo $instMap
+        if ($st.Installed -or $pick.id -eq 'darner-liquid') {
+            return @{ Id = [string]$pick.id; Eng = $pick; State = $st; ShortName = (([string]$pick.name -replace '\s*\(.*$', '').Trim()) }
+        }
+    }
+    $fallback = $engines | Where-Object { $_.id -eq 'darner-liquid' } | Select-Object -First 1
+    $fst = if ($fallback) { Get-EngineInstallState $fallback $vhome $repo $instMap } else { @{ Installed = [bool]$script:DarnerExe; Exe = $script:DarnerExe; Dir = $repo; Version = '' } }
+    @{ Id = 'darner-liquid'; Eng = $fallback; State = $fst; ShortName = 'Darner Liquid' }
+}
+
+function Set-ActiveEngine([string]$engId) {
+    if (-not $engId) { return }
+    $script:State.activeEngine = $engId
+    Save-State
+    $info = Get-ActiveEngineInfo
+    if ($info -and $info.Id -ne 'darner-liquid' -and $info.State.Installed) {
+        $sr = Sync-WorkshopModsToEngine $info.Eng $info.State.Dir $modsHome $repo
+        Show-ActionToast (T 'eng.toast_active_synced' $info.ShortName ($sr.ModsSynced + $sr.ViseSynced))
+    } elseif ($info) {
+        Show-ActionToast (T 'eng.toast_active' $info.ShortName)
+    }
+    Update-Home
+    Update-Engines
+}
+
+function Start-ExternalEngine($eng, $st, [switch]$OpenConfig, [switch]$FromPlay) {
     if (-not $eng) { return }
     if ($eng.launchMode -eq 'liquid-native') {
         Show-Page 'home'
-        Start-Game
+        if ($FromPlay) { Start-Game } else { Start-LaunchSequence }
         return
     }
     if (-not $st -or -not $st.Installed -or -not (Test-Path -LiteralPath $st.Exe -PathType Leaf)) {
         [void](Start-WorkshopInstall 'engine' $eng)
         return
     }
+    $shortName = (([string]$eng.name -replace '\s*\(.*$', '').Trim())
+    $syncRes = $null
+    if ($eng.category -eq 'engine' -and $eng.installType -ne 'linux-only') {
+        $syncRes = Sync-WorkshopModsToEngine $eng $st.Dir $modsHome $repo
+    }
     try {
+        $directExe = if (-not $OpenConfig -and $eng.category -eq 'engine' -and $script:GameExe -and (Test-EngineReadyForDirectLaunch $eng $st.Dir)) { Resolve-EngineDirectExe $eng $st.Dir } else { '' }
+        if ($directExe) {
+            $rtDir = Get-EngineRuntimeDir $eng $st.Dir
+            $console = if ($script:Plan -and $script:Plan.Profile -and $script:Plan.Profile.console -eq 'series-s') { 'series-s' } else { 'series-x' }
+            $argLine = "run `"$($script:GameExe)`" --execute --console $console"
+            $savedModsEnv = [Environment]::GetEnvironmentVariable('LARP_MODS_DIR', 'Process')
+            try {
+                if ($eng.id -ne 'darner-official' -and (Test-Path -LiteralPath (Join-Path $rtDir 'mods') -PathType Container)) {
+                    Set-EnvValue 'LARP_MODS_DIR' (Join-Path $rtDir 'mods')
+                }
+                $proc = Start-Process -FilePath $directExe -ArgumentList $argLine -WorkingDirectory $rtDir -PassThru
+            } finally {
+                Set-EnvValue 'LARP_MODS_DIR' $savedModsEnv
+            }
+            $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $false; Key = $null; Gone = 0; External = $true; EngineName = $shortName }
+            Set-HeroPaused $true
+            Sync-DiscordPresence
+            Update-DiscordUi
+            $ui.HomeStatus.Text = T 'play.started_engine' $shortName
+            $script:StatusHeld = $true
+            Update-Home
+            return
+        }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $st.Exe
         $psi.WorkingDirectory = $st.Dir
@@ -8600,6 +8804,9 @@ function Start-ExternalEngine($eng, $st) {
             $psi.Arguments = "run `"$($script:GameExe)`" --execute --console series-x"
         }
         [void][System.Diagnostics.Process]::Start($psi)
+        if ($syncRes -and ($syncRes.ModsSynced + $syncRes.ViseSynced) -gt 0 -and -not $OpenConfig) {
+            Show-ActionToast (T 'eng.toast_setup_synced' $shortName)
+        }
     } catch {
         Show-Message (T 'eng.launch_err' $_.Exception.Message) 'Warning'
     }
@@ -8697,13 +8904,15 @@ function Update-Engines {
         $left = New-Object Windows.Controls.StackPanel
         [Windows.Controls.Grid]::SetColumn($left, 1)
         $isLinuxOnly = ([string]$eng.installType -eq 'linux-only')
+        $activeEngId = (Get-ActiveEngineInfo).Id
+        $isActiveEng = ([string]$eng.id -eq $activeEngId)
         $hdr = New-Object Windows.Controls.WrapPanel
         [void]$hdr.Children.Add((New-Text ([string]$eng.name) 13.5 '#FFFFFF' -Bold))
         if ($isRec) { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.rec') '#44F43F7A' '#FFD1DC' '#88FF6B95')) }
         if ($isLinuxOnly) { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.linux_only') '#40F59E0B' '#FDE68A' '#77FBBF24')) }
         if ($eng.category -eq 'tool') { [void]$hdr.Children.Add((New-Badge (T 'eng.badge.tool') '#3038BDF8' '#BAE6FD' '#5538BDF8')) }
         if (-not $isLinuxOnly -and $st.Installed) {
-            $bLbl = if ($eng.installType -eq 'darner-root') { T 'eng.badge.active' } elseif ($st.Version) { T 'ws.badge.uptodate' $st.Version } else { T 'eng.badge.installed' }
+            $bLbl = if ($isActiveEng) { T 'eng.badge.active' } elseif ($st.Version) { T 'ws.badge.uptodate' $st.Version } else { T 'eng.badge.installed' }
             [void]$hdr.Children.Add((New-Badge $bLbl '#2A10B981' '#6EE7B7' '#5534D399'))
             if ($hasUpdate) { [void]$hdr.Children.Add((New-Badge (T 'ws.badge.update_avail' $latestVer) '#48F43F7A' '#FFD1DC' '#88FF6B95')) }
         } elseif ($latestVer) {
@@ -8735,6 +8944,22 @@ function Update-Engines {
                 $launchBtn.Tag = @{ Eng = $eng; St = $st }
                 $launchBtn.Add_Click({ param($s, $e) Invoke-Safe { Start-ExternalEngine $s.Tag.Eng $s.Tag.St } })
                 [void]$right.Children.Add($launchBtn)
+
+                if ($eng.category -eq 'engine' -and -not $isActiveEng) {
+                    $defBtn = New-Object Windows.Controls.Button
+                    $defBtn.Style = $win.FindResource('Ghost'); $defBtn.Content = T 'eng.btn.set_default'; $defBtn.Margin = '0,0,6,0'
+                    $defBtn.Tag = [string]$eng.id
+                    $defBtn.Add_Click({ param($s, $e) Invoke-Safe { Set-ActiveEngine ([string]$s.Tag) } })
+                    [void]$right.Children.Add($defBtn)
+                }
+
+                if ($eng.launchMode -eq 'gui-launcher') {
+                    $cfgBtn = New-Object Windows.Controls.Button
+                    $cfgBtn.Style = $win.FindResource('Ghost'); $cfgBtn.Content = T 'eng.btn.config'; $cfgBtn.Margin = '0,0,6,0'
+                    $cfgBtn.Tag = @{ Eng = $eng; St = $st }
+                    $cfgBtn.Add_Click({ param($s, $e) Invoke-Safe { Start-ExternalEngine $s.Tag.Eng $s.Tag.St -OpenConfig } })
+                    [void]$right.Children.Add($cfgBtn)
+                }
             }
 
             $instBtn = New-Object Windows.Controls.Button
@@ -9171,6 +9396,11 @@ function Close-HeavyApps {
 function Start-Game([switch]$NoAsk) {
     if ($script:Running) { return }
     if (-not $script:GameExe) { Show-Message (T 'home.status_nogame') 'Warning'; Show-Page 'system'; return }
+    $actInfo = Get-ActiveEngineInfo
+    if ($actInfo -and $actInfo.Id -ne 'darner-liquid') {
+        Start-ExternalEngine $actInfo.Eng $actInfo.State -FromPlay
+        return
+    }
     $gameCheck = Test-GameFolder $script:GameExe
     if (-not $gameCheck.Ok) {
         $ansGame = [Windows.MessageBox]::Show($win, (T 'play.game_incomplete' ($gameCheck.Missing -join ', ')), 'Launcher GTA VI', 'YesNo', 'Warning')
@@ -9259,6 +9489,23 @@ function Start-Game([switch]$NoAsk) {
 function Watch-Game {
     $r = $script:Running
     if (-not $r) { return }
+    if ($r.External) {
+        $alive = $false
+        try { if ($r.Proc -and -not $r.Proc.HasExited) { $alive = $true } } catch { }
+        if ($alive) { $r.Gone = 0; return }
+        $r.Gone++
+        if ($r.Gone -lt 2) { return }
+        $script:Running = $null
+        $script:Launching = $false
+        Set-HeroPaused $false
+        Update-All
+        Sync-DiscordPresence
+        Update-DiscordUi
+        $ui.HomeStatus.Text = T 'play.done'
+        $script:StatusHeld = $true
+        try { [void]$win.Activate() } catch { }
+        return
+    }
     $mine = @(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $script:DarnerExe -and $_.StartTime -ge $r.Started.AddSeconds(-2) } catch { $false } })
     if ($mine.Count) { $r.Gone = 0; return }
     $r.Gone++
@@ -9333,6 +9580,25 @@ if ($ui.HeroProfilePill) {
     $ui.HeroProfilePill.Add_MouseEnter({ $ui.HeroProfilePill.BorderBrush = $rimS; $ui.HeroProfilePill.Background = Get-Brush '#AA141B2E' }.GetNewClosure())
     $ui.HeroProfilePill.Add_MouseLeave({ $ui.HeroProfilePill.BorderBrush = $rimN; $ui.HeroProfilePill.Background = Get-Brush '#880B0F1A' }.GetNewClosure())
     $ui.HeroProfilePill.Add_MouseLeftButtonUp({ Show-Page 'settings' })
+}
+if ($ui.HeroEnginePill) {
+    $rimN2 = $win.FindResource('GlassRim')
+    $rimS2 = $win.FindResource('GlassRimStrong')
+    $ui.HeroEnginePill.Add_MouseEnter({ $ui.HeroEnginePill.BorderBrush = $rimS2; $ui.HeroEnginePill.Background = Get-Brush '#AA141B2E' }.GetNewClosure())
+    $ui.HeroEnginePill.Add_MouseLeave({ $ui.HeroEnginePill.BorderBrush = $rimN2; $ui.HeroEnginePill.Background = Get-Brush '#880B0F1A' }.GetNewClosure())
+    $ui.HeroEnginePill.Add_MouseLeftButtonUp({
+        Invoke-Safe {
+            $engs = @(Get-WorkshopCatalog 'engine' $vhome $repo | Where-Object { $_.category -eq 'engine' -and $_.installType -ne 'linux-only' })
+            $instMap = Get-WorkshopInstalledMap $vhome
+            $ready = @($engs | Where-Object { (Get-EngineInstallState $_ $vhome $repo $instMap).Installed })
+            if ($ready.Count -le 1) { Show-Page 'engines'; return }
+            $curId = (Get-ActiveEngineInfo).Id
+            $idx = -1
+            for ($i = 0; $i -lt $ready.Count; $i++) { if ($ready[$i].id -eq $curId) { $idx = $i; break } }
+            $nextEng = $ready[($idx + 1) % $ready.Count]
+            Set-ActiveEngine ([string]$nextEng.id)
+        }
+    })
 }
 if ($ui.ScenePill) {
     $ui.ScenePill.Add_MouseWheel({

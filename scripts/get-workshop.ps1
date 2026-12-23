@@ -437,7 +437,7 @@ try {
         'vise-core' {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             New-Item -ItemType Directory -Force -Path (Join-Path $RunnerDir 'plugins'), (Join-Path $RunnerDir 'profiles'), (Join-Path $RunnerDir 'scripts\lib') | Out-Null
             foreach ($f in @('vise_core.dll', 'xinput1_4.dll', 'vise-bundle.json')) {
                 $sf = Join-Path $root $f
@@ -461,7 +461,7 @@ try {
         'phone-kit' {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             foreach ($sub in @('plugins', 'scripts')) {
                 $s = Join-Path $root $sub
                 if (Test-Path -LiteralPath $s) {
@@ -479,7 +479,7 @@ try {
         'app-dock' {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             $curCore = Join-Path $RunnerDir 'vise_core.dll'
             $bakCore = Join-Path $RunnerDir 'vise_core.dll.before-appdock'
             if ((Test-Path -LiteralPath $curCore) -and -not (Test-Path -LiteralPath $bakCore)) {
@@ -497,10 +497,10 @@ try {
         { $_ -in @('dll-mods', 'asi-mods') } {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             $srcMods = Join-Path $root 'mods'
             $copyFrom = if (Test-Path -LiteralPath $srcMods) { $srcMods } else { $root }
-            $preserveData = @('homestead-owned.tsv', 'homestead-settings.tsv', 'homestead-ledger.tsv', 'zombiemode.ini')
+            $preserveData = @('homestead-owned.tsv', 'homestead-settings.tsv', 'homestead-ledger.tsv', 'zombiemode.ini', 'wheelbridge.ini')
             foreach ($f in Get-ChildItem -LiteralPath $copyFrom -Recurse -File) {
                 if ($f.Name -match '(?i)^(ViceHook\.dll|install\.bat|install\.cmd|README.*)$') { continue }
                 if (($preserveData -contains $f.Name.ToLowerInvariant()) -and (Test-Path -LiteralPath (Join-Path $modsDir $f.FullName.Substring($copyFrom.Length).TrimStart('\')))) { continue }
@@ -545,7 +545,7 @@ try {
         { $_ -in @('vise-luau', 'vise-pack') } {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             if ((-not (Test-Path -LiteralPath (Join-Path $root 'scripts'))) -and (Test-Path -LiteralPath (Join-Path $root 'bin\scripts'))) {
                 $root = Join-Path $root 'bin'
             }
@@ -603,7 +603,7 @@ try {
             if ($dlPath -match '(?i)\.zip$') {
                 $extDir = Join-Path $work 'ext'
                 Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-                $root = Get-SingleNestedRoot $extDir
+                $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
                 $srcDir = if (Test-Path -LiteralPath (Join-Path $root 'plugins')) { Join-Path $root 'plugins' } else { $root }
                 foreach ($f in Get-ChildItem -LiteralPath $srcDir -Recurse -File) {
                     if ($f.Name -match '(?i)^(README|LICENSE)') { continue }
@@ -628,7 +628,7 @@ try {
         'discord-rpc' {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             $rpcDir = Join-Path $To 'GTA6-Discord-RPC'
             New-Item -ItemType Directory -Force -Path $rpcDir, (Join-Path $RunnerDir 'scripts') | Out-Null
             $luau = Get-ChildItem -LiteralPath $root -Recurse -Filter 'discord_rpc.luau' | Select-Object -First 1
@@ -646,7 +646,7 @@ try {
         'vice-living' {
             $extDir = Join-Path $work 'ext'
             Expand-ZipSafe -ZipPath $dlPath -DestDir $extDir
-            $root = Get-SingleNestedRoot $extDir
+            $root = if ((Test-Path -LiteralPath (Join-Path $extDir 'scripts')) -or (Test-Path -LiteralPath (Join-Path $extDir 'plugins')) -or (Test-Path -LiteralPath (Join-Path $extDir 'mods'))) { $extDir } else { Get-SingleNestedRoot $extDir }
             # Copy ViceLiving.asi and data into modsDir while preserving user saves/ini
             $srcMods = Join-Path $root 'mods'
             if (Test-Path -LiteralPath $srcMods) {

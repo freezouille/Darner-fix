@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-21",
+  "updated": "2026-12-23",
   "mods": [
     {
       "id": "vicehook",
@@ -678,6 +678,40 @@
       "sizeMB": 14,
       "url": "https://github.com/trevaun23/ViceNET/releases",
       "feedUrl": "https://github.com/trevaun23/ViceNET/releases.atom"
+    },
+    {
+      "id": "wheelbridge",
+      "name": "WheelBridge (Volant, Retour de Force & Boîte Manuelle H)",
+      "category": "controls",
+      "summaryFr": "Joue à GTA VI avec un vrai volant : retour de force, boîte manuelle avec embrayage & levier en H, compteur/télémétrie et 7 profils de conduite (menu touche \\). Conserve WheelBridge.ini ; nécessite ViceHook 0.27.1+ et SDL3.",
+      "summaryEn": "Play GTA VI with a real racing wheel: force feedback, manual gearbox with clutch and H-shifter, speedometer/telemetry, and 7 driving presets (menu: \\ key). Keeps WheelBridge.ini; requires ViceHook 0.27.1+ and SDL3.",
+      "provider": "github",
+      "repo": "maruyamajin/wheel-bridge",
+      "assetPattern": "^WheelBridge-.*\\.zip$",
+      "installType": "asi-mods",
+      "primaryFile": "WheelBridge.asi",
+      "toggleable": true,
+      "deps": ["vicehook"],
+      "sizeMB": 6,
+      "url": "https://github.com/maruyamajin/wheel-bridge/releases",
+      "feedUrl": "https://github.com/maruyamajin/wheel-bridge/releases.atom"
+    },
+    {
+      "id": "spotify-radio",
+      "name": "Spotify Radio (Tes Playlists sur la Radio de la Voiture)",
+      "category": "gameplay",
+      "summaryFr": "Écoute tes playlists, albums et podcasts Spotify directement sur la radio de ta voiture en jeu (avec tuile Spotify dédiée). Nécessite l'appli Spotify Windows (et Premium pour la bibliothèque) + VISE 0.9.5+.",
+      "summaryEn": "Play your Spotify playlists, albums, and podcasts right on the in-game car radio with a dedicated Spotify tile. Requires Spotify for Windows (Premium for library) and VISE 0.9.5+.",
+      "provider": "github",
+      "repo": "MenfaMAN/gta-vi-spotify-radio",
+      "assetPattern": "^gta-vi-spotify-radio-.*\\.zip$",
+      "installType": "vise-pack",
+      "primaryFile": "plugins/spotify_radio.asi",
+      "toggleable": true,
+      "deps": ["vise"],
+      "sizeMB": 2,
+      "url": "https://github.com/MenfaMAN/gta-vi-spotify-radio/releases",
+      "feedUrl": "https://github.com/MenfaMAN/gta-vi-spotify-radio/releases.atom"
     }
   ]
 }

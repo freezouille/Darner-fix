@@ -932,6 +932,8 @@ function Get-ModPresetShortMap {
         'vicehustling'          = 'hu'
         'extended-shops'        = 'es'
         'vicenet'               = 'vn'
+        'wheelbridge'           = 'wb'
+        'spotify-radio'         = 'sr'
     }
 }
 

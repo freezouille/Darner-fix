@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-22",
+  "updated": "2026-12-23",
   "engines": [
     {
       "id": "darner-liquid",
@@ -99,16 +99,16 @@
       "summaryFr": "Moteur Windows D3D12 très rapide avec son launcher dédié, pré-compilation des shaders et excellente tenue sur cartes 8-12 Go VRAM.",
       "summaryEn": "High-performance Windows D3D12 runtime with desktop launcher, shader precompile, and strong 8-12 GB VRAM scaling.",
       "provider": "gtahub",
-      "repo": "github/skuza-oss--vodka",
+      "repo": "skuza/vodka",
       "releaseTag": "latest",
       "assetPattern": "^vodka-win64\\.zip$",
       "installType": "engine-zip",
       "launchExe": "vodka-launcher.exe",
       "fallbackExe": "vodka.exe",
       "launchMode": "gui-launcher",
-      "url": "https://git.gtahub.st/github/skuza-oss--vodka/releases",
-      "feedUrl": "https://git.gtahub.st/github/skuza-oss--vodka/releases.rss",
-      "sizeMB": 25
+      "url": "https://git.gtahub.st/skuza/vodka/releases",
+      "feedUrl": "https://git.gtahub.st/skuza/vodka/releases.rss",
+      "sizeMB": 27
     },
     {
       "id": "vodka-rdna",

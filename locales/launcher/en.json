@@ -608,6 +608,7 @@
     "eng.launch_err": "Could not launch this engine: {0}",
     "eng.toast_active": "Default engine: {0}",
     "eng.toast_active_synced": "Default engine: {0} ({1} mod files synced)",
+  "eng.toast_external_copy": "Another {0} install was found ({1}). Always launch from PLAY and stop using the old one, or its mods and VISE will conflict.",
     "eng.toast_setup_synced": "Workshop mods synced to {0}. Finish first-time setup once, then launch straight from VICE HUB.",
     "home.engine_tip": "Active engine for the Play button. Click to switch or install another engine.",
     "home.engine_tip_ext": "Active engine: {0} (Workshop mods auto-sync on launch). Click to switch.",

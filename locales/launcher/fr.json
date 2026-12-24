@@ -611,6 +611,7 @@
     "eng.launch_err": "Impossible de lancer ce moteur : {0}",
     "eng.toast_active": "Moteur par défaut : {0}",
     "eng.toast_active_synced": "Moteur par défaut : {0} ({1} fichiers mods synchronisés)",
+  "eng.toast_external_copy": "Une autre installation de {0} existe ({1}). Lance toujours depuis JOUER et n'utilise plus l'ancienne, sinon ses mods et VISE entrent en conflit.",
     "eng.toast_setup_synced": "Mods Workshop synchronisés vers {0}. Configure une 1ère fois puis lance depuis VICE HUB.",
     "home.engine_tip": "Moteur actif pour le bouton Jouer. Clique pour changer ou installer un autre moteur.",
     "home.engine_tip_ext": "Moteur actif : {0} (tes mods Workshop sont synchronisés automatiquement au lancement). Clique pour changer.",

@@ -1024,6 +1024,37 @@ function Get-EngineInstallState($eng, [string]$baseDir, [string]$runnerDir, $ins
     @{ Installed = (Test-Path -LiteralPath $exe -PathType Leaf); Exe = $exe; Dir = $dir; Version = $ver }
 }
 
+# A runtime set up by its own installer elsewhere (shortcut or running process) keeps its own VISE/mods, which clash with VICE HUB's copy.
+function Find-ExternalEngineInstalls($eng, [string]$engineDir) {
+    if (-not $eng -or @('engine-zip', 'engine-exe') -notcontains [string]$eng.installType) { return @() }
+    $names = @(@([string]$eng.launchExe, [string]$eng.fallbackExe) | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+    if ($names.Count -eq 0) { return @() }
+    # engines\<id> lives under one engines root: every runtime VICE HUB installed is ours, not external
+    $own = if ($engineDir) { (Split-Path ([IO.Path]::GetFullPath($engineDir)) -Parent).TrimEnd('\') } else { '' }
+    $found = New-Object Collections.Generic.List[string]
+    $add = {
+        param([string]$exePath)
+        if (-not $exePath) { return }
+        if ($names -notcontains ([IO.Path]::GetFileName($exePath).ToLowerInvariant())) { return }
+        $d = ([IO.Path]::GetDirectoryName($exePath)).TrimEnd('\')
+        if ($own -and $d.StartsWith($own, [StringComparison]::OrdinalIgnoreCase)) { return }
+        if (-not $found.Contains($d)) { $found.Add($d) }
+    }
+    foreach ($p in @(Get-Process -Name @($names | ForEach-Object { $_ -replace '\.exe$', '' }) -ErrorAction SilentlyContinue)) { try { & $add ([string]$p.Path) } catch { } }
+    # Only shortcuts named like the runtime (VODKA.lnk, Tequila Launcher.lnk...): resolving every .lnk through COM costs seconds
+    $tag = ([string]$eng.id -split '-')[0]
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        foreach ($ld in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms'))) {
+            if (-not $ld -or -not (Test-Path -LiteralPath $ld -PathType Container)) { continue }
+            foreach ($lnk in @(Get-ChildItem -LiteralPath $ld -Filter "*$tag*.lnk" -Recurse -Depth 2 -ErrorAction SilentlyContinue)) {
+                try { & $add ([string]$sh.CreateShortcut($lnk.FullName).TargetPath) } catch { }
+            }
+        }
+    } catch { }
+    @($found)
+}
+
 function Get-EngineRuntimeDir($eng, [string]$engineDir) {
     if (-not $eng -or -not $engineDir) { return $engineDir }
     if ([string]$eng.id -eq 'larp-more-better') {
@@ -8820,6 +8851,8 @@ function Start-ExternalEngine($eng, $st, [switch]$OpenConfig, [switch]$FromPlay)
     $syncRes = $null
     if ($eng.category -eq 'engine' -and $eng.installType -ne 'linux-only') {
         $syncRes = Sync-WorkshopModsToEngine $eng $st.Dir $modsHome $repo
+        $extDirs = @(Find-ExternalEngineInstalls $eng $st.Dir)
+        if ($extDirs.Count -gt 0) { Show-ActionToast (T 'eng.toast_external_copy' $shortName $extDirs[0]) '' 8 '#F59E0B' }
     }
     try {
         $directExe = if (-not $OpenConfig -and $eng.category -eq 'engine' -and $script:GameExe -and (Test-EngineReadyForDirectLaunch $eng $st.Dir)) { Resolve-EngineDirectExe $eng $st.Dir } else { '' }

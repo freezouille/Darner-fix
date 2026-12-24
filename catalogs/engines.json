@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-23",
+  "updated": "2026-12-25",
   "engines": [
     {
       "id": "darner-liquid",
@@ -10,8 +10,8 @@
       "minVramMB": 10000,
       "recommendedFor": "RTX 12-16+ Go VRAM (DLSS Qualité, RT Matériel, RR, FG 2x, Online F1 + 36 PRs)",
       "recommendedForEn": "RTX 12-16+ GB VRAM (DLSS Quality, Hardware RT, RR, FG 2x, F1 Online + 36 PRs)",
-      "summaryFr": "Build maison optimisée (v2026.12.22-opti9, base Darner v2026.12.22.01) : +14 % FPS NVIDIA (5 passes éclairage/ombres + root constants), -0,7 Go VRAM (compactage auto), Reverse ReBAR, eau AMD 64-lane, pause FG Alt-Tab (#1171), F3 multithread (#1176) et Online F1 (#1174).",
-      "summaryEn": "Curated Darner build (v2026.12.22-opti9, Darner v2026.12.22.01 base): +14% NVIDIA FPS (5 faster lighting/shadow passes + root constants), -0.7 GB VRAM (auto heap compaction), Reverse ReBAR, AMD 64-lane water fix, FG Alt-Tab pause (#1171), threaded F3 (#1176), and F1 Online (#1174).",
+      "summaryFr": "Build optimisée PGO (v2026.12.24-opti10, base Darner v2026.12.24.02) : compilation PGO (gain CPU), pré-chargement shaders quasi zéro stutter en Native, Streamline FG, Ray Reconstruction, TrueKeys, pavé tactile PS5 + bloc opti9 (+14 % FPS NVIDIA, -0,7 Go VRAM, Reverse ReBAR, eau AMD 64-lane).",
+      "summaryEn": "PGO-optimized build (v2026.12.24-opti10, Darner v2026.12.24.02 base): Profile-Guided Optimization (CPU gain), Native shader preload with near-zero stutter, Streamline FG, Ray Reconstruction, TrueKeys, PS5 touchpad map, plus opti9 (+14% NVIDIA FPS, -0.7 GB VRAM, Reverse ReBAR, AMD 64-lane water).",
       "provider": "github",
       "repo": "freezouille/Darner-fix",
       "releaseTag": "latest-liquid",
@@ -21,7 +21,7 @@
       "launchMode": "liquid-native",
       "url": "https://github.com/freezouille/Darner-fix/releases/tag/latest-liquid",
       "feedUrl": "https://github.com/freezouille/Darner-fix/releases.atom",
-      "sizeMB": 43
+      "sizeMB": 69
     },
     {
       "id": "darner-official",
@@ -96,19 +96,19 @@
       "minVramMB": 8000,
       "recommendedFor": "NVIDIA RTX 8-16 Go / configs DDR4 (très fluide en 1080p/1440p)",
       "recommendedForEn": "NVIDIA RTX 8-16 GB / DDR4 rigs (high-FPS 1080p/1440p)",
-      "summaryFr": "Moteur Windows D3D12 très rapide avec son launcher dédié, pré-compilation des shaders et excellente tenue sur cartes 8-12 Go VRAM.",
-      "summaryEn": "High-performance Windows D3D12 runtime with desktop launcher, shader precompile, and strong 8-12 GB VRAM scaling.",
+      "summaryFr": "Moteur Windows D3D12 très rapide avec son launcher dédié (archive officielle lecture seule de skuza en v0.9.0, vérifiée SHA-256) et bonne tenue sur cartes 8-12 Go VRAM.",
+      "summaryEn": "High-performance Windows D3D12 runtime with desktop launcher (official read-only skuza archive v0.9.0, SHA-256 verified) and strong 8-12 GB VRAM scaling.",
       "provider": "gtahub",
-      "repo": "skuza/vodka",
+      "repo": "github/skuza-oss--vodka",
       "releaseTag": "latest",
       "assetPattern": "^vodka-win64\\.zip$",
       "installType": "engine-zip",
       "launchExe": "vodka-launcher.exe",
       "fallbackExe": "vodka.exe",
       "launchMode": "gui-launcher",
-      "url": "https://git.gtahub.st/skuza/vodka/releases",
-      "feedUrl": "https://git.gtahub.st/skuza/vodka/releases.rss",
-      "sizeMB": 27
+      "url": "https://git.gtahub.st/github/skuza-oss--vodka/releases",
+      "feedUrl": "https://git.gtahub.st/github/skuza-oss--vodka/releases.rss",
+      "sizeMB": 25
     },
     {
       "id": "vodka-rdna",
@@ -118,19 +118,19 @@
       "minVramMB": 8000,
       "recommendedFor": "Cartes graphiques AMD Radeon RX 6000 / 7000 / 9000 (RDNA 2/3/4 + FSR 3.1/4)",
       "recommendedForEn": "AMD Radeon RX 6000 / 7000 / 9000 (RDNA 2/3/4 + FSR 3.1/4)",
-      "summaryFr": "Moteur VODKA adapté spécialement pour les cartes AMD Radeon (correctifs graphiques RDNA, binaire Zen 5 auto, shaders dédiés).",
-      "summaryEn": "VODKA fork tuned for AMD Radeon GPUs (RDNA fixes, automatic Zen 5 binary, dedicated shaders).",
+      "summaryFr": "Moteur VODKA adapté spécialement pour les cartes AMD Radeon (dépôt officiel actif VGLALALA sur gtahub.st, correctifs RDNA, binaire Zen 5 auto, shaders dédiés).",
+      "summaryEn": "VODKA fork tuned for AMD Radeon GPUs (official active VGLALALA repo on gtahub.st, RDNA fixes, automatic Zen 5 binary, dedicated shaders).",
       "provider": "gtahub",
-      "repo": "github/VGLALALA--vodka-rdna",
+      "repo": "VGLALALA/vodka-rdna",
       "releaseTag": "latest",
       "assetPattern": "^vodka-rdna-win64\\.zip$",
       "installType": "engine-zip",
       "launchExe": "vodka-launcher.exe",
       "fallbackExe": "vodka.exe",
       "launchMode": "gui-launcher",
-      "url": "https://git.gtahub.st/github/VGLALALA--vodka-rdna/releases",
-      "feedUrl": "https://git.gtahub.st/github/VGLALALA--vodka-rdna/releases.rss",
-      "sizeMB": 25
+      "url": "https://git.gtahub.st/VGLALALA/vodka-rdna/releases",
+      "feedUrl": "https://git.gtahub.st/VGLALALA/vodka-rdna/releases.rss",
+      "sizeMB": 26
     },
     {
       "id": "vodka-legacy",

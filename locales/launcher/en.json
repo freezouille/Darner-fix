@@ -787,6 +787,16 @@
     "home.crash_vram": "Last crash: GPU video memory (VRAM) full",
     "home.crash_generic": "Last session ended unexpectedly",
     "home.crash_btn_verify": "Verify",
-    "home.crash_btn_support": "Support ZIP"
+    "home.crash_btn_support": "Support ZIP",
+    "streamer.title": "Streamer / Live Mode",
+    "streamer.toggle": "Hide my Windows username and local paths",
+    "streamer.status_on": "Active: username and PC paths hidden on screen",
+    "streamer.status_off": "Disabled (normal display)",
+    "streamer.tip_on": "Streamer Mode active (PC info hidden). Click to disable.",
+    "streamer.tip_off": "Streamer Mode (hides your username and local paths for videos / streams).",
+    "streamer.toast_on": "Streamer Mode enabled: username and local paths hidden.",
+    "streamer.toast_off": "Streamer Mode disabled.",
+    "streamer.game_dir": "GTA VI folder (hidden)",
+    "streamer.hidden_path": "[Hidden in Streamer Mode]"
   }
 }

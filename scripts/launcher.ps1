@@ -145,7 +145,7 @@ function Import-State {
     $from = [string]$pickedFolders['MOVE_HOME_FROM']
     if (-not ($s -is [hashtable]) -and -not $env:DARNER_HOME -and $from) { $s = Read-JsonFile (Join-Path $from 'launcher.json') }
     if (-not ($s -is [hashtable])) { $s = @{} }
-    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; musicTrack = ''; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @(); activeEngine = 'darner-liquid' }
+    $defaults = @{ auto = $true; autoOnLaunch = $true; preloadAuto = $true; closeApps = $false; extra = ''; language = 'auto'; autoUpdate = $true; csv = $false; channel = 'main'; themeScene = 0; audioMuted = $false; audioVolume = 30; musicTrack = ''; newsSeenAt = ''; discordRpc = $true; galleryDir = ''; tourDone = $false; fullscreen = $false; savedModPreset = @(); activeEngine = 'darner-liquid'; streamerMode = $false }
     foreach ($k in $defaults.Keys) { if (-not $s.ContainsKey($k)) { $s[$k] = $defaults[$k] } }
     foreach ($k in 'packs', 'adjust', 'installSkip', 'configs') { if (-not ($s[$k] -is [hashtable])) { $s[$k] = @{} } }
     $script:State = $s
@@ -1022,6 +1022,59 @@ function Get-EngineInstallState($eng, [string]$baseDir, [string]$runnerDir, $ins
         if (Test-Path -LiteralPath $fb -PathType Leaf) { $exe = $fb }
     }
     @{ Installed = (Test-Path -LiteralPath $exe -PathType Leaf); Exe = $exe; Dir = $dir; Version = $ver }
+}
+
+# Streamer / Live privacy helper: hides Windows username and local drive paths while recording or streaming.
+function Test-StreamerMode {
+    [bool]($script:State -and $script:State.streamerMode)
+}
+
+function Format-StreamerText([string]$text, [string]$maskedLabel = '') {
+    if (-not $text -or -not (Test-StreamerMode)) { return $text }
+    if ($maskedLabel) { return $maskedLabel }
+    $out = $text
+    $uName = [Environment]::UserName
+    if ($env:USERPROFILE) {
+        $out = [regex]::Replace($out, [regex]::Escape($env:USERPROFILE), '~', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    if ($uName -and $uName.Length -ge 2) {
+        $out = [regex]::Replace($out, '(?i)\\Users\\' + [regex]::Escape($uName) + '\b', '\Users\VICEHUB')
+        $out = [regex]::Replace($out, '(?i)\b' + [regex]::Escape($uName) + '\b', 'VICEHUB')
+    }
+    $out = [regex]::Replace($out, '(?i)\b[A-Z]:\\(?:[^\r\n"''|<>]+)', '[Mode Streamer]')
+    $out
+}
+
+# Anonymous daily usage counter (zero IP stored in DB, zero username, zero paths, non-blocking).
+$script:StatsEndpoint = 'https://vicehub-stats.pages.dev/v1/ping'
+function Send-ViceHubStatsPing([string]$eventName, [string]$engineId = '') {
+    if ($Snapshot -or $Check -or $Test) { return }
+    if (-not $eventName) { return }
+    try {
+        $eng = if ($engineId) { $engineId } elseif ($script:State -and $script:State.activeEngine) { [string]$script:State.activeEngine } else { 'darner-liquid' }
+        $ver = if ($script:Version -and $script:Version.exe -and $script:Version.exe.tag) { [string]$script:Version.exe.tag } else { '2.6' }
+        $payload = '{"event":"' + ($eventName -replace '[^a-z]', '') + '","engine":"' + ($eng -replace '[^a-z0-9-]', '') + '","v":"' + ($ver -replace '[^0-9a-zA-Z._-]', '') + '"}'
+        $ep = $script:StatsEndpoint
+        [void][Threading.ThreadPool]::QueueUserWorkItem([Threading.WaitCallback]{
+            param($st)
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $req = [Net.HttpWebRequest]::Create($st[0])
+                $req.Method = 'POST'
+                $req.ContentType = 'application/json'
+                $req.Timeout = 2500
+                $req.ReadWriteTimeout = 2500
+                $req.UserAgent = 'VICEHUB/2.6'
+                $bytes = [Text.Encoding]::UTF8.GetBytes($st[1])
+                $req.ContentLength = $bytes.Length
+                $s = $req.GetRequestStream()
+                $s.Write($bytes, 0, $bytes.Length)
+                $s.Close()
+                $resp = $req.GetResponse()
+                $resp.Close()
+            } catch { }
+        }, @($ep, $payload))
+    } catch { }
 }
 
 # A runtime set up by its own installer elsewhere (shortcut or running process) keeps its own VISE/mods, which clash with VICE HUB's copy.
@@ -3728,6 +3781,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                 <Rectangle Width="1" Height="16" Fill="#2EFFFFFF" Margin="3,0"/>
                 <Button x:Name="TopFolder" Style="{StaticResource Icon}" Content="&#xED25;"/>
                 <Grid>
+                  <Button x:Name="TopStreamer" Style="{StaticResource Icon}" Content="&#xE72E;"/>
+                  <Border x:Name="StreamerDot" Width="7" Height="7" CornerRadius="4" Background="#22D3EE" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,7,0" IsHitTestVisible="False" Visibility="Collapsed"/>
+                </Grid>
+                <Grid>
                   <Button x:Name="TopBell" Style="{StaticResource Icon}" Content="&#xEA8F;"/>
                   <Border x:Name="BellDot" Width="7" Height="7" CornerRadius="4" Background="#FF5E7E" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,7,0" IsHitTestVisible="False" Visibility="Collapsed"/>
                 </Grid>
@@ -4324,6 +4381,12 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
                         <StackPanel Orientation="Horizontal" Margin="26,3,0,0">
                           <Ellipse x:Name="DiscordRpcDot" Width="7" Height="7" Fill="#94A3B8" Margin="0,0,6,0" VerticalAlignment="Center"/>
                           <TextBlock x:Name="DiscordRpcStatus" FontSize="10.5" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <TextBlock Uid="streamer.title" FontSize="12" FontWeight="SemiBold" Foreground="#DCE3F0" Margin="0,12,0,4"/>
+                        <CheckBox x:Name="StreamerModeCheck" Style="{StaticResource Check}" Uid="streamer.toggle" Margin="0,2,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="26,3,0,0">
+                          <Ellipse x:Name="StreamerModeDot" Width="7" Height="7" Fill="#94A3B8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                          <TextBlock x:Name="StreamerModeStatus" FontSize="10.5" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
                         </StackPanel>
                       </StackPanel>
                     </Border>
@@ -7652,10 +7715,16 @@ function Update-Side {
         $modeTag = if ($script:State.auto) { T 'home.mode_auto' } else { T 'home.mode_manual' }
         $ui.SideMetaText.Text = (T 'home.sessions_count' $runCount) + '  |  ' + $modeTag
     }
-    $name = [Environment]::UserName
-    $ui.UserName.Text = $name
-    $ui.UserInitials.Text = ($name.Substring(0, [math]::Min(2, $name.Length))).ToUpperInvariant()
+    if (Test-StreamerMode) {
+        $ui.UserName.Text = 'VICE HUB'
+        $ui.UserInitials.Text = 'VH'
+    } else {
+        $name = [Environment]::UserName
+        $ui.UserName.Text = $name
+        $ui.UserInitials.Text = ($name.Substring(0, [math]::Min(2, $name.Length))).ToUpperInvariant()
+    }
     $ui.UserTier.Text = T 'side.tier' $script:Pc.Tier $script:Pc.Gpu.Name
+    Update-StreamerUi
     $todo = @(Get-Todo $script:Pc)
     $ui.BellDot.Visibility = if ($script:UpdateAvailable -or @($todo | Where-Object { $_.Level -eq 'fix' }).Count) { 'Visible' } else { 'Collapsed' }
 }
@@ -7685,7 +7754,10 @@ function Update-Home {
     $parts = @()
     if ($script:GameSizeGB) { $parts += T 'home.info_size' $script:GameSizeGB }
     if ($script:Pc.Disk) { $parts += T 'home.info_free' $script:Pc.Disk.FreeGB }
-    if ($script:GameExe) { $parts += (Split-Path $script:GameExe -Parent) } else { $parts += T 'home.info_nogame' }
+    if ($script:GameExe) {
+        $uiGameDir = if (Test-StreamerMode) { T 'streamer.game_dir' } else { Split-Path $script:GameExe -Parent }
+        $parts += $uiGameDir
+    } else { $parts += T 'home.info_nogame' }
     $ui.HomeInfo.Text = [string]::Join('   |   ', $parts)
     # Steam-style Playtime, Save Completion % & Last Session Strip (cached for instant UI refreshes)
     if ($ui.HeroPlaytime) {
@@ -7789,7 +7861,7 @@ function Update-Auto {
     foreach ($row in (Get-PcRows $pc)) {
         $t.RowDefinitions.Add((New-Object Windows.Controls.RowDefinition))
         $a = New-Text $row[0] 12 '#98A4BC'; $a.Margin = '0,3'
-        $b = New-Text $row[1] 12 '#EFF3FA' -Wrap; $b.Margin = '0,3'
+        $b = New-Text (Format-StreamerText ([string]$row[1])) 12 '#EFF3FA' -Wrap; $b.Margin = '0,3'
         [Windows.Controls.Grid]::SetRow($a, $i); [Windows.Controls.Grid]::SetRow($b, $i); [Windows.Controls.Grid]::SetColumn($b, 1)
         [void]$t.Children.Add($a); [void]$t.Children.Add($b)
         $i++
@@ -7812,7 +7884,7 @@ function Update-Auto {
         foreach ($k in $pc.Rig.Start.Keys) { [void]$d.AppendLine("$k=$($pc.Rig.Start[$k])   ($($pc.Rig.StartWhy[$k]))") }
     } elseif ((Get-DarnerCliMode $script:DarnerExe) -eq 'run') { [void]$d.AppendLine((T 'todo.new_darner')) }
     else { [void]$d.AppendLine((T 'todo.old_darner')) }
-    $ui.RigDetails.Text = $d.ToString()
+    $ui.RigDetails.Text = Format-StreamerText ($d.ToString())
 }
 
 function Update-Settings {
@@ -8074,8 +8146,8 @@ function Update-Stats {
 
 function Update-System {
     $pc = $script:Pc
-    $ui.GamePath.Text = if ($script:GameExe) { $script:GameExe } else { T 'pc.no_game' }
-    $ui.DarnerPath.Text = if ($script:DarnerExe) { $script:DarnerExe } else { T 'sys.no_darner' }
+    $ui.GamePath.Text = if ($script:GameExe) { Format-StreamerText $script:GameExe (T 'streamer.game_dir') } else { T 'pc.no_game' }
+    $ui.DarnerPath.Text = if ($script:DarnerExe) { Format-StreamerText $script:DarnerExe (T 'streamer.hidden_path') } else { T 'sys.no_darner' }
     $origin = Get-DarnerOrigin $script:DarnerExe
     $ui.DarnerOrigin.Text = Format-DarnerOrigin $origin
     $ui.DarnerOrigin.Foreground = if ($origin -and -not $origin.Stale) { '#34D399' } else { '#FBBF24' }
@@ -8088,10 +8160,10 @@ function Update-System {
     $ui.NearbyRow.Visibility = if ($nearby) { 'Visible' } else { 'Collapsed' }
     if ($nearby) { $ui.NearbyText.Text = T 'sys.nearby' $nearby }
     $data = Get-DataDir
-    $ui.SavesPath.Text = $data.Path
-    $ui.SavesWhy.Text = T "sys.saves_$($data.Why)" $data.Path
+    $ui.SavesPath.Text = Format-StreamerText $data.Path (T 'streamer.hidden_path')
+    $ui.SavesWhy.Text = Format-StreamerText (T "sys.saves_$($data.Why)" $data.Path)
     $ui.DefaultSaves.Visibility = if ($data.Why -eq 'picked') { 'Visible' } else { 'Collapsed' }
-    $ui.HomePath.Text = (T 'sys.home' $vhome) + "`n" + (T 'sys.cache_line' $cacheDir)
+    $ui.HomePath.Text = (T 'sys.home' (Format-StreamerText $vhome (T 'streamer.hidden_path'))) + "`n" + (T 'sys.cache_line' (Format-StreamerText $cacheDir (T 'streamer.hidden_path')))
     $modsDir = $modsHome
     if (Test-Path -LiteralPath $modsDir -PathType Container) {
         $modList = @(Get-ChildItem -LiteralPath $modsDir -File -ErrorAction SilentlyContinue |
@@ -8870,6 +8942,7 @@ function Start-ExternalEngine($eng, $st, [switch]$OpenConfig, [switch]$FromPlay)
                 Set-EnvValue 'LARP_MODS_DIR' $savedModsEnv
             }
             $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $false; Key = $null; Gone = 0; External = $true; EngineName = $shortName }
+            Send-ViceHubStatsPing 'play' ([string]$eng.id)
             Set-HeroPaused $true
             Sync-DiscordPresence
             Update-DiscordUi
@@ -9557,6 +9630,7 @@ function Start-Game([switch]$NoAsk) {
             foreach ($k in $savedRunEnv.Keys) { Set-EnvValue $k $savedRunEnv[$k] }
         }
         $script:Running = @{ Proc = $proc; Started = (Get-Date); Preload = $script:Plan.Preload; Key = $script:Plan.PreloadKey; Gone = 0 }
+        Send-ViceHubStatsPing 'play' 'darner-liquid'
         Set-HeroPaused $true
         Sync-DiscordPresence
         Update-DiscordUi
@@ -9896,7 +9970,7 @@ $ui.RunList.Add_SelectionChanged({
         if ($it) {
             $ui.Analysis.Text = T 'busy.read_log'
             Update-Screen
-            $ui.Analysis.Text = Format-Analysis (Get-RunAnalysis $it.Tag)
+            $ui.Analysis.Text = Format-StreamerText (Format-Analysis (Get-RunAnalysis $it.Tag))
         }
     }
 })
@@ -10362,6 +10436,33 @@ if ($ui.SaveOpenBackupsBtn) {
         }
     })
 }
+function Update-StreamerUi {
+    $on = Test-StreamerMode
+    if ($ui.StreamerModeCheck) { $ui.StreamerModeCheck.IsChecked = $on }
+    if ($ui.StreamerDot) { $ui.StreamerDot.Visibility = if ($on) { 'Visible' } else { 'Collapsed' } }
+    if ($ui.TopStreamer) {
+        $ui.TopStreamer.ToolTip = if ($on) { T 'streamer.tip_on' } else { T 'streamer.tip_off' }
+        $ui.TopStreamer.Foreground = Get-Brush $(if ($on) { '#22D3EE' } else { '#E6ECFA' })
+    }
+    if ($ui.StreamerModeDot) { $ui.StreamerModeDot.Fill = Get-Brush $(if ($on) { '#22D3EE' } else { '#94A3B8' }) }
+    if ($ui.StreamerModeStatus) {
+        $ui.StreamerModeStatus.Text = if ($on) { T 'streamer.status_on' } else { T 'streamer.status_off' }
+    }
+}
+
+function Set-StreamerMode([bool]$on) {
+    $script:State.streamerMode = $on
+    Save-State
+    Update-Chrome
+    Update-Home
+    Update-System
+    Update-Auto
+    if ($ui.RunList -and $ui.RunList.SelectedItem) {
+        $ui.Analysis.Text = Format-StreamerText (Format-Analysis (Get-RunAnalysis $ui.RunList.SelectedItem.Tag))
+    }
+    Show-ActionToast (if ($on) { T 'streamer.toast_on' } else { T 'streamer.toast_off' }) '' 3.2 $(if ($on) { '#22D3EE' } else { '#94A3B8' })
+}
+
 if ($ui.DiscordRpcCheck) {
     $ui.DiscordRpcCheck.Add_Click({
         Invoke-Safe {
@@ -10371,6 +10472,12 @@ if ($ui.DiscordRpcCheck) {
             Update-DiscordUi
         }
     })
+}
+if ($ui.StreamerModeCheck) {
+    $ui.StreamerModeCheck.Add_Click({ Invoke-Safe { Set-StreamerMode ([bool]$ui.StreamerModeCheck.IsChecked) } })
+}
+if ($ui.TopStreamer) {
+    $ui.TopStreamer.Add_Click({ Invoke-Safe { Set-StreamerMode (-not (Test-StreamerMode)) } })
 }
 if ($ui.GalleryRefreshBtn) { $ui.GalleryRefreshBtn.Add_Click({ Invoke-Safe { Update-Gallery } }) }
 if ($ui.GalleryPickDirBtn) {
@@ -10541,7 +10648,7 @@ $win.Add_ContentRendered({
         # Defer Discord NamedPipe handshake slightly so startup animations render with zero stall.
         $drTimer = New-Object Windows.Threading.DispatcherTimer
         $drTimer.Interval = [TimeSpan]::FromMilliseconds(350)
-        $drTimer.Add_Tick({ param($s, $e) $s.Stop(); try { Sync-DiscordPresence; Update-DiscordUi } catch { } })
+        $drTimer.Add_Tick({ param($s, $e) $s.Stop(); try { Sync-DiscordPresence; Update-DiscordUi; Update-StreamerUi; Send-ViceHubStatsPing 'open' } catch { } })
         $drTimer.Start()
     } catch {
         Set-Busy ''

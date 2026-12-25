@@ -790,6 +790,16 @@
     "home.crash_vram": "Dernier arrêt : mémoire vidéo (VRAM) saturée",
     "home.crash_generic": "La dernière session s'est fermée brutalement",
     "home.crash_btn_verify": "Vérifier",
-    "home.crash_btn_support": "Support ZIP"
+    "home.crash_btn_support": "Support ZIP",
+    "streamer.title": "Mode Streamer / Live",
+    "streamer.toggle": "Masquer mon pseudo Windows et mes chemins locaux",
+    "streamer.status_on": "Actif : pseudo et chemins PC masqués à l'écran",
+    "streamer.status_off": "Désactivé (affichage normal)",
+    "streamer.tip_on": "Mode Streamer actif (infos PC masquées). Clique pour désactiver.",
+    "streamer.tip_off": "Mode Streamer (masque ton pseudo et tes chemins locaux pour tes lives / tutos).",
+    "streamer.toast_on": "Mode Streamer activé : pseudo et chemins locaux masqués.",
+    "streamer.toast_off": "Mode Streamer désactivé.",
+    "streamer.game_dir": "Dossier GTA VI (masqué)",
+    "streamer.hidden_path": "[Masqué en mode Streamer]"
   }
 }

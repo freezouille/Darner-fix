@@ -1046,7 +1046,10 @@ function Format-StreamerText([string]$text, [string]$maskedLabel = '') {
 }
 
 # Anonymous daily usage counter (zero IP stored in DB, zero username, zero paths, non-blocking).
+# Uses pure .NET WebClient.UploadStringAsync (never ThreadPool.QueueUserWorkItem with a PS scriptblock,
+# which crashes Windows PowerShell 5.1 with exit code 5 due to missing Runspace on ThreadPool threads).
 $script:StatsEndpoint = 'https://vicehub-stats.pages.dev/v1/ping'
+$script:StatsClients = New-Object Collections.ArrayList
 function Send-ViceHubStatsPing([string]$eventName, [string]$engineId = '') {
     if ($Snapshot -or $Check -or $Test) { return }
     if (-not $eventName) { return }
@@ -1054,26 +1057,17 @@ function Send-ViceHubStatsPing([string]$eventName, [string]$engineId = '') {
         $eng = if ($engineId) { $engineId } elseif ($script:State -and $script:State.activeEngine) { [string]$script:State.activeEngine } else { 'darner-liquid' }
         $ver = if ($script:Version -and $script:Version.exe -and $script:Version.exe.tag) { [string]$script:Version.exe.tag } else { '2.6' }
         $payload = '{"event":"' + ($eventName -replace '[^a-z]', '') + '","engine":"' + ($eng -replace '[^a-z0-9-]', '') + '","v":"' + ($ver -replace '[^0-9a-zA-Z._-]', '') + '"}'
-        $ep = $script:StatsEndpoint
-        [void][Threading.ThreadPool]::QueueUserWorkItem([Threading.WaitCallback]{
-            param($st)
-            try {
-                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                $req = [Net.HttpWebRequest]::Create($st[0])
-                $req.Method = 'POST'
-                $req.ContentType = 'application/json'
-                $req.Timeout = 2500
-                $req.ReadWriteTimeout = 2500
-                $req.UserAgent = 'VICEHUB/2.6'
-                $bytes = [Text.Encoding]::UTF8.GetBytes($st[1])
-                $req.ContentLength = $bytes.Length
-                $s = $req.GetRequestStream()
-                $s.Write($bytes, 0, $bytes.Length)
-                $s.Close()
-                $resp = $req.GetResponse()
-                $resp.Close()
-            } catch { }
-        }, @($ep, $payload))
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $wc = New-Object Net.WebClient
+        $wc.Encoding = [Text.Encoding]::UTF8
+        $wc.Headers.Add('Content-Type', 'application/json')
+        $wc.Headers.Add('User-Agent', 'VICEHUB/2.6')
+        while ($script:StatsClients.Count -ge 4) {
+            try { $script:StatsClients[0].Dispose() } catch { }
+            $script:StatsClients.RemoveAt(0)
+        }
+        [void]$script:StatsClients.Add($wc)
+        $wc.UploadStringAsync([Uri]$script:StatsEndpoint, 'POST', $payload)
     } catch { }
 }
 
@@ -10453,7 +10447,7 @@ function Update-StreamerUi {
 function Set-StreamerMode([bool]$on) {
     $script:State.streamerMode = $on
     Save-State
-    Update-Chrome
+    Update-Side
     Update-Home
     Update-System
     Update-Auto

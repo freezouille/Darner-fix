@@ -1549,6 +1549,11 @@ Describe 'F1 restarts through the launcher' {
             $missing = @($allKeys | Where-Object { -not $msgs.PSObject.Properties[$_] })
             ($missing -join ', ') | Should Be ''
         }
+
+        # 6. Regression guard: never run a PowerShell scriptblock on a raw .NET ThreadPool thread (crashes PS 5.1 exit 5)
+        #    and never call undefined Update-Chrome inside Set-StreamerMode.
+        ($lSrc -match 'ThreadPool\]::QueueUserWorkItem') | Should Be $false
+        ($lSrc -match '(?m)^\s*Update-Chrome\s*$') | Should Be $false
     }
 
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

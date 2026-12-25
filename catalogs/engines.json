@@ -10,8 +10,8 @@
       "minVramMB": 10000,
       "recommendedFor": "RTX 12-16+ Go VRAM (DLSS Qualité, RT Matériel, RR, FG 2x, Online F1 + 36 PRs)",
       "recommendedForEn": "RTX 12-16+ GB VRAM (DLSS Quality, Hardware RT, RR, FG 2x, F1 Online + 36 PRs)",
-      "summaryFr": "Build optimisée PGO (v2026.12.24-opti10, base Darner v2026.12.24.02) : compilation PGO (gain CPU), pré-chargement shaders quasi zéro stutter en Native, Streamline FG, Ray Reconstruction, TrueKeys, pavé tactile PS5 + bloc opti9 (+14 % FPS NVIDIA, -0,7 Go VRAM, Reverse ReBAR, eau AMD 64-lane).",
-      "summaryEn": "PGO-optimized build (v2026.12.24-opti10, Darner v2026.12.24.02 base): Profile-Guided Optimization (CPU gain), Native shader preload with near-zero stutter, Streamline FG, Ray Reconstruction, TrueKeys, PS5 touchpad map, plus opti9 (+14% NVIDIA FPS, -0.7 GB VRAM, Reverse ReBAR, AMD 64-lane water).",
+      "summaryFr": "Build optimisée PGO (v2026.12.24-opti11, base Darner v2026.12.24.03) : réflexions brutes Beer RR, haut-parleur DualSense + haptique Bluetooth Native, FSR FG jusqu'à 6x, gain CPU par frame, correctifs crashs/reflets Native, anonymisation logs + pré-chargement shaders et bloc opti9.",
+      "summaryEn": "PGO-optimized build (v2026.12.24-opti11, Darner v2026.12.24.03 base): Beer RR raw reflections, DualSense speaker + Bluetooth haptics in Native, FSR FG up to 6x, per-frame CPU gain, Native crash/reflection fixes, scrubbed logs, plus shader preload and opti9.",
       "provider": "github",
       "repo": "freezouille/Darner-fix",
       "releaseTag": "latest-liquid",
@@ -21,7 +21,7 @@
       "launchMode": "liquid-native",
       "url": "https://github.com/freezouille/Darner-fix/releases/tag/latest-liquid",
       "feedUrl": "https://github.com/freezouille/Darner-fix/releases.atom",
-      "sizeMB": 69
+      "sizeMB": 71
     },
     {
       "id": "darner-official",

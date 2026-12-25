@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-23",
+  "updated": "2026-12-25",
   "mods": [
     {
       "id": "vicehook",
@@ -74,8 +74,8 @@
       "id": "fastermp",
       "name": "FasterMP (ex-SixM, Multijoueur Serveurs F8)",
       "category": "gameplay",
-      "summaryFr": "Multijoueur communautaire type FiveM pour GTA VI : rejoins des serveurs, conduis et parle avec d'autres joueurs (touche F8 en jeu). Activable ON/OFF sans toucher au solo.",
-      "summaryEn": "FiveM-style community multiplayer mod (formerly SixM): join servers with Luau resources, voice, and friends via F8 in-game. Toggle ON/OFF safely.",
+      "summaryFr": "Multijoueur communautaire type FiveM pour GTA VI : rejoins des serveurs, conduis et parle avec d'autres joueurs (touche F8 en jeu). Activable ON/OFF sans toucher au solo. (Dépôt GitHub touché par DMCA : clique sur Page pour fastermp.app.)",
+      "summaryEn": "FiveM-style community multiplayer mod (formerly SixM): join servers with Luau resources, voice, and friends via F8 in-game. Toggle ON/OFF safely. (GitHub DMCA'd: click Page for fastermp.app.)",
       "provider": "github",
       "repo": "traidy2222/FasterMP",
       "assetPattern": "^sixm-mod-p\\d+\\.zip$",
@@ -85,7 +85,7 @@
       "toggleable": true,
       "deps": [],
       "sizeMB": 33,
-      "url": "https://github.com/traidy2222/FasterMP/releases",
+      "url": "https://fastermp.app/download",
       "feedUrl": "https://github.com/traidy2222/FasterMP/releases.atom"
     },
     {
@@ -513,7 +513,7 @@
       "category": "tools",
       "summaryFr": "Active sur PC les vrais retours haptiques de la version PS5, le haut-parleur de la manette DualSense et le limiteur adaptatif.",
       "summaryEn": "Adds PS5 DualSense haptics, controller speaker, rumble, and Adaptive Speed Limiter on PC.",
-      "provider": "github",
+      "provider": "gtahub",
       "repo": "StuartVoid/dualsense-ps5-compatibility",
       "assetPattern": "^dualsense-ps5\\.dll$",
       "extraAssetPattern": "^dualsense-ps5\\.ini$",
@@ -522,8 +522,8 @@
       "toggleable": true,
       "deps": [],
       "sizeMB": 1,
-      "url": "https://github.com/StuartVoid/dualsense-ps5-compatibility/releases",
-      "feedUrl": "https://github.com/StuartVoid/dualsense-ps5-compatibility/releases.atom"
+      "url": "https://git.gtahub.st/StuartVoid/dualsense-ps5-compatibility/releases",
+      "feedUrl": "https://git.gtahub.st/StuartVoid/dualsense-ps5-compatibility/releases.rss"
     },
     {
       "id": "loronso-vise-mods",
@@ -704,7 +704,7 @@
       "summaryEn": "Play your Spotify playlists, albums, and podcasts right on the in-game car radio with a dedicated Spotify tile. Requires Spotify for Windows (Premium for library) and VISE 0.9.5+.",
       "provider": "github",
       "repo": "MenfaMAN/gta-vi-spotify-radio",
-      "assetPattern": "^gta-vi-spotify-radio-.*\\.zip$",
+      "assetPattern": "^(?:auxvi|gta-vi-spotify-radio)-.*\\.zip$",
       "installType": "vise-pack",
       "primaryFile": "plugins/spotify_radio.asi",
       "toggleable": true,

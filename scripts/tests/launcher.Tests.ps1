@@ -1362,6 +1362,24 @@ Describe 'F1 restarts through the launcher' {
         ('vehicle-care.ini' -match $vcMod.extraAssetPattern) | Should Be $true
         $vcMod.primaryFile | Should Be 'vehicle-care.asi'
         ($vcMod.deps -contains 'vicehook') | Should Be $true
+
+        # Repaired catalog entries: AuxVI/Spotify Radio rename, DualSense PS5 gtahub migration, Vodka Legacy zip rename
+        $srMod = $wsCatalog | Where-Object { $_.id -eq 'spotify-radio' } | Select-Object -First 1
+        $srMod | Should Not BeNullOrEmpty
+        ('auxvi-0.8.1.zip' -match $srMod.assetPattern) | Should Be $true
+        ('gta-vi-spotify-radio-0.6.0.zip' -match $srMod.assetPattern) | Should Be $true
+
+        $dsMod = $wsCatalog | Where-Object { $_.id -eq 'dualsense-ps5' } | Select-Object -First 1
+        $dsMod | Should Not BeNullOrEmpty
+        $dsMod.provider | Should Be 'gtahub'
+        ('dualsense-ps5.dll' -match $dsMod.assetPattern) | Should Be $true
+        ('dualsense-ps5.ini' -match $dsMod.extraAssetPattern) | Should Be $true
+
+        $engCatalog = (Get-Content -LiteralPath (Join-Path $repoRoot 'catalogs\engines.json') -Raw -Encoding UTF8 | ConvertFrom-Json).engines
+        $vlEng = $engCatalog | Where-Object { $_.id -eq 'vodka-legacy' } | Select-Object -First 1
+        $vlEng | Should Not BeNullOrEmpty
+        ('vodka-win64.zip' -match $vlEng.assetPattern) | Should Be $true
+        ('vodka-nomesh-v0.8-win64.zip' -match $vlEng.assetPattern) | Should Be $true
     }
 
     It 'reads ASAV save percentage, extracts phone photos, runs verify/repair, and covers gallery/discord/saves locales' {

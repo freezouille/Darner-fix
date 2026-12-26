@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "engines": [
     {
       "id": "darner-liquid",
@@ -10,8 +10,8 @@
       "minVramMB": 10000,
       "recommendedFor": "RTX 12-16+ Go VRAM (DLSS Qualité, RT Matériel, RR, FG 2x, Online F1 + 36 PRs)",
       "recommendedForEn": "RTX 12-16+ GB VRAM (DLSS Quality, Hardware RT, RR, FG 2x, F1 Online + 36 PRs)",
-      "summaryFr": "Build optimisée PGO (v2026.12.24-opti12, base Darner v2026.12.24.04) : mode Native garanti via launcher, DLSS 5 multi-passes (NR Passes) et teinte couleur (NR Color Tone), réflexions brutes Beer RR, haut-parleur DualSense, FSR FG jusqu'à 6x, gain CPU et anonymisation logs.",
-      "summaryEn": "PGO-optimized build (v2026.12.24-opti12, Darner v2026.12.24.04 base): guaranteed Native mode from launcher, multi-pass DLSS 5 (NR Passes) and NR Color Tone, Beer RR raw reflections, DualSense speaker, FSR FG up to 6x, per-frame CPU gain, and scrubbed logs.",
+      "summaryFr": "Build optimisée PGO (v2026.12.25-opti13, base Darner v2026.12.25.01) : 100% Native (36,5 Mo), ReBAR non obligatoire, fix couleurs vêtements/voitures & lampadaires RTX 30/40, Beer RR complet, DualSense USB/Bluetooth complet, Streamline FG stabilisé et marge VRAM >12 Go.",
+      "summaryEn": "PGO-optimized build (v2026.12.25-opti13, Darner v2026.12.25.01 base): 100% Native (36.5 MB), ReBAR no longer required, RTX 30/40 clothing/paint & streetlamp fixes, full Beer RR, full USB/Bluetooth DualSense, hardened Streamline FG, and >12 GB VRAM headroom.",
       "provider": "github",
       "repo": "freezouille/Darner-fix",
       "releaseTag": "latest-liquid",
@@ -21,7 +21,7 @@
       "launchMode": "liquid-native",
       "url": "https://github.com/freezouille/Darner-fix/releases/tag/latest-liquid",
       "feedUrl": "https://github.com/freezouille/Darner-fix/releases.atom",
-      "sizeMB": 71
+      "sizeMB": 37
     },
     {
       "id": "darner-official",

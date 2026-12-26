@@ -224,7 +224,7 @@ function Get-GitHubReleaseBuild([string]$tmp, [string]$ch) {
 function Get-ReleaseBuild([string]$tmp, [string]$ch) {
     $off = Get-OfficialDarnerRelease $tmp $ch
     $liq = Get-GitHubReleaseBuild $tmp 'liquid'
-    if ($liq -and $liq.size -ge 35MB) {
+    if ($liq -and $liq.size -ge 20MB) {
         if (-not $off -or ($liq.built -and $off.built -and $liq.built -gt $off.built)) { return $liq }
     }
     if ($off) { return $off }
@@ -278,7 +278,7 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
         return $true
     }
     if ($rb.source -eq 'github-liquid') {
-        if ($rb.size -gt 0 -and $rb.size -lt 35MB) { return $false }
+        if ($rb.size -gt 0 -and $rb.size -lt 20MB) { return $false }
         if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
             $item = Get-Item -LiteralPath $exePath
             if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
@@ -289,7 +289,7 @@ function Test-ExeOwed($rb, [string]$prof, [string]$have, [string]$exePath = '', 
     if ($oldExe -and $oldExe.sha256 -eq $have) { return $true }
     if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         $item = Get-Item -LiteralPath $exePath
-        if ((Test-RunModeExe $exePath) -and $rb.size -gt 0 -and $rb.size -lt 35MB) { return $false }
+        if ((Test-RunModeExe $exePath) -and $rb.size -gt 0 -and $rb.size -lt 20MB) { return $false }
         if ($rb.built -and $item.LastWriteTimeUtc -gt $rb.built.UtcDateTime.AddHours(1)) { return $false }
     }
     $true

@@ -72,10 +72,10 @@
       "category": "engine",
       "vendor": "nvidia",
       "minVramMB": 8000,
-      "recommendedFor": "NVIDIA RTX 8-16+ Go VRAM & CPU Intel Hybrid (fix T-pose, DLSS 5, preset PS5 Pro)",
-      "recommendedForEn": "NVIDIA RTX 8-16+ GB VRAM & Intel Hybrid CPUs (T-pose fix, DLSS 5, PS5 Pro preset)",
-      "summaryFr": "Fork de VODKA axé qualité visuelle et stabilité (v0.5.1 : gros fix anti-stutter fusillades/rues, fix photos noires téléphone, carrés noirs DLSS, PNJ en T-pose, launcher F9/F10 intégré).",
-      "summaryEn": "Visual-parity and stability fork of VODKA (v0.5.1: major gunfight/busy-street stutter fix, phone black-photo fix, DLSS black-square & NPC T-pose fixes, built-in F9/F10 launcher).",
+      "recommendedFor": "NVIDIA RTX 8-16+ Go VRAM & CPU Intel Hybrid (mode Native PC expérimental, Beer RR, preset PS5 Pro)",
+      "recommendedForEn": "NVIDIA RTX 8-16+ GB VRAM & Intel Hybrid CPUs (experimental Native PC mode, Beer RR, PS5 Pro preset)",
+      "summaryFr": "Fork de VODKA axé parité visuelle et fluidité (v0.7.0 : mode Native PC expérimental +40% FPS en ville, Beer RR, DualSense complet, chargement textures Intel Hybrid accéléré, plafonds FPS >60 et FG 3x/4x RTX 40).",
+      "summaryEn": "Visual-parity and smoothness fork of VODKA (v0.7.0: experimental Native PC mode +40% city FPS, Beer RR, full DualSense, faster Intel Hybrid texture streaming, >60 FPS caps, and RTX 40 FG 3x/4x).",
       "provider": "github",
       "repo": "recompdev/tequila",
       "releaseTag": "latest",
@@ -86,7 +86,7 @@
       "launchMode": "gui-launcher",
       "url": "https://github.com/recompdev/tequila/releases",
       "feedUrl": "https://github.com/recompdev/tequila/releases.atom",
-      "sizeMB": 22
+      "sizeMB": 50
     },
     {
       "id": "vodka",
